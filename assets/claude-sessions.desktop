@@ -2,7 +2,7 @@
 Type=Application
 Name=Claude Sessions
 GenericName=Claude Code sessions
-Comment=Các phiên Claude Code thành tab dọc, mỗi tab một terminal
+Comment=Claude Code sessions as vertical tabs, each tab a terminal
 Exec=claude-sessions
 Icon=claude-sessions
 Terminal=false

@@ -30,7 +30,7 @@ Same app, with these differences (Rust 1.85+, `brew install librsvg` for the ico
   ⌘←/→ line start/end, ⌘⌫ delete to line start. Ctrl+Shift shortcuts keep working.
 - ⌥ as Meta (ESC + key: ⌥B/⌥F by word, ⌥D, ⌥.): the ⌥ named by Ghostty's `macos-option-as-alt` (left, right, true =
   both, false = none), the left one when it isn't set; the other ⌥ still types ∫ ƒ é….
-- Native traffic lights over the tree header (no title bar); notifications through `osascript`; "Thư mục" opens Finder.
+- Native traffic lights over the tree header (no title bar); notifications through `osascript`; "Folder" / "Show in Finder" opens Finder.
 - Hook events in ~/Library/Caches/claude-sessions/events.jsonl; claude processes found through libproc (no /proc).
 - `cs` opens sessions in a new Ghostty window (its own instance, `open -na`), or Terminal.app without Ghostty or with
   `CS_TERMINAL=terminal`.
@@ -46,9 +46,9 @@ Claude Code sessions as vertical tabs, each tab a terminal. egui/eframe 0.37 wit
 (~/Desktop/DE/file-manager: palette, style), Google Sans Medium for the UI, the Konsole profile's RobotoMono Nerd
 Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for the terminal itself.
 
-- Tree: ĐANG MỞ (open terminals: status Đang chạy / Chờ bạn / Rảnh, ctx, Alt+N) and GẦN ĐÂY (every other session,
+- Tree: OPEN (open terminals: status Running as a green pill / ● Waiting / nothing when idle, ctx, Alt+N) and RECENT (every other session,
   from the `cs` index; ● = open in a claude outside the app). Flutter-style connector lines. The selected tab shows its
-  details inline: model, prompts, start, size, ctx bar, id/pid, buttons /compact · Phiên mới · Thư mục · Đóng.
+  details inline: model, prompts, start, size, ctx bar, id/pid, buttons /compact · New session · Folder · Close.
 - A tab runs `fish -C "cl --resume ID"` in the session's dir (`cl` = claude --dangerously-skip-permissions);
   `exit` in the shell closes the tab. Closing the app sends SIGHUP to every tab (claude exits; sessions stay resumable).
 - Status from Claude Code hooks: `claude-sessions install-hooks` registers `claude-sessions hook` for UserPromptSubmit,
@@ -56,14 +56,14 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   line to $XDG_RUNTIME_DIR/claude-sessions/events.jsonl, prints nothing. Desktop notification (notify-send) once per
   turn when a tab you can't see finishes or needs permission; the tab's stub blinks.
 - Open tabs are saved to ~/.local/state/claude-sessions/tabs.json and reopened on start.
-- Files dropped on the terminal are pasted as quoted paths; "Thư mục" / right-click opens the dir in `file-manager`.
+- Files dropped on the terminal are pasted as quoted paths; "Folder" / right-click opens the dir in `file-manager`.
 - Keys: Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Shift+K search · Ctrl+Shift+J next waiting tab · Alt+1–9 tab ·
   Ctrl+PgUp/PgDn prev/next · Shift+PgUp/PgDn scrollback · Ctrl+Shift+C/V copy/paste · Ctrl+V with an image → ^V for Claude.
   In the terminal Shift+Enter sends ESC CR (newline in Claude's prompt), Shift+Tab ESC[Z.
 - No title bar: drag the window by the tree header. Ctrl+Shift+B (or « / ») folds the tree into a 56 px icon rail.
 - Window size, position (where the system allows it: not on Wayland) and the tree's width come back on the next start
   (~/.local/state/claude-sessions/window.ron); screenshot and test runs (CSA_SCREENSHOT/SIZE/DEMO/OPEN) leave it alone.
-- Icons: Papirus, loaded from the installed theme. Order: icon pinned to the session (right-click → Đổi icon…, saved in
+- Icons: Papirus, loaded from the installed theme. Order: icon pinned to the session (right-click → Change icon…, saved in
   ~/.local/state/claude-sessions/icon-pins.json) → [[project]] files in its dir → [[topic]] words in its title (whole words,
   no diacritics needed) → [[place]] by location → default. Rules: ~/.config/claude-sessions/icons.toml (written with the
   defaults on first run; saved edits are picked up within ~2 s; a file that doesn't parse keeps the old rules).

@@ -14,17 +14,17 @@ use std::time::SystemTime;
 const SIZES: [&str; 2] = ["64x64", "48x48"];
 const DIRS: [&str; 6] = ["apps", "categories", "devices", "mimetypes", "places", "status"];
 
-pub const DEFAULT_RULES: &str = r#"# Luật chọn icon cho Claude Sessions. Sửa rồi lưu: app tự nạp lại sau vài giây.
-# icon = tên icon Papirus (tên file .svg, không có đuôi), ví dụ "smartphone", "dev.zed.Zed".
-# Xem tên: ls ~/.local/share/icons/Papirus-Dark/64x64/{apps,categories,devices,mimetypes,places}
-# Thứ tự ưu tiên: icon ghim riêng (chuột phải → Đổi icon…) → [[project]] → [[topic]] → [[place]] → default.
+pub const DEFAULT_RULES: &str = r#"# Icon rules for Claude Sessions. Edit and save: the app reloads them within a few seconds.
+# icon = a Papirus icon name (the .svg file name without the extension), e.g. "smartphone", "dev.zed.Zed".
+# Names: ls ~/.local/share/icons/Papirus-Dark/64x64/{apps,categories,devices,mimetypes,places}
+# Order: an icon pinned to the session (right-click → Change icon…) → [[project]] → [[topic]] → [[place]] → default.
 
-# Ba khoá này phải nằm TRƯỚC mọi bảng [[...]] (luật TOML: khoá sau một bảng thuộc về bảng đó).
-home = "user-home"      # phiên mở ở đúng thư mục ~
-git = "folder-git"      # thư mục có .git mà không khớp luật nào
-default = "folder"      # còn lại
+# These three keys must come BEFORE any [[...]] table (TOML: a key after a table belongs to that table).
+home = "user-home"      # a session in ~ itself
+git = "folder-git"      # a folder with .git that no rule matches
+default = "folder"      # everything else
 
-# Trong thư mục của phiên có một trong các file này → icon project (thắng luật topic).
+# The session's folder has one of these files → the project's icon (wins over topic rules).
 [[project]]
 files = ["Cargo.toml"]
 icon = "rust"
@@ -45,8 +45,8 @@ icon = "go"
 files = ["pyproject.toml", "requirements.txt", "setup.py"]
 icon = "python"
 
-# Phiên không thuộc project: dò từ khoá trong tiêu đề (bỏ dấu, chữ thường, khớp NGUYÊN TỪ hoặc cụm từ).
-# Luật đứng trước thắng: chủ đề cụ thể để trên, chung chung để dưới.
+# Not a project: words in the session's title (diacritics and case ignored, WHOLE words or phrases).
+# The first rule that matches wins: specific topics above, general ones below.
 [[topic]]
 words = ["pdf"]
 icon = "application-pdf"
@@ -191,8 +191,8 @@ icon = "system-file-manager"
 words = ["claude", "token", "agent", "skill", "mcp", "caveman", "rtk", "prompt"]
 icon = "applications-development"
 
-# Không khớp gì: theo vị trí thư mục (đường dẫn tính từ ~), xem [[place]] bên dưới và 3 khoá ở đầu file.
-# prefix = thư mục đó hoặc thư mục con của nó; contains = đường dẫn có chứa chữ này.
+# Nothing matched: by where the folder is (path from ~), the [[place]] rules below and the 3 keys at the top.
+# prefix = that folder or one inside it; contains = the path contains this text.
 [[place]]
 contains = "android"
 icon = "folder-android"
@@ -374,7 +374,7 @@ impl Icons {
                 self.sessions.clear();
                 (!first).then_some(Ok(()))
             }
-            Err(e) => Some(Err(format!("icons.toml lỗi, giữ luật cũ: {}", e.message()))),
+            Err(e) => Some(Err(format!("icons.toml has an error, keeping the old rules: {}", e.message()))),
         }
     }
 

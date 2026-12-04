@@ -7,6 +7,7 @@ use crate::term::{self, Terminal};
 use crate::theme::{self, Palette, alpha};
 use cs::Info;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Rect, Sense, Stroke, pos2, vec2};
+use eframe::emath::GuiRounding as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -349,7 +350,7 @@ impl App {
                 }
                 self.save_tabs();
             }
-            Err(e) => self.toast(format!("không mở được terminal: {e}"), ctx),
+            Err(e) => self.toast(format!("couldn't open a terminal: {e}"), ctx),
         }
     }
 
@@ -405,7 +406,7 @@ impl App {
         if let Some(d) = &t.demo_title {
             return d.clone();
         }
-        self.info(&t.session).map(cs::title).filter(|s| !s.is_empty()).unwrap_or_else(|| "Phiên mới".into())
+        self.info(&t.session).map(cs::title).filter(|s| !s.is_empty()).unwrap_or_else(|| "New session".into())
     }
 
     /// Answering "No, exit" to Claude's trust question ends claude before its session starts and leaves
@@ -438,7 +439,7 @@ impl App {
             }
         }
         if closed > 0 {
-            self.toast("Không trust thư mục nên Claude không mở: đã đóng tab".into(), ctx);
+            self.toast("Folder not trusted, so Claude didn't start: tab closed".into(), ctx);
         }
     }
 
@@ -465,7 +466,7 @@ impl App {
                         t.state = State::Waiting;
                         if !visible {
                             t.attention = true;
-                            alert = Some("Claude đã xong, đang chờ bạn".to_string());
+                            alert = Some("Claude is done and waiting for you".to_string());
                         }
                     }
                     "Notification" => {
@@ -474,7 +475,7 @@ impl App {
                         if !visible {
                             t.attention = true;
                         }
-                        alert = Some(if ev.msg.is_empty() { "Claude cần bạn".into() } else { ev.msg.clone() });
+                        alert = Some(if ev.msg.is_empty() { "Claude needs you".into() } else { ev.msg.clone() });
                     }
                     "SessionStart" => t.started = true,
                     "SessionEnd" => t.state = State::Idle,
@@ -601,7 +602,7 @@ impl App {
     // ------------------------------------------------------------ demo (screenshots, CSA_DEMO)
 
     fn demo_tabs(&mut self, ctx: &egui::Context) {
-        let script = r#"printf '%b' '\033[48;2;38;38;40m\033[38;2;242;242;242m> làm thêm cả app UI luôn dùng rust nhé, show danh sách icon đầy đủ thông số quan trọng \033[0m\n\n\033[37m●\033[0m Ok, mình làm mockup trước để bạn xem.\n\n\033[38;2;63;178;127m●\033[0m \033[1mBash\033[0m(cd ~/Desktop/DE/file-manager && outline .)\n\033[38;2;140;140;140m  ⎿  outline .: 33 source files\n     ./src/app.rs (2284L)\n     … +31 lines (ctrl+o to expand)\033[0m\n\n\033[37m●\033[0m File manager viết bằng egui/eframe 0.37, có theme.rs riêng; app này dùng lại bảng màu,\n  font và cách vẽ cây của nó. Terminal là alacritty_terminal, cùng engine với Zed.\n\n\033[38;2;224;137;107m✻ Đang build claude-sessions… (1m 12s · ↓ 2.4k tokens)\033[0m\n\n\033[38;2;58;58;61m╭──────────────────────────────────────────────────────────────────────────╮\033[0m\n\033[38;2;58;58;61m│\033[0m > gõ tiếng Việt có dấu ở đây                                             \033[38;2;58;58;61m│\033[0m\n\033[38;2;58;58;61m╰──────────────────────────────────────────────────────────────────────────╯\033[0m\n\033[38;2;140;140;140m  Opus 5.5 · ctx \033[38;2;242;139;130m457k (46%)\033[0m\n'; sleep 3600"#;
+        let script = r#"printf '%b' '\033[48;2;38;38;40m\033[38;2;242;242;242m> build a GUI app too, in Rust, with the full session list and the numbers that matter \033[0m\n\n\033[37m●\033[0m Ok, I'\''ll make a mockup first for you to look at.\n\n\033[38;2;63;178;127m●\033[0m \033[1mBash\033[0m(cd ~/Desktop/DE/file-manager && outline .)\n\033[38;2;140;140;140m  ⎿  outline .: 33 source files\n     ./src/app.rs (2284L)\n     … +31 lines (ctrl+o to expand)\033[0m\n\n\033[37m●\033[0m The file manager is egui/eframe 0.37 with its own theme.rs; this app reuses its palette,\n  fonts and tree drawing. The terminal is alacritty_terminal, the engine Zed uses.\n\n\033[38;2;224;137;107m✻ Building claude-sessions… (1m 12s · ↓ 2.4k tokens)\033[0m\n\n\033[38;2;58;58;61m╭──────────────────────────────────────────────────────────────────────────╮\033[0m\n\033[38;2;58;58;61m│\033[0m > type here                                                              \033[38;2;58;58;61m│\033[0m\n\033[38;2;58;58;61m╰──────────────────────────────────────────────────────────────────────────╯\033[0m\n\033[38;2;140;140;140m  Opus 5.5 · ctx \033[38;2;242;139;130m457k (46%)\033[0m\n'; sleep 3600"#;
         let picks: Vec<(String, String, Option<String>)> = self
             .sessions
             .iter()
@@ -693,14 +694,25 @@ fn paint_icon(p: &egui::Painter, r: Rect, k: Kind, dim: bool) {
     }
 }
 
+/// How a row's top-right text is drawn
+#[derive(Clone, Copy, PartialEq)]
+enum Tag {
+    /// muted text (the time of a recent session)
+    Plain,
+    /// text after a dot in its color
+    Dot,
+    /// a pill: text in its color on a faint fill of it, in a rounded border
+    Pill,
+}
+
 struct RowData<'a> {
     kind: Kind,
     /// Papirus icon (file:// URI); the vector fallback is drawn without it
     icon: Option<String>,
     title: &'a str,
     sub: String,
-    /// line 1, right: status ("Đang chạy", with a dot) or the time for recent sessions
-    top_right: Option<(String, Color32, bool)>,
+    /// line 1, right: status ("Running" pill, "Waiting" with a dot) or the time for recent sessions
+    top_right: Option<(String, Color32, Tag)>,
     /// line 2, right: context size when worth showing
     ctx: Option<u64>,
     /// shown on hover only (Alt+N)
@@ -738,15 +750,25 @@ impl App {
         let (y1, y2) = (mid - 18.0, mid + 3.0);
         // line 1: title … status / time (chip on hover)
         let mut rx = right_edge;
-        if let Some((t, col, dot)) = &d.top_right {
-            let g = elided(ui, t, FontId::proportional(12.0), *col, 110.0);
-            p.galley(pos2(rx - g.size().x, y1 + 1.0), g.clone(), *col);
-            rx -= g.size().x;
-            if *dot {
-                p.circle_filled(pos2(rx - 7.0, y1 + 1.0 + g.size().y / 2.0), 3.5, *col);
-                rx -= 12.0;
+        if let Some((t, col, tag)) = &d.top_right {
+            if *tag == Tag::Pill {
+                let g = elided(ui, t, FontId::proportional(11.5), *col, 110.0);
+                // centred on the title line (14 px text, ~18 px high)
+                let r = Rect::from_center_size(pos2(rx - g.size().x / 2.0 - 8.0, y1 + 9.0), vec2(g.size().x + 16.0, 19.0)).round_to_pixels(ui.pixels_per_point());
+                p.rect_filled(r, 9.5, alpha(*col, 0.14));
+                p.rect_stroke(r, 9.5, Stroke::new(1.0, alpha(*col, 0.6)), egui::StrokeKind::Inside);
+                p.galley(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, *col);
+                rx = r.left() - 8.0;
+            } else {
+                let g = elided(ui, t, FontId::proportional(12.0), *col, 110.0);
+                p.galley(pos2(rx - g.size().x, y1 + 1.0), g.clone(), *col);
+                rx -= g.size().x;
+                if *tag == Tag::Dot {
+                    p.circle_filled(pos2(rx - 7.0, y1 + 1.0 + g.size().y / 2.0), 3.5, *col);
+                    rx -= 12.0;
+                }
+                rx -= 10.0;
             }
-            rx -= 10.0;
         }
         if let (Some(chip), true) = (&d.chip, resp.hovered()) {
             let g = elided(ui, chip, FontId::proportional(10.5), pal.fg_dim, 60.0);
@@ -824,7 +846,7 @@ impl App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         let title_x = if MAC { LIGHTS_W } else { 14.0 };
-        ui.painter().text(pos2(hrect.left() + title_x, hrect.center().y), Align2::LEFT_CENTER, "PHIÊN CLAUDE", FontId::proportional(12.0), pal.header);
+        ui.painter().text(pos2(hrect.left() + title_x, hrect.center().y), Align2::LEFT_CENTER, "CLAUDE SESSIONS", FontId::proportional(12.0), pal.header);
         let btn = |ui: &mut egui::Ui, r: Rect, label: &str, tip: &str| -> bool {
             let resp = ui.interact(r, egui::Id::unique(("tree-btn", label)), Sense::click()).on_hover_text(tip);
             if resp.hovered() {
@@ -836,20 +858,20 @@ impl App {
         let b0 = Rect::from_center_size(pos2(hrect.right() - 84.0, hrect.center().y), vec2(28.0, 28.0));
         let b1 = Rect::from_center_size(pos2(hrect.right() - 52.0, hrect.center().y), vec2(28.0, 28.0));
         let b2 = Rect::from_center_size(pos2(hrect.right() - 20.0, hrect.center().y), vec2(28.0, 28.0));
-        if btn(ui, b0, "«", &k("Ẩn cây (Ctrl+Shift+B)")) {
+        if btn(ui, b0, "«", &k("Hide tree (Ctrl+Shift+B)")) {
             acts.push(Act::ToggleTree);
         }
-        if btn(ui, b1, "+", &k("Phiên mới (Ctrl+Shift+T)")) {
+        if btn(ui, b1, "+", &k("New session (Ctrl+Shift+T)")) {
             acts.push(Act::NewDlg(None));
         }
-        if btn(ui, b2, "⟳", "Làm mới danh sách") {
+        if btn(ui, b2, "⟳", "Refresh list") {
             self.last_scan = -100.0;
         }
         // search
         ui.horizontal(|ui| {
             ui.add_space(12.0);
             let te = egui::TextEdit::singleline(&mut self.search)
-                .hint_text(k("Tìm phiên, thư mục, nhánh…  (Ctrl+Shift+K)"))
+                .hint_text(k("Search sessions, folders, branches…  (Ctrl+Shift+K)"))
                 .desired_width(ui.available_width() - 12.0)
                 .margin(vec2(8.0, 5.0));
             let r = ui.add(te);
@@ -868,8 +890,8 @@ impl App {
             ui.set_max_width(ui.available_width()); // nothing may widen the tree past the panel
             ui.spacing_mut().item_spacing.y = 0.0;
             let waiting = self.tabs.iter().filter(|t| t.state == State::Waiting).count();
-            let badge = (waiting > 0).then(|| (format!("{waiting} chờ bạn"), pal.wait));
-            let (top, click) = self.section(ui, &format!("ĐANG MỞ · {}", self.tabs.len()), badge, self.ui.folded[0]);
+            let badge = (waiting > 0).then(|| (format!("{waiting} waiting"), pal.wait));
+            let (top, click) = self.section(ui, &format!("OPEN · {}", self.tabs.len()), badge, self.ui.folded[0]);
             if click {
                 self.toggle_fold(0);
             }
@@ -883,8 +905,8 @@ impl App {
                     let info = self.info(&t.session);
                     let branch = info.and_then(|s| s.branch.clone()).map(|b| format!(" · {b}")).unwrap_or_default();
                     let status = match t.state {
-                        State::Running => Some(("Đang chạy".to_string(), pal.run, true)),
-                        State::Waiting => Some(("Chờ bạn".to_string(), pal.wait, true)),
+                        State::Running => Some(("Running".to_string(), pal.run, Tag::Pill)),
+                        State::Waiting => Some(("Waiting".to_string(), pal.wait, Tag::Dot)),
                         State::Idle => None, // nothing to say: less text
                     };
                     (kind, self.tab_title(t), format!("{}{branch}", cs::tilde(&cwd)), info.map(|s| s.ctx).filter(|c| *c > 0), status,
@@ -903,17 +925,17 @@ impl App {
                 }
                 let pinned = self.icons.pinned(&key).is_some();
                 resp.context_menu(|ui| {
-                    if ui.button("Đổi icon…").clicked() {
+                    if ui.button("Change icon…").clicked() {
                         acts.push(Act::PickIcon(key.clone(), title.clone(), cwd.clone()));
                     }
-                    if pinned && ui.button("Bỏ icon riêng").clicked() {
+                    if pinned && ui.button("Remove custom icon").clicked() {
                         acts.push(Act::Unpin(key.clone()));
                     }
                     ui.separator();
-                    if ui.button("Mở thư mục trong File Manager").clicked() {
+                    if ui.button(if MAC { "Show in Finder" } else { "Open folder in file manager" }).clicked() {
                         acts.push(Act::OpenDir(cwd.clone()));
                     }
-                    if ui.button("Đóng terminal").clicked() {
+                    if ui.button("Close terminal").clicked() {
                         acts.push(Act::Close(i));
                     }
                 });
@@ -951,7 +973,7 @@ impl App {
                 .cloned()
                 .collect();
             ui.add_space(6.0);
-            let (top, click) = self.section(ui, &format!("GẦN ĐÂY · {}", list.len()), None, self.ui.folded[1]);
+            let (top, click) = self.section(ui, &format!("RECENT · {}", list.len()), None, self.ui.folded[1]);
             if click {
                 self.toggle_fold(1);
             }
@@ -964,9 +986,9 @@ impl App {
                 let branch = s.branch.clone().map(|b| format!(" · {b}")).unwrap_or_default();
                 let elsewhere = self.elsewhere.contains_key(&s.path);
                 let top_right = if elsewhere {
-                    Some(("đang mở".to_string(), pal.run, true))
+                    Some(("open".to_string(), pal.run, Tag::Dot))
                 } else {
-                    Some((cs::ago(&s.last_ts, now), pal.fg_dim, false))
+                    Some((cs::ago(&s.last_ts, now), pal.fg_dim, Tag::Plain))
                 };
                 let title = cs::title(s);
                 // context only when it matters (≥200k): less text in the list
@@ -980,7 +1002,7 @@ impl App {
                     if elsewhere && self.confirm.as_deref() != Some(&s.id) {
                         self.confirm = Some(s.id.clone());
                         let pid = self.elsewhere[&s.path];
-                        self.toast(format!("Phiên này đang mở ở cửa sổ khác (pid {pid}). Bấm lần nữa để vẫn mở."), ui.ctx());
+                        self.toast(format!("This session is open in another window (pid {pid}). Click again to open it anyway."), ui.ctx());
                     } else {
                         self.confirm = None;
                         acts.push(Act::Open(cwd.clone(), Some(s.id.clone())));
@@ -988,17 +1010,17 @@ impl App {
                 }
                 let pinned = self.icons.pinned(&s.id).is_some();
                 resp.context_menu(|ui| {
-                    if ui.button("Đổi icon…").clicked() {
+                    if ui.button("Change icon…").clicked() {
                         acts.push(Act::PickIcon(s.id.clone(), title.clone(), cwd.clone()));
                     }
-                    if pinned && ui.button("Bỏ icon riêng").clicked() {
+                    if pinned && ui.button("Remove custom icon").clicked() {
                         acts.push(Act::Unpin(s.id.clone()));
                     }
                     ui.separator();
-                    if ui.button("Phiên mới ở thư mục này").clicked() {
+                    if ui.button("New session in this folder").clicked() {
                         acts.push(Act::Open(cwd.clone(), None));
                     }
-                    if ui.button("Mở thư mục trong File Manager").clicked() {
+                    if ui.button(if MAC { "Show in Finder" } else { "Open folder in file manager" }).clicked() {
                         acts.push(Act::OpenDir(cwd.clone()));
                     }
                 });
@@ -1043,13 +1065,13 @@ impl App {
                             ui.painter().rect_filled(Rect::from_min_size(track.min, vec2(track.width() * frac, 6.0)), 3.0, col);
                             ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, format!("{}k / 1M", (s.ctx + 500) / 1000), FontId::proportional(12.0), col);
                             let now = chrono::Utc::now().timestamp();
-                            let mut tip = format!("Context lượt cuối: {}k token\nSession {} · pid {pid}\nBắt đầu {} · hoạt động {} trước", (s.ctx + 500) / 1000, s.id, cs::local(&s.first_ts), cs::ago(&s.last_ts, now));
+                            let mut tip = format!("Last turn's context: {}k tokens\nSession {} · pid {pid}\nStarted {} · active {} ago", (s.ctx + 500) / 1000, s.id, cs::local(&s.first_ts), cs::ago(&s.last_ts, now));
                             if s.ctx >= 400_000 {
-                                tip.push_str("\nMỗi lượt gửi lại cả context: /compact hoặc mở phiên mới cho rẻ");
+                                tip.push_str("\nEvery turn resends the whole context: /compact or a new session costs less");
                             }
                             bar_resp.on_hover_text(tip);
                         } else {
-                            ui.add(small(format!("phiên mới · {}", cs::tilde(cwd)), pal.fg_muted));
+                            ui.add(small(format!("new session · {}", cs::tilde(cwd)), pal.fg_muted));
                         }
                         ui.add_space(2.0);
                         // wraps instead of clipping when the tree is narrow
@@ -1057,16 +1079,16 @@ impl App {
                             ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
                             ui.spacing_mut().button_padding = vec2(6.0, 3.0);
                             let b = |t: &str| egui::Button::new(egui::RichText::new(t).size(11.5)).min_size(vec2(0.0, 24.0));
-                            if ui.add(b("/compact")).on_hover_text("Gửi /compact cho Claude ở tab này").clicked() {
+                            if ui.add(b("/compact")).on_hover_text("Send /compact to Claude in this tab").clicked() {
                                 acts.push(Act::Compact(i));
                             }
-                            if ui.add(b("Phiên mới")).on_hover_text("Phiên Claude mới ở cùng thư mục").clicked() {
+                            if ui.add(b("New session")).on_hover_text("New Claude session in the same folder").clicked() {
                                 acts.push(Act::Open(cwd.to_string(), None));
                             }
-                            if ui.add(b("Thư mục")).on_hover_text("Mở thư mục trong File Manager").clicked() {
+                            if ui.add(b("Folder")).on_hover_text(if MAC { "Show in Finder" } else { "Open folder in file manager" }).clicked() {
                                 acts.push(Act::OpenDir(cwd.to_string()));
                             }
-                            if ui.add(b("Đóng").fill(alpha(pal.danger, 0.12))).on_hover_text(k("Đóng terminal (Ctrl+Shift+W)")).clicked() {
+                            if ui.add(b("Close").fill(alpha(pal.danger, 0.12))).on_hover_text(k("Close terminal (Ctrl+Shift+W)")).clicked() {
                                 acts.push(Act::Close(i));
                             }
                         });
@@ -1097,7 +1119,7 @@ impl App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         let b = Rect::from_center_size(top.center() + vec2(0.0, lights / 2.0), vec2(30.0, 28.0));
-        let br = ui.interact(b, egui::Id::unique("rail-expand"), Sense::click()).on_hover_text(k("Hiện cây (Ctrl+Shift+B)"));
+        let br = ui.interact(b, egui::Id::unique("rail-expand"), Sense::click()).on_hover_text(k("Show tree (Ctrl+Shift+B)"));
         if br.hovered() {
             ui.painter().rect_filled(b, 6.0, Color32::from_white_alpha(18));
         }
@@ -1143,10 +1165,10 @@ impl App {
             }
             let pinned = self.icons.pinned(&key).is_some();
             r.context_menu(|ui| {
-                if ui.button("Đổi icon…").clicked() {
+                if ui.button("Change icon…").clicked() {
                     acts.push(Act::PickIcon(key.clone(), title.clone(), cwd.clone()));
                 }
-                if pinned && ui.button("Bỏ icon riêng").clicked() {
+                if pinned && ui.button("Remove custom icon").clicked() {
                     acts.push(Act::Unpin(key.clone()));
                 }
             });
@@ -1157,7 +1179,7 @@ impl App {
             ui.painter().rect_filled(b, 6.0, Color32::from_white_alpha(18));
         }
         ui.painter().text(b.center(), Align2::CENTER_CENTER, "+", FontId::proportional(18.0), pal.fg_muted);
-        if r.on_hover_text(&k("Phiên mới (Ctrl+Shift+T)")).clicked() {
+        if r.on_hover_text(&k("New session (Ctrl+Shift+T)")).clicked() {
             acts.push(Act::NewDlg(None));
         }
     }
@@ -1171,12 +1193,12 @@ impl App {
             ui.label(t(format!("{} terminal", self.tabs.len()), pal.fg_muted));
             let waiting = self.tabs.iter().filter(|t| t.state == State::Waiting).count();
             if waiting > 0 {
-                ui.label(t(format!("{waiting} chờ bạn"), pal.wait));
+                ui.label(t(format!("{waiting} waiting"), pal.wait));
             }
-            ui.label(t(k("Ctrl+Shift+B ẩn/hiện cây · Ctrl+Shift+K tìm · Ctrl+Shift+J tới phiên chờ · Ctrl+Shift+T phiên mới · Alt+1–9 chuyển tab"), pal.fg_dim));
+            ui.label(t(k("Ctrl+Shift+B tree · Ctrl+Shift+K search · Ctrl+Shift+J next waiting · Ctrl+Shift+T new session · Alt+1–9 switch tab"), pal.fg_dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
-                ui.label(t(format!("{} phiên", self.sessions.len()), pal.fg_muted));
+                ui.label(t(format!("{} sessions", self.sessions.len()), pal.fg_muted));
             });
         });
     }
@@ -1205,10 +1227,10 @@ impl App {
         let pinned = self.icons.pinned(&pick.key).map(String::from);
         let resp = egui::Modal::new(egui::Id::unique("icon-picker")).show(ctx, |ui| {
             ui.set_width(560.0);
-            ui.label(egui::RichText::new("Đổi icon").size(15.0).color(pal.fg_strong));
+            ui.label(egui::RichText::new("Change icon").size(15.0).color(pal.fg_strong));
             ui.label(egui::RichText::new(&pick.title).size(12.0).color(pal.fg_muted));
             ui.add_space(6.0);
-            let te = ui.add(egui::TextEdit::singleline(&mut pick.query).hint_text("Tìm icon Papirus theo tên: phone, git, music, android…").desired_width(f32::INFINITY));
+            let te = ui.add(egui::TextEdit::singleline(&mut pick.query).hint_text("Search Papirus icons by name: phone, git, music, android…").desired_width(f32::INFINITY));
             if ui.input(|i| i.key_pressed(Key::Escape)) {
                 done = true;
             }
@@ -1227,21 +1249,21 @@ impl App {
                     }
                 });
                 if uris.is_empty() {
-                    ui.label(egui::RichText::new("Không có icon nào khớp").color(pal.fg_dim));
+                    ui.label(egui::RichText::new("No matching icons").color(pal.fg_dim));
                 }
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let label = format!("Tự động ({auto})");
-                if ui.add_enabled(pinned.is_some(), egui::Button::new(label)).on_hover_text("Bỏ icon riêng, dùng lại luật trong icons.toml").clicked() {
+                let label = format!("Automatic ({auto})");
+                if ui.add_enabled(pinned.is_some(), egui::Button::new(label)).on_hover_text("Drop the custom icon, back to the icons.toml rules").clicked() {
                     chosen = Some(None);
                 }
-                if ui.button("Sửa luật icons.toml").clicked() {
+                if ui.button("Edit icons.toml rules").clicked() {
                     let path = crate::icons::Icons::config_path();
                     let _ = if MAC { std::process::Command::new("open").arg("-t").arg(path).spawn() } else { std::process::Command::new("xdg-open").arg(path).spawn() };
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Đóng").clicked() {
+                    if ui.button("Close").clicked() {
                         done = true;
                     }
                 });
@@ -1265,15 +1287,15 @@ impl App {
         let mut pick: Option<String> = None;
         let resp = egui::Modal::new(egui::Id::unique("new-session")).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.label(egui::RichText::new("Phiên Claude mới").size(15.0).color(self.pal.fg_strong));
+            ui.label(egui::RichText::new("New Claude session").size(15.0).color(self.pal.fg_strong));
             ui.add_space(4.0);
-            let te = ui.add(egui::TextEdit::singleline(&mut dlg.path).hint_text("Thư mục, ví dụ ~/android.repo/blood-sugar").desired_width(f32::INFINITY));
+            let te = ui.add(egui::TextEdit::singleline(&mut dlg.path).hint_text("Folder, e.g. ~/android.repo/blood-sugar").desired_width(f32::INFINITY));
             te.request_focus();
             if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !dlg.path.trim().is_empty() {
                 pick = Some(dlg.path.trim().to_string());
             }
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("THƯ MỤC GẦN ĐÂY").size(11.0).color(self.pal.header));
+            ui.label(egui::RichText::new("RECENT FOLDERS").size(11.0).color(self.pal.header));
             for d in &dlg.dirs {
                 if ui.add(egui::Button::new(cs::tilde(d)).frame(false)).clicked() {
                     pick = Some(d.clone());
@@ -1281,10 +1303,10 @@ impl App {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Mở").clicked() && !dlg.path.trim().is_empty() {
+                if ui.button("Open").clicked() && !dlg.path.trim().is_empty() {
                     pick = Some(dlg.path.trim().to_string());
                 }
-                if ui.button("Huỷ").clicked() {
+                if ui.button("Cancel").clicked() {
                     close = true;
                 }
             });
@@ -1298,7 +1320,7 @@ impl App {
                 acts.push(Act::Open(p, None));
                 close = true;
             } else {
-                self.toast(format!("không có thư mục {p}"), ctx);
+                self.toast(format!("no such folder: {p}"), ctx);
             }
         }
         if close {
@@ -1347,7 +1369,7 @@ impl eframe::App for App {
         if now - self.last_icon_check > 2.0 {
             self.last_icon_check = now;
             match self.icons.reload_if_changed() {
-                Some(Ok(())) => self.toast("Đã nạp lại luật icon (icons.toml)".into(), &ctx),
+                Some(Ok(())) => self.toast("Reloaded the icon rules (icons.toml)".into(), &ctx),
                 Some(Err(e)) => self.toast(e, &ctx),
                 None => {}
             }
@@ -1390,7 +1412,7 @@ impl eframe::App for App {
                 }
                 _ => {
                     let r = ui.max_rect();
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, k("Chọn một phiên bên trái, hoặc Ctrl+Shift+T để mở phiên mới"), FontId::proportional(14.0), pal.fg_dim);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, k("Pick a session on the left, or Ctrl+Shift+T for a new one"), FontId::proportional(14.0), pal.fg_dim);
                 }
             }
             // files dropped from the file manager → their paths, quoted, into the terminal
@@ -1399,7 +1421,7 @@ impl eframe::App for App {
                 let r = ui.max_rect().shrink(12.0);
                 ui.painter().rect_filled(r, 10.0, alpha(pal.accent, 0.14));
                 ui.painter().rect_stroke(r, 10.0, Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Thả để dán đường dẫn vào terminal", FontId::proportional(16.0), pal.fg_strong);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Drop to paste the path into the terminal", FontId::proportional(16.0), pal.fg_strong);
             }
             let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().to_string()).collect());
             if !dropped.is_empty() {

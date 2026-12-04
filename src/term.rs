@@ -572,7 +572,7 @@ impl Terminal {
                 let (pt, _) = self.point_at(rect, p, offset);
                 if let Some(link) = link_at(&self.term.lock(), pt) {
                     open_url(&link.url);
-                    self.notice = Some((format!("Mở {}", right_trunc_chars(&link.url, 60)), now));
+                    self.notice = Some((format!("Opening {}", right_trunc_chars(&link.url, 60)), now));
                 }
             }
         } else if resp.clicked() {
@@ -595,7 +595,7 @@ impl Terminal {
                 self.copy_selection(&ctx, now);
                 ui.close();
             }
-            if ui.button("Dán").clicked() {
+            if ui.button("Paste").clicked() {
                 if let Some(t) = wl_paste() {
                     self.paste(&t);
                 }
@@ -891,7 +891,7 @@ impl Terminal {
             }
         }
         if offset > 0 {
-            let t = format!("↑ {offset} dòng · Shift+PgDn hoặc gõ phím để về cuối");
+            let t = format!("↑ {offset} lines · Shift+PgDn or type to jump to the bottom");
             painter.text(rect.right_top() + vec2(-12.0, 8.0), egui::Align2::RIGHT_TOP, t, FontId::proportional(12.0), pal.ansi[8]);
         }
     }
@@ -902,7 +902,7 @@ impl Terminal {
             let n = t.chars().count();
             ctx.copy_text(t.clone());
             ctx.output_mut(|o| o.commands.push(egui::OutputCommand::TextSelectionSettled(t)));
-            self.notice = Some((format!("Đã copy {n} ký tự"), now));
+            self.notice = Some((format!("Copied {n} characters"), now));
         }
     }
 

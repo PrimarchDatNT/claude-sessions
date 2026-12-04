@@ -42,9 +42,9 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSDesktopFolderUsageDescription</key><string>Các phiên Claude Code chạy trong thư mục của chúng.</string>
-  <key>NSDocumentsFolderUsageDescription</key><string>Các phiên Claude Code chạy trong thư mục của chúng.</string>
-  <key>NSDownloadsFolderUsageDescription</key><string>Các phiên Claude Code chạy trong thư mục của chúng.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>Claude Code sessions run in their own folders.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>Claude Code sessions run in their own folders.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Claude Code sessions run in their own folders.</string>
 </dict>
 </plist>
 EOF

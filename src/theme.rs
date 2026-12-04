@@ -54,7 +54,7 @@ impl Default for Palette {
             sel_off: hex(0x37373d),
             danger: hex(0xf28b82),
             accent: hex(0x41c77c),
-            run: hex(0x4fb3c8),
+            run: hex(0x41c77c), // green, as the accent: a running Claude
             wait: hex(0xe8b33c),
             term_bg: hex(0x161617),
         }
