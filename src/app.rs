@@ -694,6 +694,11 @@ fn paint_icon(p: &egui::Painter, r: Rect, k: Kind, dim: bool) {
     }
 }
 
+/// A row's box (hover, selection) inside its allocated rect
+fn row_bg(rect: Rect) -> Rect {
+    Rect::from_min_max(pos2(rect.left() + ROW_X - 7.0, rect.top() + 2.0), pos2(rect.right() - 8.0, rect.bottom() - 2.0))
+}
+
 /// How a row's top-right text is drawn
 #[derive(Clone, Copy, PartialEq)]
 enum Tag {
@@ -727,11 +732,9 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
         ui.add_space(ROW_GAP);
         let p = ui.painter();
-        let bg = Rect::from_min_max(pos2(rect.left() + ROW_X - 7.0, rect.top() + 2.0), pos2(rect.right() - 8.0, rect.bottom() - 2.0));
-        if d.selected {
-            p.rect_filled(bg, 8.0, alpha(pal.accent, 0.16));
-            p.rect_stroke(bg, 8.0, Stroke::new(1.0, alpha(pal.accent, 0.65)), egui::StrokeKind::Inside);
-        } else if resp.hovered() {
+        let bg = row_bg(rect);
+        // selected: the open-tab list draws one card around the row and its details
+        if !d.selected && resp.hovered() {
             p.rect_filled(bg, 8.0, Color32::from_white_alpha(10));
         }
         let mid = rect.center().y;
@@ -916,7 +919,10 @@ impl App {
                 let key = sid.clone().unwrap_or_else(|| format!("tab-{}", self.tabs[i].id));
                 let icon = self.icons.for_session(&key, &cwd, &title);
                 let d = RowData { kind, icon, title: &title, sub, top_right: status, ctx, chip, selected, dim: false };
+                // the selected tab's card goes under its row and details, painted once their height is known
+                let card = ui.painter().add(egui::Shape::Noop);
                 let (resp, mid) = self.row(ui, &d);
+                let row_rect = resp.rect;
                 let blink = self.tabs[i].attention && (ui.input(|i| i.time) * 2.0) as i64 % 2 == 0;
                 let stub = if selected { pal.accent } else if self.tabs[i].state == State::Waiting && (blink || !self.tabs[i].attention) { pal.wait } else { pal.guide };
                 mids.push((mid, stub));
@@ -940,7 +946,11 @@ impl App {
                     }
                 });
                 if selected {
-                    self.details(ui, i, mid, sid, pid, &cwd, acts);
+                    let bg = row_bg(row_rect);
+                    let bottom = self.details(ui, i, bg, sid, pid, &cwd, acts);
+                    let r = Rect::from_min_max(bg.min, pos2(bg.right(), bottom));
+                    let stroke = Stroke::new(1.0, alpha(pal.accent, 0.65));
+                    ui.painter().set(card, egui::epaint::RectShape::new(r, 8.0, alpha(pal.accent, 0.12), stroke, egui::StrokeKind::Inside));
                 }
             }
             self.connectors(ui, top, &mids);
@@ -1030,26 +1040,23 @@ impl App {
         });
     }
 
-    /// The selected tab's details, drawn as a child node of its row: a link runs down from under the row's
-    /// icon and turns into this box, which sits one level in (under the icon), so it can't be read as
-    /// belonging to the row below it.
-    fn details(&self, ui: &mut egui::Ui, i: usize, row_mid: f32, sid: Option<String>, pid: u32, cwd: &str, acts: &mut Vec<Act>) {
+    /// The selected tab's details, under its row in the same card (`bg` = the row's box; the caller paints the
+    /// card from its top to the returned bottom): a hairline, then model, context bar and buttons.
+    fn details(&self, ui: &mut egui::Ui, i: usize, bg: Rect, sid: Option<String>, pid: u32, cwd: &str, acts: &mut Vec<Act>) -> f32 {
         let pal = self.pal;
         let info = self.info(&sid);
-        let link_x = ui.max_rect().left() + ROW_X + ICON / 2.0 + 2.0; // the row's icon center
-        let left = link_x + 7.0; // like a row's box: 7 px right of its connector
-        let width = ui.max_rect().right() - 8.0 - left;
-        let frame = egui::Frame::new()
-            .fill(pal.bg_main)
-            .corner_radius(6)
-            .stroke(Stroke::new(1.0, alpha(pal.accent, 0.35)))
-            .inner_margin(egui::Margin { left: 10, right: 10, top: 9, bottom: 10 });
-        ui.add_space(2.0);
-        let mut panel = Rect::NOTHING;
-        ui.horizontal(|ui| {
-                ui.add_space(left - ui.max_rect().left());
-                ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    panel = frame.show(ui, |ui| {
+        let left = bg.left() + 1.0;
+        let width = bg.width() - 2.0;
+        let frame = egui::Frame::new().inner_margin(egui::Margin { left: 9, right: 9, top: 0, bottom: 10 });
+        // a hairline across the card between the row and its details, which start about as far below it as the
+        // row's text ends above it
+        ui.painter().hline(bg.left() + 10.0..=bg.right() - 10.0, bg.bottom(), Stroke::new(1.0, alpha(pal.accent, 0.3)));
+        let place = egui::UiBuilder::new()
+            .max_rect(Rect::from_min_size(pos2(left, bg.bottom() + 8.0), vec2(width, f32::INFINITY)))
+            .layout(egui::Layout::top_down(egui::Align::Min));
+        let panel = ui
+            .scope_builder(place, |ui| {
+                    frame.show(ui, |ui| {
                         ui.set_width(width - 20.0);
                         ui.spacing_mut().item_spacing.y = 8.0;
                         let small = |t: String, c: Color32| egui::Label::new(egui::RichText::new(t).size(11.5).color(c)).truncate();
@@ -1094,19 +1101,11 @@ impl App {
                         });
                     })
                     .response
-                    .rect;
-                })
-            });
-        // the link: down from under the icon, rounded turn into the box at its first line
-        let (top, y, r) = (row_mid + ICON / 2.0 + 3.0, panel.top() + 17.0, 6.0);
-        let mut pts = vec![pos2(link_x, top)];
-        pts.extend((0..=6).map(|k| {
-            let a = std::f32::consts::FRAC_PI_2 * k as f32 / 6.0; // quarter circle, from going down to going right
-            pos2(link_x + r - r * a.cos(), y - r + r * a.sin())
-        }));
-        pts.push(pos2(panel.left() + 1.0, y));
-        ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, pal.accent)));
+                    .rect
+            })
+            .inner;
         ui.add_space(6.0);
+        panel.bottom()
     }
 
     /// Collapsed tree: a narrow rail with the open tabs' icons (status dot, selected bar), » to expand, + new.
