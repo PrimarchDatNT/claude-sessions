@@ -1,10 +1,9 @@
-//! cs: pick any Claude Code session on this machine (every project dir) and resume it.
+//! cs: pick any Claude Code session on this machine (every project dir) and open it in a new terminal window.
 //!
 //! Reads ~/.claude/projects/*/<session>.jsonl incrementally (cache in ~/.cache/cs/index.json),
 //! shows time, dir, title, branch, last-turn context size and whether the session is open now.
-//! Enter resume · t new Konsole tab · n new session in that dir · o cd only · / filter · g group · q quit.
-//! With `--emit FILE` (used by the fish function `cs`) it writes the chosen dir + action for the shell
-//! to run, so the shell ends up in the project dir; without it, it chdirs and execs claude itself.
+//! Enter: new window (TRE `terminal`, e.g. konsole-zed) in the session's dir running `cl --resume ID`, then cs quits.
+//! n: same, new session in that dir · / filter · g group · r reload · q quit.
 
 use chrono::{DateTime, Local, Utc};
 use memchr::memmem;
@@ -17,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
@@ -410,7 +408,6 @@ fn kfmt(n: u64) -> String {
 enum Action {
     Resume,
     New,
-    Cd,
 }
 
 struct App {
@@ -564,53 +561,59 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     f.render_widget(Paragraph::new(lines), prev);
 
     let keys = if app.searching {
-        " gõ để lọc · ↑↓ chọn · Enter resume · Esc thôi lọc · Tab giữ lọc"
+        " gõ để lọc · ↑↓ chọn · Enter mở · Esc thôi lọc · Tab giữ lọc"
     } else {
-        " Enter resume · t tab mới · n phiên mới ở đây · o chỉ cd · / tìm · g gom thư mục · r làm mới · q thoát"
+        " Enter mở cửa sổ mới · n phiên mới ở thư mục này · / tìm · g gom thư mục · r làm mới · q thoát"
     };
     f.render_widget(Paragraph::new(Span::styled(keys, Style::default().fg(Color::DarkGray))), foot);
 }
 
-fn claude_cmd() -> Vec<String> {
-    std::env::var("CS_CLAUDE").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "claude".into())
-        .split_whitespace().map(String::from).collect()
-}
-
-/// New tab in the Konsole window cs runs in (D-Bus newSession), the command handed over through
-/// ~/.cache/cs/pending.tsv and run by ~/.config/fish/conf.d/cs-pending.fish (Konsole blocks runCommand
-/// unless its security-sensitive D-Bus API is enabled). Outside Konsole: a new terminal window.
-fn open_tab(s: &Info) -> Result<String, String> {
-    let dir = s.cwd.clone().unwrap_or_default();
-    let cmd = claude_cmd().join(" ");
-    if let (Ok(svc), Ok(win)) = (std::env::var("KONSOLE_DBUS_SERVICE"), std::env::var("KONSOLE_DBUS_WINDOW")) {
-        let pending = home().join(".cache/cs/pending.tsv");
-        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let real = fs::canonicalize(&dir).map(|p| p.to_string_lossy().to_string()).unwrap_or(dir.clone());
-        let mut f = fs::OpenOptions::new().create(true).append(true).open(&pending).map_err(|e| e.to_string())?;
-        writeln!(f, "{now}\t{real}\t{}\t{cmd}", s.id).map_err(|e| e.to_string())?;
-        let q = |args: &[&str]| -> Option<String> {
-            let o = Command::new("qdbus6").args(args).stderr(Stdio::null()).output().ok()?;
-            o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        };
-        let profile = q(&[&svc, &win, "defaultProfile"]).unwrap_or_default();
-        return match q(&[&svc, &win, "newSession", &profile, &dir]) {
-            Some(n) => Ok(format!("đã mở tab mới (session {n}): {}", right_trunc(&title(s), 50))),
-            None => Err("qdbus6 newSession lỗi: thử Enter thay vì t".into()),
-        };
+/// claude command run inside the new window's fish: $CS_CLAUDE, else the user's `cl` function if it exists.
+fn claude_cmd() -> String {
+    if let Ok(c) = std::env::var("CS_CLAUDE") {
+        if !c.trim().is_empty() {
+            return c;
+        }
     }
-    let term = std::env::var("CS_TERMINAL").unwrap_or_else(|_| "konsole".into());
-    let mut parts = term.split_whitespace();
-    let prog = parts.next().unwrap_or("konsole").to_string();
-    Command::new(&prog)
-        .args(parts)
-        .args(["--workdir", &dir, "-e", "fish", "-C", &format!("{cmd} --resume {}", s.id)])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn()
-        .map(|_| format!("đã mở cửa sổ mới: {}", right_trunc(&title(s), 50)))
-        .map_err(|e| format!("không mở được {prog}: {e}"))
+    if home().join(".config/fish/functions/cl.fish").exists() { "cl".into() } else { "claude".into() }
 }
 
-fn run_ui(all: Vec<Info>) -> std::io::Result<Option<(Info, Action)>> {
+/// terminal: $CS_TERMINAL, else `terminal = ...` from ~/.config/tre/config, else konsole.
+fn terminal_cmd() -> Vec<String> {
+    let from_env = std::env::var("CS_TERMINAL").ok().filter(|s| !s.trim().is_empty());
+    let from_tre = || {
+        fs::read_to_string(home().join(".config/tre/config")).ok()?.lines().find_map(|l| {
+            let l = l.split('#').next()?.trim();
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == "terminal" && !v.trim().is_empty()).then(|| v.trim().to_string())
+        })
+    };
+    from_env.or_else(from_tre).unwrap_or_else(|| "konsole".into()).split_whitespace().map(String::from).collect()
+}
+
+/// New terminal window in the session's dir running claude (fish -C: after claude exits the window stays a shell
+/// in that dir). setsid -f detaches it, so closing the window cs ran in does not take it down.
+fn spawn_window(s: &Info, action: Action) -> Result<String, String> {
+    let dir = s.cwd.clone().unwrap_or_default();
+    if !Path::new(&dir).is_dir() {
+        return Err(format!("thư mục không còn: {dir}"));
+    }
+    let run = match action {
+        Action::Resume => format!("{} --resume {}", claude_cmd(), s.id),
+        Action::New => claude_cmd(),
+    };
+    let term = terminal_cmd();
+    let mut cmd = Command::new("setsid");
+    cmd.arg("-f").args(&term).args(["--workdir", &dir, "-e", "fish", "-C", &run]);
+    cmd.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    match cmd.status() {
+        Ok(st) if st.success() => Ok(format!("đã mở cửa sổ mới: {} ({})", right_trunc(&title(s), 60), tilde(&dir))),
+        Ok(st) => Err(format!("{} thoát với mã {st}", term.join(" "))),
+        Err(e) => Err(format!("không chạy được setsid/{}: {e}", term.first().map(String::as_str).unwrap_or("?"))),
+    }
+}
+
+fn run_ui(all: Vec<Info>) -> std::io::Result<Option<String>> {
     let mut app = App::new(all);
     let mut terminal = ratatui::init();
     let res = loop {
@@ -637,11 +640,14 @@ fn run_ui(all: Vec<Info>) -> std::io::Result<Option<(Info, Action)>> {
                 if let Some(pid) = app.running.get(&s.path) {
                     if app.confirm != Some(i) {
                         app.confirm = Some(i);
-                        app.msg = format!("phiên này đang mở ở cửa sổ khác (pid {pid}): Enter lần nữa để vẫn resume (2 nơi cùng ghi một phiên)");
+                        app.msg = format!("phiên này đang mở ở cửa sổ khác (pid {pid}): Enter lần nữa để vẫn mở (2 nơi cùng ghi một phiên)");
                         continue;
                     }
                 }
-                break Some((s, Action::Resume));
+                match spawn_window(&s, Action::Resume) {
+                    Ok(m) => break Some(m),
+                    Err(e) => app.msg = e,
+                }
             }
             KeyCode::Esc if app.searching => {
                 app.searching = false;
@@ -676,21 +682,12 @@ fn run_ui(all: Vec<Info>) -> std::io::Result<Option<(Info, Action)>> {
                 app.refilter();
                 app.msg = "đã làm mới".into();
             }
-            KeyCode::Char('t') => {
-                if let Some(s) = app.selected().cloned() {
-                    app.msg = match open_tab(&s) {
-                        Ok(m) | Err(m) => m,
-                    };
-                }
-            }
             KeyCode::Char('n') => {
                 if let Some(s) = app.selected().cloned() {
-                    break Some((s, Action::New));
-                }
-            }
-            KeyCode::Char('o') => {
-                if let Some(s) = app.selected().cloned() {
-                    break Some((s, Action::Cd));
+                    match spawn_window(&s, Action::New) {
+                        Ok(m) => break Some(m),
+                        Err(e) => app.msg = e,
+                    }
                 }
             }
             _ => {}
@@ -724,7 +721,7 @@ fn list(all: &[Info]) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("cs: chọn phiên Claude Code ở mọi thư mục rồi resume.\n\n  cs              mở TUI (hàm fish `cs` để sau khi thoát claude vẫn đứng trong thư mục project)\n  cs --list       in danh sách (không TUI)\n  cs --emit FILE  ghi lựa chọn cho shell: dòng 1 thư mục, dòng 2 `resume ID` | `new` | trống\n\nPhím: Enter resume · t tab Konsole mới · n phiên mới ở thư mục đó · o chỉ cd · / tìm (không dấu cũng được) · g gom thư mục · r làm mới · q thoát\nCS_CLAUDE: lệnh claude dùng để chạy (mặc định `claude`; hàm fish đặt `cl`).");
+        println!("cs: chọn phiên Claude Code ở mọi thư mục, mở nó trong một cửa sổ terminal mới.\n\n  cs          mở danh sách\n  cs --list   in danh sách (không TUI)\n\nPhím: Enter mở cửa sổ mới (resume) · n phiên mới ở thư mục đó · / tìm (không dấu cũng được) · g gom thư mục · r làm mới · q thoát\nTerminal: $CS_TERMINAL, không có thì dòng `terminal =` trong ~/.config/tre/config, không có nữa thì konsole.\nLệnh claude: $CS_CLAUDE, không có thì `cl` (hàm fish) nếu có, không thì `claude`.");
         return;
     }
     let all = load_sessions();
@@ -732,42 +729,13 @@ fn main() {
         list(&all);
         return;
     }
-    let emit = args.iter().position(|a| a == "--emit").and_then(|i| args.get(i + 1)).cloned();
-    let choice = match run_ui(all) {
-        Ok(c) => c,
+    match run_ui(all) {
+        Ok(Some(msg)) => println!("{msg}"),
+        Ok(None) => {}
         Err(e) => {
             ratatui::restore();
             eprintln!("cs: {e}");
             std::process::exit(1);
         }
-    };
-    let Some((s, action)) = choice else { return };
-    let dir = s.cwd.clone().unwrap_or_default();
-    if let Some(path) = emit {
-        let line2 = match action {
-            Action::Resume => format!("resume {}", s.id),
-            Action::New => "new".into(),
-            Action::Cd => String::new(),
-        };
-        if let Ok(mut f) = File::create(path) {
-            let _ = writeln!(f, "{dir}\n{line2}");
-        }
-        return;
     }
-    if action == Action::Cd {
-        println!("{dir}\n(chạy qua hàm fish `cs` thì shell tự cd vào đây)");
-        return;
-    }
-    if let Err(e) = std::env::set_current_dir(&dir) {
-        eprintln!("cs: không vào được {dir}: {e}");
-        std::process::exit(1);
-    }
-    let mut cmd = claude_cmd();
-    if action == Action::Resume {
-        cmd.push("--resume".into());
-        cmd.push(s.id.clone());
-    }
-    let err = Command::new(&cmd[0]).args(&cmd[1..]).exec();
-    eprintln!("cs: không chạy được {}: {err}", cmd[0]);
-    std::process::exit(1);
 }
