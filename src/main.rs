@@ -7,6 +7,7 @@
 
 mod app;
 mod hooks;
+mod icons;
 mod term;
 mod theme;
 

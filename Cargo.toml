@@ -8,6 +8,7 @@ alacritty_terminal = "0.26"
 chrono = "0.4.45"
 cs = { version = "0.1.0", path = "../cs" }
 eframe = "0.37"
+egui_extras = { version = "0.37", features = ["svg", "file"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2.191"
 serde = { version = "1.0.229", features = ["derive"] }

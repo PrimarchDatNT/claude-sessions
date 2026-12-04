@@ -16,7 +16,7 @@ const ROW_H: f32 = 56.0;
 const ROW_GAP: f32 = 3.0;
 const LINE_X: f32 = 18.0; // vertical connector, under the section caret
 const ROW_X: f32 = 32.0; // icon column
-const ICON: f32 = 30.0;
+const ICON: f32 = 34.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -92,6 +92,7 @@ pub struct App {
     claude: String,
     term_font: f32,
     folded: [bool; 2],
+    icons: crate::icons::Icons,
 }
 
 fn home() -> String {
@@ -109,6 +110,7 @@ fn state_file() -> PathBuf {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         let pal = Palette::default();
         theme::apply(&cc.egui_ctx, &pal);
         let demo = shot.is_some() || std::env::var_os("CSA_DEMO").is_some();
@@ -133,6 +135,7 @@ impl App {
             demo,
             claude: claude.into(),
             term_font: 13.5,
+            icons: crate::icons::Icons::new(),
             folded: std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
         };
         app.rescan();
@@ -498,6 +501,8 @@ fn paint_icon(p: &egui::Painter, r: Rect, k: Kind, dim: bool) {
 
 struct RowData<'a> {
     kind: Kind,
+    /// Papirus icon (file:// URI); the vector fallback is drawn without it
+    icon: Option<String>,
     title: &'a str,
     sub: String,
     /// line 1, right: status ("Đang chạy", with a dot) or the time for recent sessions
@@ -525,7 +530,15 @@ impl App {
         }
         let mid = rect.center().y;
         let icon = Rect::from_center_size(pos2(rect.left() + ROW_X + ICON / 2.0 + 2.0, mid), vec2(ICON, ICON));
-        paint_icon(p, icon, d.kind, d.dim && !d.selected);
+        match &d.icon {
+            Some(uri) => {
+                let img = egui::Image::new(uri.clone());
+                let img = if d.dim && !d.selected { img.tint(Color32::from_white_alpha(225)) } else { img };
+                img.paint_at(ui, icon);
+            }
+            None => paint_icon(ui.painter(), icon, d.kind, d.dim && !d.selected),
+        }
+        let p = ui.painter();
         let x = icon.right() + 12.0;
         let right_edge = bg.right() - 10.0;
         let (y1, y2) = (mid - 18.0, mid + 3.0);
@@ -679,7 +692,9 @@ impl App {
                      self.sel == Some(i), t.session.clone(), t.term.pid, cwd)
                 };
                 let chip = (i < 9).then(|| format!("Alt {}", i + 1));
-                let d = RowData { kind, title: &title, sub, top_right: status, ctx, chip, selected, dim: false };
+                let key = sid.clone().unwrap_or_else(|| format!("tab-{}", self.tabs[i].id));
+                let icon = self.icons.for_session(&key, &cwd, &title);
+                let d = RowData { kind, icon, title: &title, sub, top_right: status, ctx, chip, selected, dim: false };
                 let (resp, mid) = self.row(ui, &d);
                 let blink = self.tabs[i].attention && (ui.input(|i| i.time) * 2.0) as i64 % 2 == 0;
                 let stub = if selected { pal.accent } else if self.tabs[i].state == State::Waiting && (blink || !self.tabs[i].attention) { pal.wait } else { pal.guide };
@@ -749,7 +764,8 @@ impl App {
                 let title = cs::title(s);
                 // context only when it matters (≥200k): less text in the list
                 let ctx = Some(s.ctx).filter(|c| *c >= 200_000);
-                let d = RowData { kind, title: &title, sub: format!("{}{branch}", cs::tilde(&cwd)), top_right, ctx, chip: None, selected: false, dim: true };
+                let icon = self.icons.for_session(&s.id, &cwd, &title);
+                let d = RowData { kind, icon, title: &title, sub: format!("{}{branch}", cs::tilde(&cwd)), top_right, ctx, chip: None, selected: false, dim: true };
                 let (resp, mid) = self.row(ui, &d);
                 mids.push((mid, pal.guide));
                 let resp = resp.on_hover_text(s.last_prompt.clone().unwrap_or_default());
