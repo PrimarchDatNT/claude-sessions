@@ -692,27 +692,29 @@ impl Terminal {
         let colors = content.colors;
         let sel = content.selection;
         let origin = (rect.min + vec2(PAD, PAD)).round_to_pixels(ui.ctx().pixels_per_point());
-        // half a device pixel: measured against Ghostty with font-thicken, the same amount of ink per glyph
+        // second pass half a device pixel right at half opacity: against Ghostty with font-thicken (same text,
+        // 1x screen) the same ink and contrast per glyph; at full opacity it looked too heavy
         let thick = if thicken { 0.5 / ui.ctx().pixels_per_point() } else { 0.0 };
         let cell = self.cell;
         // draws `text` with its first glyph's left edge at x (or centered in `center_w` when given); every glyph
-        // advanced by one cell. With `thick`, drawn a second time `thick` points to the right (sub-pixel, as the
-        // galley's leading space: galley positions are rounded to pixels) to widen stems, like Ghostty's font-thicken.
+        // advanced by one cell. With `thick`, drawn a second time `thick` points to the right at half opacity
+        // (sub-pixel, as the galley's leading space: galley positions are rounded to pixels) to widen stems,
+        // like Ghostty's font-thicken.
         let draw = |text: &str, x: f32, y: f32, center_w: Option<f32>, b: bool, c: Color32| {
             let (font_id, adv) = if b { (bold.clone(), self.advance.1) } else { (font.clone(), self.advance.0) };
-            let job = |lead: f32| {
+            let job = |lead: f32, c: Color32| {
                 let format = egui::TextFormat { font_id: font_id.clone(), color: c, extra_letter_spacing: cell.x - adv, ..Default::default() };
                 let mut j = egui::text::LayoutJob::default();
                 j.append(text, lead, format);
                 painter.layout_job(j)
             };
-            let g = job(0.0);
+            let g = job(0.0, c);
             let x = match center_w {
                 Some(w) => x + (w - (g.size().x - (cell.x - adv))) / 2.0,
                 None => x,
             };
             if thick > 0.0 {
-                painter.galley(pos2(x, y), job(thick), c);
+                painter.galley(pos2(x, y), job(thick, c.gamma_multiply(0.5)), c);
             }
             painter.galley(pos2(x, y), g, c);
         };
