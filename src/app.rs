@@ -330,7 +330,8 @@ impl App {
                     acts.push(Act::Select(k));
                 }
             }
-            if let Some(s) = self.sel {
+            // scrollback keys only for a plain shell; Claude's fullscreen UI handles them itself
+            if let Some(s) = self.sel.filter(|&s| !self.tabs[s].term.alt_screen()) {
                 if i.consume_key(Modifiers::SHIFT, Key::PageUp) {
                     self.tabs[s].term.scroll(alacritty_terminal::grid::Scroll::PageUp);
                 }

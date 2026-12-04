@@ -62,6 +62,7 @@ pub struct Terminal {
     cell: Vec2,
     preedit: String,
     scroll_acc: f32,
+    notice: Option<(String, f64)>,
     pub focus_next: bool,
 }
 
@@ -181,6 +182,7 @@ impl Terminal {
             cell: vec2(8.0, 16.0),
             preedit: String::new(),
             scroll_acc: 0.0,
+            notice: None,
             focus_next: true,
         })
     }
@@ -274,9 +276,19 @@ impl Terminal {
         });
         let focused = resp.has_focus();
 
-        // selection with the mouse
+        // selection: drag, double-click = word, triple-click = line. Always local (Claude turns on mouse
+        // reporting, but selecting must still work without Shift). Copied as soon as the mouse is released,
+        // because Claude redraws all the time and a selection may not survive until a key press.
         let offset = self.term.lock().grid().display_offset();
-        if resp.drag_started_by(egui::PointerButton::Primary) {
+        let now = ui.input(|i| i.time);
+        if resp.triple_clicked() || resp.double_clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (pt, side) = self.point_at(rect, p, offset);
+                let ty = if resp.triple_clicked() { SelectionType::Lines } else { SelectionType::Semantic };
+                self.term.lock().selection = Some(Selection::new(ty, pt, side));
+                self.copy_selection(&ctx, now);
+            }
+        } else if resp.drag_started_by(egui::PointerButton::Primary) {
             if let Some(p) = resp.interact_pointer_pos() {
                 let (pt, side) = self.point_at(rect, p, offset);
                 self.term.lock().selection = Some(Selection::new(SelectionType::Simple, pt, side));
@@ -288,9 +300,25 @@ impl Terminal {
                     sel.update(pt, side);
                 }
             }
+        } else if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            self.copy_selection(&ctx, now);
         } else if resp.clicked() {
             self.term.lock().selection = None;
         }
+        resp.context_menu(|ui| {
+            let has_sel = self.term.lock().selection_to_string().is_some_and(|s| !s.is_empty());
+            if ui.add_enabled(has_sel, egui::Button::new("Copy")).clicked() {
+                self.copy_selection(&ctx, now);
+                ui.close();
+            }
+            if ui.button("Dán").clicked() {
+                if let Some(t) = wl_paste() {
+                    self.paste(&t);
+                }
+                self.focus_next = true;
+                ui.close();
+            }
+        });
 
         if focused {
             self.handle_input(&ctx, rect);
@@ -307,14 +335,15 @@ impl Terminal {
                     _ => 0.0,
                 }).sum()
             });
-            self.scroll_acc += lines * 3.0_f32.min(if lines.abs() < 1.0 { 1.0 } else { 3.0 });
+            self.scroll_acc += lines * if lines.abs() < 1.0 { 1.0 } else { 3.0 };
             let n = self.scroll_acc.trunc() as i32;
             if n != 0 {
                 self.scroll_acc -= n as f32;
-                let alt = self.term.lock().mode().contains(TermMode::ALT_SCREEN);
-                if alt {
-                    let key = if n > 0 { "\x1b[A" } else { "\x1b[B" };
-                    self.write(key.repeat(n.unsigned_abs() as usize));
+                let mode = *self.term.lock().mode();
+                let pos = ui.input(|i| i.pointer.hover_pos()).unwrap_or(rect.center());
+                let (pt, _) = self.point_at(rect, pos, 0);
+                if let Some(bytes) = wheel_bytes(mode, n, pt.column.0 + 1, pt.line.0.max(0) as usize + 1) {
+                    self.write(bytes);
                 } else {
                     self.term.lock().scroll_display(Scroll::Delta(n));
                 }
@@ -322,6 +351,18 @@ impl Terminal {
         }
 
         self.paint(ui, rect, font, bold, pal, focused);
+        if let Some((msg, t)) = &self.notice {
+            if now - t < 1.6 {
+                let pos = rect.right_top() + vec2(-14.0, 10.0);
+                let g = ui.painter().layout_no_wrap(msg.clone(), FontId::proportional(12.5), pal.fg);
+                let r = egui::Rect::from_min_size(pos - vec2(g.size().x + 20.0, 0.0), g.size() + vec2(20.0, 10.0));
+                ui.painter().rect_filled(r, 6.0, Color32::from_rgb(0x26, 0x26, 0x28));
+                ui.painter().galley(r.min + vec2(10.0, 5.0), g, pal.fg);
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            } else {
+                self.notice = None;
+            }
+        }
         resp
     }
 
@@ -363,6 +404,13 @@ impl Terminal {
                     }
                 }
                 egui::Event::Cut => out.push(0x18),
+                egui::Event::MiddleClickPaste { text, .. } => {
+                    if mode.contains(TermMode::BRACKETED_PASTE) {
+                        out.extend(format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).as_bytes());
+                    } else {
+                        out.extend(text.replace('\n', "\r").as_bytes());
+                    }
+                }
                 // only an image on the clipboard: Claude Code reads it itself on ^V
                 egui::Event::PasteImage(_) => out.push(0x16),
                 egui::Event::Key { key: egui::Key::C, pressed: true, modifiers, .. } if modifiers.ctrl && modifiers.shift => {
@@ -524,9 +572,50 @@ impl Terminal {
         }
     }
 
+    fn copy_selection(&mut self, ctx: &egui::Context, now: f64) {
+        let text = self.term.lock().selection_to_string().filter(|s| !s.trim().is_empty());
+        if let Some(t) = text {
+            let n = t.chars().count();
+            ctx.copy_text(t.clone());
+            ctx.output_mut(|o| o.commands.push(egui::OutputCommand::TextSelectionSettled(t)));
+            self.notice = Some((format!("Đã copy {n} ký tự"), now));
+        }
+    }
+
+    pub fn alt_screen(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::ALT_SCREEN)
+    }
+
     pub fn scroll(&self, s: Scroll) {
         self.term.lock().scroll_display(s);
     }
+}
+
+/// Wheel steps (n > 0 = up) for an app that asked for mouse reports (SGR or X10), or arrow keys for a
+/// full-screen app with alternate scroll; None = scroll our own scrollback.
+fn wheel_bytes(mode: TermMode, n: i32, col: usize, row: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if mode.intersects(TermMode::MOUSE_MODE) {
+        let btn = if n > 0 { 64u8 } else { 65 };
+        for _ in 0..n.unsigned_abs() {
+            if mode.contains(TermMode::SGR_MOUSE) {
+                out.extend(format!("\x1b[<{btn};{col};{row}M").into_bytes());
+            } else {
+                out.extend([0x1b, b'[', b'M', 32 + btn, (32 + col.min(223)) as u8, (32 + row.min(223)) as u8]);
+            }
+        }
+        return Some(out);
+    }
+    if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+        let key = match (n > 0, mode.contains(TermMode::APP_CURSOR)) {
+            (true, true) => "\x1bOA",
+            (true, false) => "\x1b[A",
+            (false, true) => "\x1bOB",
+            (false, false) => "\x1b[B",
+        };
+        return Some(key.repeat(n.unsigned_abs() as usize).into_bytes());
+    }
+    None
 }
 
 fn wl_paste() -> Option<String> {
@@ -634,6 +723,18 @@ mod tests {
         assert_eq!(key_bytes(Key::ArrowUp, Modifiers::NONE, TermMode::APP_CURSOR).unwrap(), b"\x1bOA");
         assert_eq!(k(Key::PageDown, Modifiers::NONE), b"\x1b[6~");
         assert!(key_bytes(Key::A, Modifiers::NONE, TermMode::empty()).is_none()); // comes as Text
+    }
+
+    #[test]
+    fn wheel_goes_to_claude_not_prompt_history() {
+        // Claude's fullscreen UI: ?1049h + ?1000h + ?1006h → SGR wheel events at the pointer cell
+        let claude = TermMode::ALT_SCREEN | TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE | TermMode::ALTERNATE_SCROLL;
+        assert_eq!(wheel_bytes(claude, 2, 10, 5).unwrap(), b"\x1b[<64;10;5M\x1b[<64;10;5M");
+        assert_eq!(wheel_bytes(claude, -1, 1, 1).unwrap(), b"\x1b[<65;1;1M");
+        // less/vim style: alternate screen, no mouse → arrows
+        assert_eq!(wheel_bytes(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL, 1, 1, 1).unwrap(), b"\x1b[A");
+        // plain shell → our scrollback
+        assert!(wheel_bytes(TermMode::empty(), 3, 1, 1).is_none());
     }
 
     #[test]
