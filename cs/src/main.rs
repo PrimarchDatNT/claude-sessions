@@ -344,6 +344,8 @@ fn list(all: &[Info]) {
 }
 
 fn main() {
+    // the windows cs opens must run claude as a session of its own (see drop_parent_claude_env)
+    drop_parent_claude_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("cs: chọn phiên Claude Code ở mọi thư mục, mở nó trong một cửa sổ terminal mới.\n\n  cs          mở danh sách\n  cs --list   in danh sách (không TUI)\n\nPhím: Enter mở cửa sổ mới (resume) · n phiên mới ở thư mục đó · / tìm (không dấu cũng được) · g gom thư mục · r làm mới · q thoát\nTerminal: $CS_TERMINAL, không có thì dòng `terminal =` trong ~/.config/tre/config, không có nữa thì konsole.\nLệnh claude: $CS_CLAUDE, không có thì `cl` (hàm fish) nếu có, không thì `claude`.");

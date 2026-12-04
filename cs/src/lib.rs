@@ -14,6 +14,22 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const CACHE_VERSION: u32 = 1;
 
+/// Claude Code marks every process it starts (CLAUDECODE, CLAUDE_CODE_SESSION_ID, CLAUDE_CODE_CHILD_SESSION,
+/// its messaging socket…). When this program was started from inside a Claude session, each claude it opens
+/// would inherit them and run as that session's child: transcript saving off, the parent's session id.
+pub fn is_parent_claude_var(name: &str) -> bool {
+    name == "CLAUDECODE" || name == "CLAUDE_PID" || name == "CLAUDE_EFFORT" || name.starts_with("CLAUDE_CODE_")
+}
+
+/// Drops those markers from this process's environment. Call first thing in main, before any thread starts.
+pub fn drop_parent_claude_env() {
+    let names: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).filter(|k| is_parent_claude_var(k)).collect();
+    for k in names {
+        // SAFETY: called at the start of main, single-threaded, before anything reads the environment.
+        unsafe { std::env::remove_var(k) };
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct Info {
     pub path: String,

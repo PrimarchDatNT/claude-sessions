@@ -856,6 +856,16 @@ mod konsole_tests {
     use super::*;
 
     #[test]
+    fn parent_claude_markers_are_recognized() {
+        for k in ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_PID", "CLAUDE_EFFORT"] {
+            assert!(cs::is_parent_claude_var(k), "{k}");
+        }
+        for k in ["CLAUDE_SESSIONS_TAB", "PATH", "ANTHROPIC_MODEL"] {
+            assert!(!cs::is_parent_claude_var(k), "{k}");
+        }
+    }
+
+    #[test]
     fn ini_and_font_parsing() {
         let scheme = "[Background]\nColor=40,40,40\n\n[Color4]\nColor=65,199,124\n";
         assert_eq!(ini_get(scheme, "Color4", "Color").and_then(parse_rgb), Some(Color32::from_rgb(65, 199, 124)));

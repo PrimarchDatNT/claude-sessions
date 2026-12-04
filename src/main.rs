@@ -32,6 +32,8 @@ fn main() -> eframe::Result {
         }
         _ => {}
     }
+    // the claude in each tab must start as a session of its own, not as a child of whoever launched this app
+    cs::drop_parent_claude_env();
     let shot = std::env::var_os("CSA_SCREENSHOT").map(PathBuf::from);
     let size = std::env::var("CSA_SIZE")
         .ok()
