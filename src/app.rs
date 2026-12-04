@@ -299,6 +299,9 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let cs = Modifiers::CTRL | Modifiers::SHIFT;
+        // read the terminal before entering egui's input lock: never lock a terminal inside an egui closure
+        let plain_shell = self.sel.filter(|&s| !self.tabs[s].term.alt_screen());
+        let mut scroll = None;
         ctx.input_mut(|i| {
             if i.consume_key(cs, Key::T) {
                 acts.push(Act::NewDlg(None));
@@ -331,15 +334,18 @@ impl App {
                 }
             }
             // scrollback keys only for a plain shell; Claude's fullscreen UI handles them itself
-            if let Some(s) = self.sel.filter(|&s| !self.tabs[s].term.alt_screen()) {
+            if let Some(s) = plain_shell {
                 if i.consume_key(Modifiers::SHIFT, Key::PageUp) {
-                    self.tabs[s].term.scroll(alacritty_terminal::grid::Scroll::PageUp);
+                    scroll = Some((s, alacritty_terminal::grid::Scroll::PageUp));
                 }
                 if i.consume_key(Modifiers::SHIFT, Key::PageDown) {
-                    self.tabs[s].term.scroll(alacritty_terminal::grid::Scroll::PageDown);
+                    scroll = Some((s, alacritty_terminal::grid::Scroll::PageDown));
                 }
             }
         });
+        if let Some((s, dir)) = scroll {
+            self.tabs[s].term.scroll(dir);
+        }
     }
 
     fn apply(&mut self, ctx: &egui::Context, acts: Vec<Act>) {

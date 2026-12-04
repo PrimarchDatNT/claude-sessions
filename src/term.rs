@@ -20,16 +20,19 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 const PAD: f32 = 10.0;
 
+/// Runs on the PTY thread, often while it holds the terminal lock. It must never wait on egui's lock
+/// (the UI thread locks the terminal while drawing), so it only queues the event and pokes a waker thread
+/// that calls request_repaint. Calling egui from here deadlocked the app (4/12: froze while scrolling).
 #[derive(Clone)]
 pub struct Listener {
-    ctx: egui::Context,
     tx: Sender<TermEvent>,
+    wake: Sender<()>,
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
         let _ = self.tx.send(event);
-        self.ctx.request_repaint();
+        let _ = self.wake.send(());
     }
 }
 
@@ -152,7 +155,16 @@ impl Terminal {
         env: HashMap<String, String>,
     ) -> std::io::Result<Self> {
         let (tx, rx) = channel();
-        let listener = Listener { ctx: ctx.clone(), tx };
+        let (wake, wake_rx) = channel::<()>();
+        let c = ctx.clone();
+        // ends when the terminal (and every Listener clone) is gone
+        std::thread::Builder::new().name("term-waker".into()).spawn(move || {
+            while wake_rx.recv().is_ok() {
+                while wake_rx.try_recv().is_ok() {}
+                c.request_repaint();
+            }
+        })?;
+        let listener = Listener { tx, wake };
         let size = Size { cols: 100, lines: 30 };
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, listener.clone())));
         let mut env = env;
