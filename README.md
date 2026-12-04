@@ -18,7 +18,11 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
 - Keys: Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Shift+K search · Ctrl+Shift+J next waiting tab · Alt+1–9 tab ·
   Ctrl+PgUp/PgDn prev/next · Shift+PgUp/PgDn scrollback · Ctrl+Shift+C/V copy/paste · Ctrl+V with an image → ^V for Claude.
   In the terminal Shift+Enter sends ESC CR (newline in Claude's prompt), Shift+Tab ESC[Z.
-- No title bar: drag the window by the tree header.
+- No title bar: drag the window by the tree header. Ctrl+Shift+B (or « / ») folds the tree into a 56 px icon rail.
+- Icons: Papirus, loaded from the installed theme. Order: icon pinned to the session (right-click → Đổi icon…, saved in
+  ~/.local/state/claude-sessions/icon-pins.json) → [[project]] files in its dir → [[topic]] words in its title (whole words,
+  no diacritics needed) → [[place]] by location → default. Rules: ~/.config/claude-sessions/icons.toml (written with the
+  defaults on first run; saved edits are picked up within ~2 s; a file that doesn't parse keeps the old rules).
 
 Build: `cargo build --release` (~/.local/bin/claude-sessions is a symlink). Tests: `cargo test --release`.
 Screenshot check without touching real sessions: `CSA_SCREENSHOT=out.png CSA_SIZE=1440x900 claude-sessions` (demo tabs).

@@ -58,6 +58,13 @@ struct UiState {
     tree_hidden: bool,
 }
 
+struct IconPick {
+    key: String,
+    title: String,
+    cwd: String,
+    query: String,
+}
+
 struct NewDlg {
     path: String,
     dirs: Vec<String>,
@@ -77,6 +84,8 @@ enum Act {
     OpenDir(String),
     NewDlg(Option<String>),
     ToggleTree,
+    PickIcon(String, String, String),
+    Unpin(String),
 }
 
 pub struct App {
@@ -101,6 +110,8 @@ pub struct App {
     term_font: f32,
     ui: UiState,
     icons: crate::icons::Icons,
+    icon_pick: Option<IconPick>,
+    last_icon_check: f64,
 }
 
 fn home() -> String {
@@ -143,7 +154,9 @@ impl App {
             demo,
             claude: claude.into(),
             term_font: 13.5,
-            icons: crate::icons::Icons::new(),
+            icons: crate::icons::Icons::new(!demo),
+            icon_pick: None,
+            last_icon_check: 0.0,
             ui: std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
         };
         app.rescan();
@@ -152,6 +165,10 @@ impl App {
         }
         if demo {
             app.demo_tabs(&cc.egui_ctx);
+            if let (Ok(q), Some(t)) = (std::env::var("CSA_PICK"), app.tabs.first()) {
+                let title = app.tab_title(t);
+                app.icon_pick = Some(IconPick { key: "demo".into(), title, cwd: t.cwd.clone(), query: q });
+            }
         } else if let Ok(b) = std::fs::read(state_file()) {
             let saved: Vec<Saved> = serde_json::from_slice(&b).unwrap_or_default();
             for s in saved.into_iter().filter(|s| s.session.is_some() && Path::new(&s.cwd).is_dir()) {
@@ -410,6 +427,8 @@ impl App {
                 Act::OpenDir(d) => {
                     let _ = std::process::Command::new("file-manager").arg(&d).spawn();
                 }
+                Act::PickIcon(key, title, cwd) => self.icon_pick = Some(IconPick { key, title, cwd, query: String::new() }),
+                Act::Unpin(key) => self.icons.pin(&key, None),
                 Act::ToggleTree => {
                     self.ui.tree_hidden = !self.ui.tree_hidden;
                     self.save_ui();
@@ -734,7 +753,15 @@ impl App {
                 if resp.clicked() {
                     acts.push(Act::Select(i));
                 }
+                let pinned = self.icons.pinned(&key).is_some();
                 resp.context_menu(|ui| {
+                    if ui.button("Đổi icon…").clicked() {
+                        acts.push(Act::PickIcon(key.clone(), title.clone(), cwd.clone()));
+                    }
+                    if pinned && ui.button("Bỏ icon riêng").clicked() {
+                        acts.push(Act::Unpin(key.clone()));
+                    }
+                    ui.separator();
                     if ui.button("Mở thư mục trong File Manager").clicked() {
                         acts.push(Act::OpenDir(cwd.clone()));
                     }
@@ -811,7 +838,15 @@ impl App {
                         acts.push(Act::Open(cwd.clone(), Some(s.id.clone())));
                     }
                 }
+                let pinned = self.icons.pinned(&s.id).is_some();
                 resp.context_menu(|ui| {
+                    if ui.button("Đổi icon…").clicked() {
+                        acts.push(Act::PickIcon(s.id.clone(), title.clone(), cwd.clone()));
+                    }
+                    if pinned && ui.button("Bỏ icon riêng").clicked() {
+                        acts.push(Act::Unpin(s.id.clone()));
+                    }
+                    ui.separator();
                     if ui.button("Phiên mới ở thư mục này").clicked() {
                         acts.push(Act::Open(cwd.clone(), None));
                     }
@@ -940,9 +975,19 @@ impl App {
                 ui.painter().circle_filled(at, 4.0, c);
             }
             let tip = format!("{title}\n{} · Alt+{}", cs::tilde(&cwd), i + 1);
-            if r.on_hover_text(tip).clicked() {
+            let r = r.on_hover_text(tip);
+            if r.clicked() {
                 acts.push(Act::Select(i));
             }
+            let pinned = self.icons.pinned(&key).is_some();
+            r.context_menu(|ui| {
+                if ui.button("Đổi icon…").clicked() {
+                    acts.push(Act::PickIcon(key.clone(), title.clone(), cwd.clone()));
+                }
+                if pinned && ui.button("Bỏ icon riêng").clicked() {
+                    acts.push(Act::Unpin(key.clone()));
+                }
+            });
         }
         let (rect, r) = ui.allocate_exact_size(vec2(w, 44.0), Sense::click());
         let b = Rect::from_center_size(rect.center(), vec2(30.0, 28.0));
@@ -972,6 +1017,83 @@ impl App {
                 ui.label(t(format!("{} phiên", self.sessions.len()), pal.fg_muted));
             });
         });
+    }
+
+    fn icon_picker(&mut self, ctx: &egui::Context) {
+        let Some(mut pick) = self.icon_pick.take() else { return };
+        let pal = self.pal;
+        let mut done = false;
+        let mut chosen: Option<Option<String>> = None;
+        // candidates: the rules' icons when nothing is typed, else name search over every Papirus icon
+        let q = cs::fold(pick.query.trim());
+        let mut names: Vec<String> = if q.is_empty() {
+            let mut v = self.icons.rules.names();
+            for extra in ["utilities-terminal", "konsole", "kate", "brave-browser", "slack", "figma", "android-sdk", "google-play", "telegram", "security-high", "preferences-system", "applications-games"] {
+                if !v.iter().any(|n| n == extra) {
+                    v.push(extra.into());
+                }
+            }
+            v
+        } else {
+            self.icons.all_names().iter().filter(|n| cs::fold(n).contains(&q)).take(160).cloned().collect()
+        };
+        names.retain(|n| self.icons.uri(n).is_some());
+        let uris: Vec<(String, String)> = names.iter().filter_map(|n| self.icons.uri(n).map(|u| (n.clone(), u))).collect();
+        let auto = self.icons.name_for("\u{0}none", &pick.cwd, &pick.title);
+        let pinned = self.icons.pinned(&pick.key).map(String::from);
+        let resp = egui::Modal::new(egui::Id::unique("icon-picker")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.label(egui::RichText::new("Đổi icon").size(15.0).color(pal.fg_strong));
+            ui.label(egui::RichText::new(&pick.title).size(12.0).color(pal.fg_muted));
+            ui.add_space(6.0);
+            let te = ui.add(egui::TextEdit::singleline(&mut pick.query).hint_text("Tìm icon Papirus theo tên: phone, git, music, android…").desired_width(f32::INFINITY));
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                done = true;
+            }
+            te.request_focus();
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for (name, uri) in &uris {
+                        let img = egui::Image::new(uri.clone()).fit_to_exact_size(vec2(36.0, 36.0));
+                        let selected = pinned.as_deref() == Some(name.as_str());
+                        let b = egui::Button::image(img).min_size(vec2(48.0, 48.0)).selected(selected);
+                        if ui.add(b).on_hover_text(name.as_str()).clicked() {
+                            chosen = Some(Some(name.clone()));
+                        }
+                    }
+                });
+                if uris.is_empty() {
+                    ui.label(egui::RichText::new("Không có icon nào khớp").color(pal.fg_dim));
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let label = format!("Tự động ({auto})");
+                if ui.add_enabled(pinned.is_some(), egui::Button::new(label)).on_hover_text("Bỏ icon riêng, dùng lại luật trong icons.toml").clicked() {
+                    chosen = Some(None);
+                }
+                if ui.button("Sửa luật icons.toml").clicked() {
+                    let _ = std::process::Command::new("xdg-open").arg(crate::icons::Icons::config_path()).spawn();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Đóng").clicked() {
+                        done = true;
+                    }
+                });
+            });
+        });
+        if resp.should_close() {
+            done = true;
+        }
+        if let Some(c) = chosen {
+            self.icons.pin(&pick.key, c);
+            done = true;
+        }
+        if !done {
+            self.icon_pick = Some(pick);
+        }
     }
 
     fn new_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
@@ -1031,6 +1153,14 @@ impl eframe::App for App {
             self.rescan();
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        if now - self.last_icon_check > 2.0 {
+            self.last_icon_check = now;
+            match self.icons.reload_if_changed() {
+                Some(Ok(())) => self.toast("Đã nạp lại luật icon (icons.toml)".into(), &ctx),
+                Some(Err(e)) => self.toast(e, &ctx),
+                None => {}
+            }
+        }
         self.hook_events(&ctx);
         // tabs whose shell exited (`exit`, or the terminal died) go away
         let before = self.tabs.len();
@@ -1098,6 +1228,7 @@ impl eframe::App for App {
             }
         });
         self.new_dialog(&ctx, &mut acts);
+        self.icon_picker(&ctx);
         if let Some((msg, t)) = &self.toast {
             if now - t < 4.0 {
                 egui::Area::new(egui::Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -40.0)).show(&ctx, |ui| {
