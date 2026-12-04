@@ -69,6 +69,16 @@ pub struct Terminal {
     pub focus_next: bool,
 }
 
+/// Children are listed per thread (/proc/PID/task/TID/children) and fish is multi-threaded: read them all.
+fn child_named(pid: u32, name: &str) -> bool {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return false };
+    tasks.flatten().any(|task| {
+        std::fs::read_to_string(task.path().join("children")).is_ok_and(|list| {
+            list.split_whitespace().any(|c| std::fs::read_to_string(format!("/proc/{c}/comm")).is_ok_and(|n| n.trim_end() == name))
+        })
+    })
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
         // The event loop drops the PTY, which sends SIGHUP to the shell (and claude in it).
@@ -687,6 +697,26 @@ impl Terminal {
         }
     }
 
+    /// The visible screen as text, one line per row.
+    pub fn screen_text(&self) -> String {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let mut out = String::new();
+        for line in 0..grid.screen_lines() {
+            let row = &grid[Line(line as i32)];
+            for col in 0..grid.columns() {
+                out.push(row[Column(col)].c);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Whether the shell has a direct child process named `name` (claude runs as one: `cl` is a fish function).
+    pub fn has_child(&self, name: &str) -> bool {
+        child_named(self.pid, name)
+    }
+
     pub fn alt_screen(&self) -> bool {
         self.term.lock().mode().contains(TermMode::ALT_SCREEN)
     }
@@ -883,5 +913,20 @@ mod konsole_tests {
         println!("fg {} bg {} fg_faint {}", hex(k.palette.fg), hex(k.palette.bg), hex(k.palette.fg_faint));
         println!("ansi {:?}", k.palette.ansi.iter().map(|c| hex(*c)).collect::<Vec<_>>());
         println!("font {:?} {:?}px", k.font, k.font_px);
+    }
+}
+
+#[cfg(test)]
+mod process_tests {
+    #[test]
+    fn finds_a_child_by_name() {
+        let me = std::process::id();
+        let wait_for = |want: bool| (0..50).any(|_| super::child_named(me, "sleep") == want || { std::thread::sleep(std::time::Duration::from_millis(20)); false });
+        let mut c = std::process::Command::new("sleep").arg("2").spawn().unwrap();
+        assert!(wait_for(true), "sleep not seen"); // right after fork it still carries this thread's name
+        assert!(!super::child_named(me, "claude"));
+        let _ = c.kill();
+        let _ = c.wait();
+        assert!(wait_for(false), "sleep still seen");
     }
 }

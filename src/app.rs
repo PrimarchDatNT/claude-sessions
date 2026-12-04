@@ -43,6 +43,10 @@ struct Tab {
     attention: bool,
     notified: bool,
     demo_title: Option<String>,
+    /// Claude has started its session here (SessionStart hook). Until then the app watches for claude
+    /// exiting because the folder isn't trusted, to close the tab.
+    started: bool,
+    claude_seen: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -112,6 +116,7 @@ pub struct App {
     icons: crate::icons::Icons,
     icon_pick: Option<IconPick>,
     last_icon_check: f64,
+    last_launch_check: f64,
 }
 
 fn home() -> String {
@@ -135,7 +140,9 @@ impl App {
         let pal = Palette::default();
         theme::apply(&cc.egui_ctx, &pal);
         let demo = shot.is_some() || std::env::var_os("CSA_DEMO").is_some();
-        let claude = if Path::new(&format!("{}/.config/fish/functions/cl.fish", home())).exists() { "cl" } else { "claude" };
+        let claude = std::env::var("CSA_CLAUDE").unwrap_or_else(|_| {
+            if Path::new(&format!("{}/.config/fish/functions/cl.fish", home())).exists() { "cl" } else { "claude" }.into()
+        });
         let mut app = Self {
             pal,
             tpal: match &konsole {
@@ -157,11 +164,12 @@ impl App {
             toast: None,
             shot: shot.map(|path| Shot { path, frame: 0, requested: false }),
             demo,
-            claude: claude.into(),
+            claude,
             term_font: konsole.as_ref().and_then(|k| k.font_px).unwrap_or(13.5),
             icons: crate::icons::Icons::new(!demo),
             icon_pick: None,
             last_icon_check: 0.0,
+            last_launch_check: 0.0,
             ui: std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
         };
         app.rescan();
@@ -174,6 +182,11 @@ impl App {
                 let title = app.tab_title(t);
                 app.icon_pick = Some(IconPick { key: "demo".into(), title, cwd: t.cwd.clone(), query: q });
             }
+        } else if let Some((dir, id)) = std::env::var("CSA_OPEN").ok().as_deref().and_then(|v| v.split_once('|')) {
+            // testing aid: open just this session (DIR|ID; empty ID = new session), tabs.json untouched
+            let resume = (!id.is_empty()).then(|| id.to_string());
+            app.demo = true; // before open(): it saves tabs.json, which a test must not touch
+            app.open(&cc.egui_ctx, dir.to_string(), resume, true);
         } else if let Ok(b) = std::fs::read(state_file()) {
             let saved: Vec<Saved> = serde_json::from_slice(&b).unwrap_or_default();
             for s in saved.into_iter().filter(|s| s.session.is_some() && Path::new(&s.cwd).is_dir()) {
@@ -249,7 +262,7 @@ impl App {
         env.insert(ENV_TAB.to_string(), id.to_string());
         match Terminal::spawn(ctx, "fish", &["-C".into(), cmd], &cwd, env) {
             Ok(term) => {
-                self.tabs.push(Tab { id, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None });
+                self.tabs.push(Tab { id, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false });
                 if select || self.sel.is_none() {
                     self.sel = Some(self.tabs.len() - 1);
                 }
@@ -305,6 +318,40 @@ impl App {
         self.info(&t.session).map(cs::title).filter(|s| !s.is_empty()).unwrap_or_else(|| "Phiên mới".into())
     }
 
+    /// Answering "No, exit" to Claude's trust question ends claude before its session starts and leaves
+    /// a bare shell in the tab: close such tabs. Only when claude has exited without a SessionStart AND
+    /// said the folder isn't trusted; any other early exit (bad id, crash) keeps the tab so its error stays readable.
+    fn close_untrusted(&mut self, ctx: &egui::Context) {
+        if self.tabs.iter().all(|t| t.started || t.term.exited) {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        let now = ctx.input(|i| i.time);
+        if now - self.last_launch_check < 0.25 {
+            return;
+        }
+        self.last_launch_check = now;
+        let mut closed = 0;
+        for t in &mut self.tabs {
+            if t.started || t.term.exited {
+                continue;
+            }
+            if t.term.has_child("claude") {
+                t.claude_seen = true;
+            } else if t.claude_seen {
+                t.started = true; // claude is gone: stop watching this tab either way
+                let screen = t.term.screen_text();
+                if screen.contains("isn't trusted") || screen.contains("not trusted") {
+                    t.term.exited = true; // the cleanup below drops it (SIGHUP to its shell)
+                    closed += 1;
+                }
+            }
+        }
+        if closed > 0 {
+            self.toast("Không trust thư mục nên Claude không mở: đã đóng tab".into(), ctx);
+        }
+    }
+
     fn hook_events(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         for ev in self.tail.poll() {
@@ -338,6 +385,7 @@ impl App {
                         }
                         alert = Some(if ev.msg.is_empty() { "Claude cần bạn".into() } else { ev.msg.clone() });
                     }
+                    "SessionStart" => t.started = true,
                     "SessionEnd" => t.state = State::Idle,
                     _ => {}
                 }
@@ -471,7 +519,7 @@ impl App {
             self.next_id += 1;
             if let Ok(term) = Terminal::spawn(ctx, "sh", &["-c".into(), script.into()], &cwd, HashMap::new()) {
                 let state = [State::Running, State::Waiting, State::Idle][k % 3];
-                self.tabs.push(Tab { id, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title) });
+                self.tabs.push(Tab { id, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false });
             }
         }
         self.sel = if self.tabs.is_empty() { None } else { Some(0) };
@@ -1167,6 +1215,7 @@ impl eframe::App for App {
             }
         }
         self.hook_events(&ctx);
+        self.close_untrusted(&ctx);
         // tabs whose shell exited (`exit`, or the terminal died) go away
         let before = self.tabs.len();
         self.tabs.retain(|t| !t.term.exited);
