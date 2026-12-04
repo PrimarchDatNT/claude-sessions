@@ -1,0 +1,24 @@
+# Claude Sessions
+
+Claude Code sessions as vertical tabs, each tab a terminal. egui/eframe 0.37 with the file manager's look
+(~/Desktop/DE/file-manager: palette, style), Google Sans Medium for the UI, the Konsole profile's RobotoMono Nerd
+Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for the terminal itself.
+
+- Tree: ĐANG MỞ (open terminals: status Đang chạy / Chờ bạn / Rảnh, ctx, Alt+N) and GẦN ĐÂY (every other session,
+  from the `cs` index; ● = open in a claude outside the app). Flutter-style connector lines. The selected tab shows its
+  details inline: model, prompts, start, size, ctx bar, id/pid, buttons /compact · Phiên mới · Thư mục · Đóng.
+- A tab runs `fish -C "cl --resume ID"` in the session's dir (`cl` = claude --dangerously-skip-permissions);
+  `exit` in the shell closes the tab. Closing the app sends SIGHUP to every tab (claude exits; sessions stay resumable).
+- Status from Claude Code hooks: `claude-sessions install-hooks` registers `claude-sessions hook` for UserPromptSubmit,
+  Stop, Notification, SessionStart, SessionEnd. The hook only acts in this app's tabs (env CLAUDE_SESSIONS_TAB), writes a
+  line to $XDG_RUNTIME_DIR/claude-sessions/events.jsonl, prints nothing. Desktop notification (notify-send) once per
+  turn when a tab you can't see finishes or needs permission; the tab's stub blinks.
+- Open tabs are saved to ~/.local/state/claude-sessions/tabs.json and reopened on start.
+- Files dropped on the terminal are pasted as quoted paths; "Thư mục" / right-click opens the dir in `file-manager`.
+- Keys: Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Shift+K search · Ctrl+Shift+J next waiting tab · Alt+1–9 tab ·
+  Ctrl+PgUp/PgDn prev/next · Shift+PgUp/PgDn scrollback · Ctrl+Shift+C/V copy/paste · Ctrl+V with an image → ^V for Claude.
+  In the terminal Shift+Enter sends ESC CR (newline in Claude's prompt), Shift+Tab ESC[Z.
+- No title bar: drag the window by the tree header.
+
+Build: `cargo build --release` (~/.local/bin/claude-sessions is a symlink). Tests: `cargo test --release`.
+Screenshot check without touching real sessions: `CSA_SCREENSHOT=out.png CSA_SIZE=1440x900 claude-sessions` (demo tabs).

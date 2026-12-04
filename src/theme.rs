@@ -1,0 +1,159 @@
+//! Colors and style taken from the file manager (~/Desktop/DE/file-manager/src/theme.rs, dark palette),
+//! fonts: Google Sans Medium for the UI, the Konsole profile's RobotoMono Nerd Font for the terminal.
+
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, TextStyle, vec2};
+use std::sync::Arc;
+
+pub const fn hex(c: u32) -> Color32 {
+    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+pub fn alpha(c: Color32, a: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a * 255.0).round() as u8)
+}
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub bg_title: Color32,
+    pub bg_side: Color32,
+    pub bg_main: Color32,
+    pub bg_input: Color32,
+    pub bg_menu: Color32,
+    pub border: Color32,
+    pub border_input: Color32,
+    pub fg: Color32,
+    pub fg_strong: Color32,
+    pub fg_muted: Color32,
+    pub fg_dim: Color32,
+    pub header: Color32,
+    pub guide: Color32,
+    pub sel_off: Color32,
+    pub danger: Color32,
+    pub accent: Color32,
+    pub run: Color32,
+    pub wait: Color32,
+    pub term_bg: Color32,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            bg_title: hex(0x1b1b1c),
+            bg_side: hex(0x19191a),
+            bg_main: hex(0x1f1f20),
+            bg_input: hex(0x262628),
+            bg_menu: hex(0x252527),
+            border: hex(0x2c2c2e),
+            border_input: hex(0x3a3a3d),
+            fg: hex(0xd4d4d4),
+            fg_strong: hex(0xf2f2f2),
+            fg_muted: hex(0xa0a0a0),
+            fg_dim: hex(0x8c8c8c),
+            header: hex(0xb8b8b8),
+            guide: hex(0x3a3a3d),
+            sel_off: hex(0x37373d),
+            danger: hex(0xf28b82),
+            accent: hex(0x3d8bfd),
+            run: hex(0x3fb27f),
+            wait: hex(0xe8b33c),
+            term_bg: hex(0x161617),
+        }
+    }
+}
+
+impl Palette {
+    pub fn ctx_color(&self, ctx: u64) -> Color32 {
+        match ctx {
+            0..=199_999 => self.fg_muted,
+            200_000..=399_999 => self.wait,
+            _ => self.danger,
+        }
+    }
+}
+
+fn fc_file(pattern: &str) -> Option<Vec<u8>> {
+    let o = std::process::Command::new("fc-match").args(["-f", "%{file}", pattern]).output().ok()?;
+    let path = String::from_utf8_lossy(&o.stdout).to_string();
+    std::fs::read(path.trim()).ok()
+}
+
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let ui_font = std::fs::read(format!("{home}/.local/share/fonts/GoogleSans/GoogleSans-Medium.ttf"))
+        .ok()
+        .or_else(|| fc_file("Google Sans:style=Medium"));
+    if let Some(b) = ui_font {
+        fonts.font_data.insert("ui".into(), Arc::new(FontData::from_owned(b)));
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ui".into());
+    }
+    let mono = fc_file("RobotoMono Nerd Font:style=Medium").or_else(|| fc_file("monospace"));
+    let mono_bold = fc_file("RobotoMono Nerd Font:style=Bold").or_else(|| fc_file("monospace:bold"));
+    let mut mono_fallbacks = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
+    if let Some(b) = mono {
+        fonts.font_data.insert("mono".into(), Arc::new(FontData::from_owned(b)));
+        mono_fallbacks.insert(0, "mono".into());
+        fonts.families.insert(FontFamily::Monospace, mono_fallbacks.clone());
+    }
+    let mut bold = mono_fallbacks.clone();
+    if let Some(b) = mono_bold {
+        fonts.font_data.insert("mono-bold".into(), Arc::new(FontData::from_owned(b)));
+        bold.insert(0, "mono-bold".into());
+    }
+    fonts.families.insert(FontFamily::Name("mono-bold".into()), bold);
+    ctx.set_fonts(fonts);
+}
+
+pub fn mono(size: f32) -> FontId {
+    FontId::monospace(size)
+}
+
+pub fn mono_bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("mono-bold".into()))
+}
+
+pub fn apply(ctx: &egui::Context, pal: &Palette) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = pal.bg_main;
+    v.window_fill = pal.bg_menu;
+    v.window_stroke = Stroke::new(1.0, pal.border_input);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.extreme_bg_color = pal.bg_input;
+    v.faint_bg_color = pal.bg_side;
+    v.hyperlink_color = pal.accent;
+    v.selection.bg_fill = alpha(pal.accent, 0.5);
+    v.selection.stroke = Stroke::new(1.0, pal.fg_strong);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.fg);
+    v.widgets.noninteractive.bg_fill = pal.bg_menu;
+    v.widgets.inactive.bg_fill = pal.bg_input;
+    v.widgets.inactive.weak_bg_fill = pal.bg_input;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border_input);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.fg);
+    v.widgets.hovered.bg_fill = pal.sel_off;
+    v.widgets.hovered.weak_bg_fill = pal.sel_off;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.border_input);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, pal.fg_strong);
+    v.widgets.active.bg_fill = pal.sel_off;
+    v.widgets.active.weak_bg_fill = pal.sel_off;
+    v.widgets.active.bg_stroke = Stroke::new(1.0, pal.accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.0, pal.fg_strong);
+    v.widgets.open = v.widgets.active;
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, v);
+    ctx.style_mut_of(egui::Theme::Dark, |s| {
+        s.text_styles = [
+            (TextStyle::Small, FontId::proportional(11.0)),
+            (TextStyle::Body, FontId::proportional(13.5)),
+            (TextStyle::Button, FontId::proportional(12.5)),
+            (TextStyle::Heading, FontId::proportional(15.0)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+        ]
+        .into();
+        s.spacing.item_spacing = vec2(8.0, 6.0);
+        s.spacing.button_padding = vec2(10.0, 4.0);
+        s.spacing.menu_margin = Margin::same(4);
+        s.spacing.interact_size.y = 24.0;
+    });
+}

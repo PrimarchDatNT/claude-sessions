@@ -1,0 +1,53 @@
+//! Claude Sessions: Claude Code sessions as vertical tabs, each one a terminal (alacritty_terminal + egui).
+//!
+//!   claude-sessions                 the app (restores the tabs that were open)
+//!   claude-sessions hook            Claude Code hook (UserPromptSubmit/Stop/Notification/SessionStart/SessionEnd)
+//!   claude-sessions install-hooks   registers that hook in ~/.claude/settings.json (idempotent, keeps others)
+//! Screenshots: CSA_SCREENSHOT=out.png [CSA_SIZE=1440x900] claude-sessions (demo tabs, closes itself).
+
+mod app;
+mod hooks;
+mod term;
+mod theme;
+
+use eframe::egui;
+use std::path::PathBuf;
+
+fn main() -> eframe::Result {
+    match std::env::args().nth(1).as_deref() {
+        Some("hook") => {
+            hooks::run_hook();
+            return Ok(());
+        }
+        Some("install-hooks") => {
+            match hooks::install() {
+                Ok(m) => println!("{m}"),
+                Err(e) => {
+                    eprintln!("install-hooks: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let shot = std::env::var_os("CSA_SCREENSHOT").map(PathBuf::from);
+    let size = std::env::var("CSA_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
+        })
+        .unwrap_or([1440.0, 900.0]);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Claude Sessions")
+        .with_app_id("claude-sessions")
+        .with_inner_size(size)
+        .with_min_inner_size([760.0, 480.0])
+        .with_decorations(false);
+    if shot.is_some() {
+        viewport = viewport.with_active(false);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    eframe::run_native("claude-sessions", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot)))))
+}

@@ -1,0 +1,945 @@
+//! Claude Sessions window: left tree (open terminals + recent sessions, Flutter-style connector lines,
+//! details inline under the selected tab), the terminal of the selected tab, a slim status bar.
+//! No title bar; drag the window by the tree header.
+
+use crate::hooks::{ENV_TAB, Tail};
+use crate::term::{self, Terminal};
+use crate::theme::{self, Palette, alpha};
+use cs::Info;
+use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Rect, Sense, Stroke, pos2, vec2};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const ROW_H: f32 = 46.0;
+const LINE_X: f32 = 18.0; // vertical connector, under the section caret
+const ROW_X: f32 = 32.0; // icon column
+const ICON: f32 = 30.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Idle,
+    Running,
+    Waiting,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Rust,
+    Android,
+    Web,
+    Home,
+    Folder,
+}
+
+struct Tab {
+    id: u64,
+    cwd: String,
+    session: Option<String>,
+    term: Terminal,
+    state: State,
+    attention: bool,
+    notified: bool,
+    demo_title: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    cwd: String,
+    session: Option<String>,
+}
+
+struct NewDlg {
+    path: String,
+    dirs: Vec<String>,
+}
+
+struct Shot {
+    path: PathBuf,
+    frame: u32,
+    requested: bool,
+}
+
+enum Act {
+    Open(String, Option<String>),
+    Select(usize),
+    Close(usize),
+    Compact(usize),
+    OpenDir(String),
+    NewDlg(Option<String>),
+}
+
+pub struct App {
+    pal: Palette,
+    tpal: term::Palette,
+    sessions: Vec<Info>,
+    elsewhere: HashMap<String, u32>,
+    last_scan: f64,
+    tabs: Vec<Tab>,
+    sel: Option<usize>,
+    next_id: u64,
+    search: String,
+    focus_search: bool,
+    tail: Tail,
+    kinds: HashMap<String, Kind>,
+    new_dlg: Option<NewDlg>,
+    confirm: Option<String>,
+    toast: Option<(String, f64)>,
+    shot: Option<Shot>,
+    demo: bool,
+    claude: String,
+    term_font: f32,
+}
+
+fn home() -> String {
+    std::env::var("HOME").unwrap_or_default()
+}
+
+fn state_file() -> PathBuf {
+    PathBuf::from(home()).join(".local/state/claude-sessions/tabs.json")
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>) -> Self {
+        theme::install_fonts(&cc.egui_ctx);
+        let pal = Palette::default();
+        theme::apply(&cc.egui_ctx, &pal);
+        let demo = shot.is_some() || std::env::var_os("CSA_DEMO").is_some();
+        let claude = if Path::new(&format!("{}/.config/fish/functions/cl.fish", home())).exists() { "cl" } else { "claude" };
+        let mut app = Self {
+            pal,
+            tpal: term::Palette { bg: pal.term_bg, ..Default::default() },
+            sessions: vec![],
+            elsewhere: HashMap::new(),
+            last_scan: -100.0,
+            tabs: vec![],
+            sel: None,
+            next_id: 1,
+            search: String::new(),
+            focus_search: false,
+            tail: Tail::new(),
+            kinds: HashMap::new(),
+            new_dlg: None,
+            confirm: None,
+            toast: None,
+            shot: shot.map(|path| Shot { path, frame: 0, requested: false }),
+            demo,
+            claude: claude.into(),
+            term_font: 13.5,
+        };
+        app.rescan();
+        if demo {
+            app.demo_tabs(&cc.egui_ctx);
+        } else if let Ok(b) = std::fs::read(state_file()) {
+            let saved: Vec<Saved> = serde_json::from_slice(&b).unwrap_or_default();
+            for s in saved.into_iter().filter(|s| s.session.is_some() && Path::new(&s.cwd).is_dir()) {
+                app.open(&cc.egui_ctx, s.cwd, s.session, false);
+            }
+            if !app.tabs.is_empty() {
+                app.sel = Some(0);
+            }
+        }
+        app
+    }
+
+    fn rescan(&mut self) {
+        self.sessions = cs::load_sessions();
+        let open: Vec<&str> = self.tabs.iter().filter_map(|t| t.session.as_deref()).collect();
+        self.elsewhere = cs::running(&self.sessions)
+            .into_iter()
+            .filter(|(path, _)| !open.iter().any(|id| path.contains(id)))
+            .collect();
+    }
+
+    fn info(&self, session: &Option<String>) -> Option<&Info> {
+        let id = session.as_deref()?;
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    fn kind(&mut self, dir: &str) -> Kind {
+        if let Some(k) = self.kinds.get(dir) {
+            return *k;
+        }
+        let p = Path::new(dir);
+        let k = if dir == home() {
+            Kind::Home
+        } else if p.join("Cargo.toml").exists() {
+            Kind::Rust
+        } else if ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"].iter().any(|f| p.join(f).exists()) {
+            Kind::Android
+        } else if p.join("package.json").exists() {
+            Kind::Web
+        } else {
+            Kind::Folder
+        };
+        self.kinds.insert(dir.into(), k);
+        k
+    }
+
+    fn save_tabs(&self) {
+        if self.demo {
+            return;
+        }
+        let saved: Vec<Saved> = self.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone() }).collect();
+        let path = state_file();
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        if let Ok(b) = serde_json::to_vec_pretty(&saved) {
+            let _ = std::fs::write(path, b);
+        }
+    }
+
+    fn open(&mut self, ctx: &egui::Context, cwd: String, resume: Option<String>, select: bool) {
+        if let Some(id) = &resume {
+            if let Some(i) = self.tabs.iter().position(|t| t.session.as_deref() == Some(id)) {
+                self.sel = Some(i);
+                return;
+            }
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let cmd = match &resume {
+            Some(s) => format!("{} --resume {}", self.claude, s),
+            None => self.claude.clone(),
+        };
+        let mut env = HashMap::new();
+        env.insert(ENV_TAB.to_string(), id.to_string());
+        match Terminal::spawn(ctx, "fish", &["-C".into(), cmd], &cwd, env) {
+            Ok(term) => {
+                self.tabs.push(Tab { id, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None });
+                if select || self.sel.is_none() {
+                    self.sel = Some(self.tabs.len() - 1);
+                }
+                self.save_tabs();
+            }
+            Err(e) => self.toast(format!("không mở được terminal: {e}"), ctx),
+        }
+    }
+
+    fn close(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(i); // drop → SIGHUP to the shell and claude
+        self.sel = if self.tabs.is_empty() { None } else { Some(i.min(self.tabs.len() - 1)) };
+        self.save_tabs();
+    }
+
+    fn toast(&mut self, msg: String, ctx: &egui::Context) {
+        self.toast = Some((msg, ctx.input(|i| i.time)));
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        if self.demo {
+            return;
+        }
+        let _ = std::process::Command::new("notify-send")
+            .args(["-a", "Claude Sessions", "-i", "utilities-terminal", "--", title, body])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    fn tab_title(&self, t: &Tab) -> String {
+        if let Some(d) = &t.demo_title {
+            return d.clone();
+        }
+        self.info(&t.session).map(cs::title).filter(|s| !s.is_empty()).unwrap_or_else(|| "Phiên mới".into())
+    }
+
+    fn hook_events(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        for ev in self.tail.poll() {
+            let Some(i) = self.tabs.iter().position(|t| t.id == ev.tab) else { continue };
+            let visible = focused && self.sel == Some(i);
+            let mut alert = None;
+            {
+                let t = &mut self.tabs[i];
+                if !ev.session.is_empty() && t.session.as_deref() != Some(ev.session.as_str()) {
+                    t.session = Some(ev.session.clone());
+                    self.last_scan = -100.0;
+                }
+                match ev.event.as_str() {
+                    "UserPromptSubmit" => {
+                        t.state = State::Running;
+                        t.attention = false;
+                        t.notified = false;
+                    }
+                    "Stop" => {
+                        t.state = State::Waiting;
+                        if !visible {
+                            t.attention = true;
+                            alert = Some("Claude đã xong, đang chờ bạn".to_string());
+                        }
+                    }
+                    "Notification" => {
+                        // a permission prompt, or Claude's "waiting for your input" a minute after Stop
+                        t.state = State::Waiting;
+                        if !visible {
+                            t.attention = true;
+                        }
+                        alert = Some(if ev.msg.is_empty() { "Claude cần bạn".into() } else { ev.msg.clone() });
+                    }
+                    "SessionEnd" => t.state = State::Idle,
+                    _ => {}
+                }
+            }
+            self.save_tabs();
+            if let Some(body) = alert {
+                // one desktop notification per turn, only when you can't see that tab
+                if !visible && !self.tabs[i].notified {
+                    self.tabs[i].notified = true;
+                    let title = self.tab_title(&self.tabs[i]);
+                    self.notify(&title, &body);
+                }
+            }
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let cs = Modifiers::CTRL | Modifiers::SHIFT;
+        ctx.input_mut(|i| {
+            if i.consume_key(cs, Key::T) {
+                acts.push(Act::NewDlg(None));
+            }
+            if i.consume_key(cs, Key::W) {
+                if let Some(s) = self.sel {
+                    acts.push(Act::Close(s));
+                }
+            }
+            if i.consume_key(cs, Key::K) {
+                self.focus_search = true;
+            }
+            if i.consume_key(cs, Key::J) {
+                let start = self.sel.map_or(0, |s| s + 1);
+                let n = self.tabs.len();
+                if let Some(k) = (0..n).map(|k| (start + k) % n.max(1)).find(|&k| self.tabs[k].state == State::Waiting) {
+                    acts.push(Act::Select(k));
+                }
+            }
+            if i.consume_key(Modifiers::CTRL, Key::PageDown) && !self.tabs.is_empty() {
+                acts.push(Act::Select(self.sel.map_or(0, |s| (s + 1) % self.tabs.len())));
+            }
+            if i.consume_key(Modifiers::CTRL, Key::PageUp) && !self.tabs.is_empty() {
+                acts.push(Act::Select(self.sel.map_or(0, |s| (s + self.tabs.len() - 1) % self.tabs.len())));
+            }
+            let nums = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+            for (k, key) in nums.iter().enumerate() {
+                if i.consume_key(Modifiers::ALT, *key) && k < self.tabs.len() {
+                    acts.push(Act::Select(k));
+                }
+            }
+            if let Some(s) = self.sel {
+                if i.consume_key(Modifiers::SHIFT, Key::PageUp) {
+                    self.tabs[s].term.scroll(alacritty_terminal::grid::Scroll::PageUp);
+                }
+                if i.consume_key(Modifiers::SHIFT, Key::PageDown) {
+                    self.tabs[s].term.scroll(alacritty_terminal::grid::Scroll::PageDown);
+                }
+            }
+        });
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, acts: Vec<Act>) {
+        for a in acts {
+            match a {
+                Act::Open(cwd, id) => self.open(ctx, cwd, id, true),
+                Act::Select(i) => {
+                    if i < self.tabs.len() {
+                        self.sel = Some(i);
+                        self.tabs[i].term.focus_next = true;
+                    }
+                }
+                Act::Close(i) => self.close(i),
+                Act::Compact(i) => {
+                    if let Some(t) = self.tabs.get_mut(i) {
+                        t.term.paste("/compact");
+                        t.term.write("\r");
+                        t.term.focus_next = true;
+                    }
+                }
+                Act::OpenDir(d) => {
+                    let _ = std::process::Command::new("file-manager").arg(&d).spawn();
+                }
+                Act::NewDlg(dir) => {
+                    let mut dirs: Vec<String> = vec![];
+                    for s in &self.sessions {
+                        if let Some(c) = &s.cwd {
+                            if !dirs.contains(c) && Path::new(c).is_dir() {
+                                dirs.push(c.clone());
+                            }
+                        }
+                        if dirs.len() >= 12 {
+                            break;
+                        }
+                    }
+                    self.new_dlg = Some(NewDlg { path: dir.map(|d| cs::tilde(&d)).unwrap_or_default(), dirs });
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ demo (screenshots, CSA_DEMO)
+
+    fn demo_tabs(&mut self, ctx: &egui::Context) {
+        let script = r#"printf '%b' '\033[48;2;38;38;40m\033[38;2;242;242;242m> làm thêm cả app UI luôn dùng rust nhé, show danh sách icon đầy đủ thông số quan trọng \033[0m\n\n\033[37m●\033[0m Ok, mình làm mockup trước để bạn xem.\n\n\033[38;2;63;178;127m●\033[0m \033[1mBash\033[0m(cd ~/Desktop/DE/file-manager && outline .)\n\033[38;2;140;140;140m  ⎿  outline .: 33 source files\n     ./src/app.rs (2284L)\n     … +31 lines (ctrl+o to expand)\033[0m\n\n\033[37m●\033[0m File manager viết bằng egui/eframe 0.37, có theme.rs riêng; app này dùng lại bảng màu,\n  font và cách vẽ cây của nó. Terminal là alacritty_terminal, cùng engine với Zed.\n\n\033[38;2;224;137;107m✻ Đang build claude-sessions… (1m 12s · ↓ 2.4k tokens)\033[0m\n\n\033[38;2;58;58;61m╭──────────────────────────────────────────────────────────────────────────╮\033[0m\n\033[38;2;58;58;61m│\033[0m > gõ tiếng Việt có dấu ở đây                                             \033[38;2;58;58;61m│\033[0m\n\033[38;2;58;58;61m╰──────────────────────────────────────────────────────────────────────────╯\033[0m\n\033[38;2;140;140;140m  Opus 5.5 · ctx \033[38;2;242;139;130m457k (46%)\033[0m\n'; sleep 3600"#;
+        let picks: Vec<(String, String, Option<String>)> = self
+            .sessions
+            .iter()
+            .take(3)
+            .map(|s| (s.cwd.clone().unwrap_or_else(home), cs::title(s), Some(s.id.clone())))
+            .collect();
+        for (k, (cwd, title, sid)) in picks.into_iter().enumerate() {
+            let id = self.next_id;
+            self.next_id += 1;
+            if let Ok(term) = Terminal::spawn(ctx, "sh", &["-c".into(), script.into()], &cwd, HashMap::new()) {
+                let state = [State::Running, State::Waiting, State::Idle][k % 3];
+                self.tabs.push(Tab { id, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title) });
+            }
+        }
+        self.sel = if self.tabs.is_empty() { None } else { Some(0) };
+    }
+}
+
+// ---------------------------------------------------------------- drawing helpers
+
+fn elided(ui: &egui::Ui, text: &str, font: FontId, color: Color32, max_w: f32) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(font, color));
+    job.wrap.max_width = max_w.max(10.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+fn kind_color(k: Kind) -> Color32 {
+    match k {
+        Kind::Rust => theme::hex(0xe0896b),
+        Kind::Android => theme::hex(0x3fb27f),
+        Kind::Web => theme::hex(0x3d8bfd),
+        Kind::Home => theme::hex(0x8e9aa6),
+        Kind::Folder => theme::hex(0x5294e2),
+    }
+}
+
+fn paint_icon(p: &egui::Painter, r: Rect, k: Kind, dim: bool) {
+    let bg = kind_color(k);
+    p.rect_filled(r, 7.0, if dim { bg.gamma_multiply(0.72) } else { bg });
+    let s = Stroke::new(1.8, Color32::WHITE);
+    let c = r.center();
+    let u = r.width() / 24.0;
+    let at = |x: f32, y: f32| pos2(r.left() + x * u, r.top() + y * u);
+    match k {
+        Kind::Home => {
+            p.line(vec![at(5.0, 12.0), at(12.0, 5.5), at(19.0, 12.0)], s);
+            p.line(vec![at(7.0, 10.5), at(7.0, 18.5), at(17.0, 18.5), at(17.0, 10.5)], s);
+        }
+        Kind::Rust => {
+            p.circle_stroke(c, 3.2 * u, s);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                p.line_segment([c + d * 5.6 * u, c + d * 8.4 * u], s);
+            }
+        }
+        Kind::Android => {
+            let pts: Vec<_> = (0..=16).map(|k| {
+                let a = std::f32::consts::PI * (1.0 + k as f32 / 16.0);
+                at(12.0 + 7.0 * a.cos(), 16.0 + 7.0 * a.sin())
+            }).collect();
+            let mut head = pts.clone();
+            head.push(at(5.0, 16.0));
+            p.line(head, s);
+            p.line_segment([at(8.0, 9.0), at(6.4, 6.4)], s);
+            p.line_segment([at(16.0, 9.0), at(17.6, 6.4)], s);
+        }
+        Kind::Web => {
+            p.line(vec![at(9.0, 7.0), at(4.5, 12.0), at(9.0, 17.0)], s);
+            p.line(vec![at(15.0, 7.0), at(19.5, 12.0), at(15.0, 17.0)], s);
+        }
+        Kind::Folder => {
+            p.line(vec![at(4.5, 7.0), at(10.0, 7.0), at(11.5, 9.0), at(19.5, 9.0), at(19.5, 17.5), at(4.5, 17.5), at(4.5, 7.0)], s);
+        }
+    }
+}
+
+struct RowData<'a> {
+    kind: Kind,
+    title: &'a str,
+    sub: String,
+    ctx: u64,
+    right: String,
+    status: Option<(&'a str, Color32)>,
+    chip: Option<String>,
+    selected: bool,
+    dim: bool,
+}
+
+impl App {
+    fn row(&self, ui: &mut egui::Ui, d: &RowData) -> (egui::Response, f32) {
+        let pal = &self.pal;
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+        let p = ui.painter();
+        if d.selected {
+            p.rect_filled(rect, 0.0, alpha(pal.accent, 0.26));
+            p.rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0.0, pal.accent);
+        } else if resp.hovered() {
+            p.rect_filled(rect, 0.0, Color32::from_white_alpha(12));
+        }
+        let mid = rect.center().y;
+        let icon = Rect::from_center_size(pos2(rect.left() + ROW_X + ICON / 2.0, mid), vec2(ICON, ICON));
+        paint_icon(p, icon, d.kind, d.dim);
+        let x = icon.right() + 10.0;
+        let right_edge = rect.right() - 10.0;
+        // line 1: title · ctx · chip
+        let mut rx = right_edge;
+        if let Some(chip) = &d.chip {
+            let g = elided(ui, chip, FontId::proportional(10.5), pal.fg_dim, 80.0);
+            let r = Rect::from_min_size(pos2(rx - g.size().x - 8.0, mid - 17.0), vec2(g.size().x + 8.0, 15.0));
+            p.rect_stroke(r, 3.0, Stroke::new(1.0, pal.border_input), egui::StrokeKind::Inside);
+            p.galley(r.min + vec2(4.0, (15.0 - g.size().y) / 2.0), g, pal.fg_dim);
+            rx = r.left() - 6.0;
+        }
+        let ctx_txt = if d.ctx > 0 { format!("{}k", (d.ctx + 500) / 1000) } else { String::new() };
+        let cg = elided(ui, &ctx_txt, FontId::proportional(12.0), pal.ctx_color(d.ctx), 60.0);
+        p.galley(pos2(rx - cg.size().x, mid - 17.0), cg.clone(), pal.ctx_color(d.ctx));
+        rx -= cg.size().x + 8.0;
+        let tcol = if d.dim { pal.fg } else { pal.fg_strong };
+        let tg = elided(ui, d.title, FontId::proportional(13.5), tcol, rx - x);
+        p.galley(pos2(x, mid - 18.0), tg, tcol);
+        // line 2: dir · branch · status / time
+        let mut rx2 = right_edge;
+        if let Some((label, col)) = d.status {
+            let g = elided(ui, label, FontId::proportional(11.5), col, 90.0);
+            p.galley(pos2(rx2 - g.size().x, mid + 2.0), g.clone(), col);
+            p.circle_filled(pos2(rx2 - g.size().x - 7.0, mid + 2.0 + g.size().y / 2.0), 3.5, col);
+            rx2 -= g.size().x + 16.0;
+        } else if !d.right.is_empty() {
+            let g = elided(ui, &d.right, FontId::proportional(11.5), pal.fg_dim, 90.0);
+            p.galley(pos2(rx2 - g.size().x, mid + 2.0), g.clone(), pal.fg_dim);
+            rx2 -= g.size().x + 8.0;
+        }
+        let sg = elided(ui, &d.sub, FontId::proportional(11.5), pal.fg_muted, rx2 - x);
+        p.galley(pos2(x, mid + 2.0), sg, pal.fg_muted);
+        (resp, mid)
+    }
+
+    fn section(&self, ui: &mut egui::Ui, label: &str, badge: Option<(String, Color32)>) -> f32 {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let p = ui.painter();
+        let c = pos2(rect.left() + LINE_X, rect.center().y);
+        p.add(egui::Shape::convex_polygon(vec![c + vec2(-4.0, -2.5), c + vec2(4.0, -2.5), c + vec2(0.0, 2.5)], self.pal.header, Stroke::NONE));
+        p.text(pos2(rect.left() + LINE_X + 10.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.0), self.pal.header);
+        if let Some((t, col)) = badge {
+            let g = elided(ui, &t, FontId::proportional(11.0), col, 120.0);
+            let r = Rect::from_min_size(pos2(rect.right() - g.size().x - 22.0, rect.center().y - 9.0), vec2(g.size().x + 14.0, 18.0));
+            p.rect_filled(r, 9.0, alpha(col, 0.16));
+            p.galley(r.min + vec2(7.0, (18.0 - g.size().y) / 2.0), g, col);
+        }
+        rect.bottom()
+    }
+
+    fn connectors(&self, ui: &egui::Ui, top: f32, mids: &[(f32, Color32)]) {
+        let Some(&(last, _)) = mids.last() else { return };
+        let x = ui.max_rect().left() + LINE_X;
+        let p = ui.painter();
+        p.line_segment([pos2(x, top), pos2(x, last)], Stroke::new(1.0, self.pal.guide));
+        for (y, col) in mids {
+            p.line_segment([pos2(x, *y), pos2(ui.max_rect().left() + ROW_X - 3.0, *y)], Stroke::new(1.0, *col));
+        }
+    }
+
+    // ------------------------------------------------------------ panels
+
+    fn tree(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let pal = self.pal;
+        // header: title + buttons; empty space drags the window (no title bar)
+        let (hrect, hresp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click_and_drag());
+        if hresp.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        ui.painter().text(pos2(hrect.left() + 14.0, hrect.center().y), Align2::LEFT_CENTER, "PHIÊN CLAUDE", FontId::proportional(12.0), pal.header);
+        let btn = |ui: &mut egui::Ui, r: Rect, label: &str, tip: &str| -> bool {
+            let resp = ui.interact(r, egui::Id::unique(("tree-btn", label)), Sense::click()).on_hover_text(tip);
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 6.0, Color32::from_white_alpha(18));
+            }
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(16.0), pal.fg_muted);
+            resp.clicked()
+        };
+        let b1 = Rect::from_center_size(pos2(hrect.right() - 52.0, hrect.center().y), vec2(28.0, 28.0));
+        let b2 = Rect::from_center_size(pos2(hrect.right() - 20.0, hrect.center().y), vec2(28.0, 28.0));
+        if btn(ui, b1, "+", "Phiên mới (Ctrl+Shift+T)") {
+            acts.push(Act::NewDlg(None));
+        }
+        if btn(ui, b2, "⟳", "Làm mới danh sách") {
+            self.last_scan = -100.0;
+        }
+        // search
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            let te = egui::TextEdit::singleline(&mut self.search)
+                .hint_text("Tìm phiên, thư mục, nhánh…  (Ctrl+Shift+K)")
+                .desired_width(ui.available_width() - 12.0)
+                .margin(vec2(8.0, 5.0));
+            let r = ui.add(te);
+            if self.focus_search {
+                r.request_focus();
+                self.focus_search = false;
+            }
+            if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.search.clear();
+                r.surrender_focus();
+            }
+        });
+        ui.add_space(6.0);
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(ui.available_width()); // nothing may widen the tree past the panel
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let waiting = self.tabs.iter().filter(|t| t.state == State::Waiting).count();
+            let badge = (waiting > 0).then(|| (format!("{waiting} chờ bạn"), pal.wait));
+            let top = self.section(ui, &format!("ĐANG MỞ · {}", self.tabs.len()), badge);
+            let mut mids = vec![];
+            let n = self.tabs.len();
+            for i in 0..n {
+                let (kind, title, sub, ctx, status, selected, sid, pid, cwd) = {
+                    let cwd = self.tabs[i].cwd.clone();
+                    let kind = self.kind(&cwd);
+                    let t = &self.tabs[i];
+                    let info = self.info(&t.session);
+                    let branch = info.and_then(|s| s.branch.clone()).map(|b| format!(" · {b}")).unwrap_or_default();
+                    let status = match (t.state, t.attention) {
+                        (State::Running, _) => ("Đang chạy", pal.run),
+                        (State::Waiting, true) => ("Chờ bạn", pal.wait),
+                        (State::Waiting, false) => ("Chờ bạn", pal.wait.gamma_multiply(0.8)),
+                        (State::Idle, _) => ("Rảnh", pal.fg_dim),
+                    };
+                    (kind, self.tab_title(t), format!("{}{branch}", cs::tilde(&cwd)), info.map_or(0, |s| s.ctx), status,
+                     self.sel == Some(i), t.session.clone(), t.term.pid, cwd)
+                };
+                let chip = (i < 9).then(|| format!("Alt {}", i + 1));
+                let d = RowData { kind, title: &title, sub, ctx, right: String::new(), status: Some(status), chip, selected, dim: false };
+                let (resp, mid) = self.row(ui, &d);
+                let blink = self.tabs[i].attention && (ui.input(|i| i.time) * 2.0) as i64 % 2 == 0;
+                let stub = if selected { pal.accent } else if self.tabs[i].state == State::Waiting && (blink || !self.tabs[i].attention) { pal.wait } else { pal.guide };
+                mids.push((mid, stub));
+                if resp.clicked() {
+                    acts.push(Act::Select(i));
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Mở thư mục trong File Manager").clicked() {
+                        acts.push(Act::OpenDir(cwd.clone()));
+                    }
+                    if ui.button("Đóng terminal").clicked() {
+                        acts.push(Act::Close(i));
+                    }
+                });
+                if selected {
+                    self.details(ui, i, sid, pid, &cwd, acts);
+                }
+            }
+            self.connectors(ui, top, &mids);
+            if self.tabs.iter().any(|t| t.attention) {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            }
+
+            // recent sessions not open here
+            ui.add_space(8.0);
+            let q: Vec<String> = cs::fold(&self.search).split_whitespace().map(String::from).collect();
+            let open_ids: Vec<String> = self.tabs.iter().filter_map(|t| t.session.clone()).collect();
+            let list: Vec<Info> = self
+                .sessions
+                .iter()
+                .filter(|s| !open_ids.contains(&s.id))
+                .filter(|s| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let hay = cs::fold(&format!(
+                        "{} {} {} {}",
+                        cs::title(s),
+                        cs::tilde(s.cwd.as_deref().unwrap_or("")),
+                        s.branch.as_deref().unwrap_or(""),
+                        s.last_prompt.as_deref().unwrap_or("")
+                    ));
+                    q.iter().all(|t| hay.contains(t.as_str()))
+                })
+                .take(200)
+                .cloned()
+                .collect();
+            let top = self.section(ui, &format!("GẦN ĐÂY · {}", list.len()), None);
+            let now = chrono::Utc::now().timestamp();
+            let mut mids = vec![];
+            for s in &list {
+                let cwd = s.cwd.clone().unwrap_or_default();
+                let kind = self.kind(&cwd);
+                let branch = s.branch.clone().map(|b| format!(" · {b}")).unwrap_or_default();
+                let elsewhere = self.elsewhere.contains_key(&s.path);
+                let right = if elsewhere { "● đang mở".to_string() } else { cs::ago(&s.last_ts, now) };
+                let title = cs::title(s);
+                let d = RowData { kind, title: &title, sub: format!("{}{branch}", cs::tilde(&cwd)), ctx: s.ctx, right, status: None, chip: None, selected: false, dim: true };
+                let (resp, mid) = self.row(ui, &d);
+                mids.push((mid, pal.guide));
+                let resp = resp.on_hover_text(s.last_prompt.clone().unwrap_or_default());
+                if resp.clicked() {
+                    if elsewhere && self.confirm.as_deref() != Some(&s.id) {
+                        self.confirm = Some(s.id.clone());
+                        let pid = self.elsewhere[&s.path];
+                        self.toast(format!("Phiên này đang mở ở cửa sổ khác (pid {pid}). Bấm lần nữa để vẫn mở."), ui.ctx());
+                    } else {
+                        self.confirm = None;
+                        acts.push(Act::Open(cwd.clone(), Some(s.id.clone())));
+                    }
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Phiên mới ở thư mục này").clicked() {
+                        acts.push(Act::Open(cwd.clone(), None));
+                    }
+                    if ui.button("Mở thư mục trong File Manager").clicked() {
+                        acts.push(Act::OpenDir(cwd.clone()));
+                    }
+                });
+            }
+            self.connectors(ui, top, &mids);
+            ui.add_space(12.0);
+        });
+    }
+
+    fn details(&self, ui: &mut egui::Ui, i: usize, sid: Option<String>, pid: u32, cwd: &str, acts: &mut Vec<Act>) {
+        let pal = self.pal;
+        let info = self.info(&sid);
+        let left = ui.max_rect().left() + ROW_X;
+        let width = ui.max_rect().right() - 12.0 - left;
+        let frame = egui::Frame::new()
+            .fill(pal.bg_main)
+            .corner_radius(egui::CornerRadius { nw: 0, ne: 6, sw: 0, se: 6 })
+            .stroke(Stroke::NONE)
+            .inner_margin(egui::Margin { left: 10, right: 10, top: 8, bottom: 10 });
+        ui.add_space(2.0);
+        let r = ui
+            .horizontal(|ui| {
+                ui.add_space(ROW_X);
+                ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    frame.show(ui, |ui| {
+                        ui.set_width(width - 20.0);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let small = |t: String, c: Color32| egui::Label::new(egui::RichText::new(t).size(11.5).color(c)).truncate();
+                        if let Some(s) = info {
+                            let model = s.model.as_deref().unwrap_or("?").trim_start_matches("claude-").to_string();
+                            ui.add(small(format!("{model} · {} prompt · từ {} · {:.1} MB", s.prompts, cs::local(&s.first_ts), s.size as f64 / 1e6), pal.fg_muted));
+                            // context bar
+                            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
+                            let col = pal.ctx_color(s.ctx);
+                            let track = Rect::from_min_size(pos2(bar.left(), bar.center().y - 2.5), vec2(bar.width() - 70.0, 5.0));
+                            ui.painter().rect_filled(track, 3.0, pal.border);
+                            let frac = (s.ctx as f32 / 1_000_000.0).clamp(0.0, 1.0);
+                            ui.painter().rect_filled(Rect::from_min_size(track.min, vec2(track.width() * frac, 5.0)), 3.0, col);
+                            ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, format!("{}k / 1M", (s.ctx + 500) / 1000), FontId::proportional(11.5), col);
+                            let now = chrono::Utc::now().timestamp();
+                            ui.add(small(format!("{} · pid {pid} · hoạt động {} trước", &s.id[..8.min(s.id.len())], cs::ago(&s.last_ts, now)), pal.fg_dim));
+                            if s.ctx >= 400_000 {
+                                ui.add(small("Mỗi lượt gửi lại cả context: /compact hoặc mở phiên mới cho rẻ".into(), pal.danger));
+                            }
+                        } else {
+                            ui.add(small(format!("phiên mới · pid {pid} · {}", cs::tilde(cwd)), pal.fg_muted));
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let b = |t: &str| egui::Button::new(egui::RichText::new(t).size(12.0)).min_size(vec2(0.0, 24.0));
+                            if ui.add(b("/compact")).on_hover_text("Gửi /compact cho Claude ở tab này").clicked() {
+                                acts.push(Act::Compact(i));
+                            }
+                            if ui.add(b("Phiên mới")).on_hover_text("Phiên Claude mới ở cùng thư mục").clicked() {
+                                acts.push(Act::Open(cwd.to_string(), None));
+                            }
+                            if ui.add(b("Thư mục")).on_hover_text("Mở thư mục trong File Manager").clicked() {
+                                acts.push(Act::OpenDir(cwd.to_string()));
+                            }
+                            if ui.add(b("Đóng").fill(alpha(pal.danger, 0.12))).on_hover_text("Đóng terminal (Ctrl+Shift+W)").clicked() {
+                                acts.push(Act::Close(i));
+                            }
+                        });
+                    })
+                })
+            })
+            .response;
+        // accent edge, like the selected row's
+        ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.rect.top()), vec2(2.0, r.rect.height())), 0.0, pal.accent);
+        ui.add_space(6.0);
+    }
+
+    fn status_bar(&self, ui: &mut egui::Ui) {
+        let pal = self.pal;
+        ui.horizontal_centered(|ui| {
+            ui.add_space(10.0);
+            ui.spacing_mut().item_spacing.x = 16.0;
+            let t = |s: String, c: Color32| egui::RichText::new(s).size(11.5).color(c);
+            ui.label(t(format!("{} terminal", self.tabs.len()), pal.fg_muted));
+            let waiting = self.tabs.iter().filter(|t| t.state == State::Waiting).count();
+            if waiting > 0 {
+                ui.label(t(format!("{waiting} chờ bạn"), pal.wait));
+            }
+            ui.label(t("Ctrl+Shift+K tìm · Ctrl+Shift+J tới phiên chờ · Ctrl+Shift+T phiên mới · Alt+1–9 chuyển tab".into(), pal.fg_dim));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(10.0);
+                ui.label(t(format!("{} phiên", self.sessions.len()), pal.fg_muted));
+            });
+        });
+    }
+
+    fn new_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let Some(dlg) = self.new_dlg.as_mut() else { return };
+        let mut close = false;
+        let mut pick: Option<String> = None;
+        let resp = egui::Modal::new(egui::Id::unique("new-session")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(egui::RichText::new("Phiên Claude mới").size(15.0).color(self.pal.fg_strong));
+            ui.add_space(4.0);
+            let te = ui.add(egui::TextEdit::singleline(&mut dlg.path).hint_text("Thư mục, ví dụ ~/android.repo/blood-sugar").desired_width(f32::INFINITY));
+            te.request_focus();
+            if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !dlg.path.trim().is_empty() {
+                pick = Some(dlg.path.trim().to_string());
+            }
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("THƯ MỤC GẦN ĐÂY").size(11.0).color(self.pal.header));
+            for d in &dlg.dirs {
+                if ui.add(egui::Button::new(cs::tilde(d)).frame(false)).clicked() {
+                    pick = Some(d.clone());
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Mở").clicked() && !dlg.path.trim().is_empty() {
+                    pick = Some(dlg.path.trim().to_string());
+                }
+                if ui.button("Huỷ").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if resp.should_close() {
+            close = true;
+        }
+        if let Some(p) = pick {
+            let p = if let Some(rest) = p.strip_prefix("~") { format!("{}{rest}", home()) } else { p };
+            if Path::new(&p).is_dir() {
+                acts.push(Act::Open(p, None));
+                close = true;
+            } else {
+                self.toast(format!("không có thư mục {p}"), ctx);
+            }
+        }
+        if close {
+            self.new_dlg = None;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        if now - self.last_scan > 3.0 {
+            self.last_scan = now;
+            self.rescan();
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        self.hook_events(&ctx);
+        // tabs whose shell exited (`exit`, or the terminal died) go away
+        let before = self.tabs.len();
+        self.tabs.retain(|t| !t.term.exited);
+        if self.tabs.len() != before {
+            self.sel = if self.tabs.is_empty() { None } else { Some(self.sel.unwrap_or(0).min(self.tabs.len() - 1)) };
+            self.save_tabs();
+        }
+        if let Some(s) = self.sel {
+            if ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+                self.tabs[s].attention = false;
+            }
+        }
+        let mut acts = vec![];
+        self.shortcuts(&ctx, &mut acts);
+        let pal = self.pal;
+
+        egui::Panel::bottom("status")
+            .exact_size(26.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(pal.bg_title).stroke(Stroke::new(1.0, pal.border)))
+            .show(ui, |ui| self.status_bar(ui));
+        egui::Panel::left("tree")
+            .resizable(true)
+            .default_size(340.0)
+            .size_range(260.0..=560.0)
+            .frame(egui::Frame::new().fill(pal.bg_side))
+            .show(ui, |ui| self.tree(ui, &mut acts));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.term_bg)).show(ui, |ui| {
+            let font = theme::mono(self.term_font);
+            let bold = theme::mono_bold(self.term_font);
+            match self.sel {
+                Some(s) if s < self.tabs.len() => {
+                    let tpal = &self.tpal;
+                    self.tabs[s].term.ui(ui, &font, &bold, tpal);
+                }
+                _ => {
+                    let r = ui.max_rect();
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, "Chọn một phiên bên trái, hoặc Ctrl+Shift+T để mở phiên mới", FontId::proportional(14.0), pal.fg_dim);
+                }
+            }
+            // files dropped from the file manager → their paths, quoted, into the terminal
+            let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+            if hovering {
+                let r = ui.max_rect().shrink(12.0);
+                ui.painter().rect_filled(r, 10.0, alpha(pal.accent, 0.14));
+                ui.painter().rect_stroke(r, 10.0, Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Thả để dán đường dẫn vào terminal", FontId::proportional(16.0), pal.fg_strong);
+            }
+            let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().to_string()).collect());
+            if !dropped.is_empty() {
+                if let Some(s) = self.sel {
+                    let quoted: Vec<String> = dropped.iter().map(|p| format!("'{}'", p.replace('\'', "'\\''"))).collect();
+                    self.tabs[s].term.paste(&(quoted.join(" ") + " "));
+                    self.tabs[s].term.focus_next = true;
+                }
+            }
+        });
+        self.new_dialog(&ctx, &mut acts);
+        if let Some((msg, t)) = &self.toast {
+            if now - t < 4.0 {
+                egui::Area::new(egui::Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -40.0)).show(&ctx, |ui| {
+                    egui::Frame::new().fill(pal.bg_menu).stroke(Stroke::new(1.0, pal.border_input)).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                        ui.label(egui::RichText::new(msg).color(pal.fg_strong));
+                    });
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(300));
+            } else {
+                self.toast = None;
+            }
+        }
+        self.apply(&ctx, acts);
+
+        if let Some(shot) = &mut self.shot {
+            shot.frame += 1;
+            if shot.frame < 40 || now < 2.5 {
+                ctx.request_repaint();
+            } else if !shot.requested {
+                shot.requested = true;
+                let path = shot.path.clone();
+                let c = ctx.clone();
+                ctx.request_screenshot(move |img| {
+                    let [w, h] = img.size;
+                    let bytes: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
+                    if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+                        if let Err(e) = buf.save(&path) {
+                            eprintln!("screenshot failed: {e}");
+                        }
+                    }
+                    c.send_viewport_cmd(egui::ViewportCommand::Close);
+                    c.request_repaint();
+                });
+                ctx.request_repaint();
+            }
+        }
+    }
+}
