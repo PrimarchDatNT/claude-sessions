@@ -109,7 +109,7 @@ impl App {
         let claude = if Path::new(&format!("{}/.config/fish/functions/cl.fish", home())).exists() { "cl" } else { "claude" };
         let mut app = Self {
             pal,
-            tpal: term::Palette { bg: pal.term_bg, ..Default::default() },
+            tpal: term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
             sessions: vec![],
             elsewhere: HashMap::new(),
             last_scan: -100.0,
@@ -489,8 +489,8 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
         let p = ui.painter();
         if d.selected {
-            p.rect_filled(rect, 0.0, alpha(pal.accent, 0.26));
-            p.rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0.0, pal.accent);
+            p.rect_filled(rect, 0.0, alpha(pal.accent, 0.20));
+            p.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 0.0, pal.accent);
         } else if resp.hovered() {
             p.rect_filled(rect, 0.0, Color32::from_white_alpha(12));
         }
@@ -551,9 +551,17 @@ impl App {
         let Some(&(last, _)) = mids.last() else { return };
         let x = ui.max_rect().left() + LINE_X;
         let p = ui.painter();
-        p.line_segment([pos2(x, top), pos2(x, last)], Stroke::new(1.0, self.pal.guide));
+        p.line_segment([pos2(x, top), pos2(x, last)], Stroke::new(1.5, self.pal.guide));
+        // the branch leading to the selected tab, in the accent
+        if let Some(&(y, _)) = mids.iter().find(|(_, c)| *c == self.pal.accent) {
+            p.line_segment([pos2(x, top), pos2(x, y)], Stroke::new(2.0, self.pal.accent));
+        }
         for (y, col) in mids {
-            p.line_segment([pos2(x, *y), pos2(ui.max_rect().left() + ROW_X - 3.0, *y)], Stroke::new(1.0, *col));
+            let w = if *col == self.pal.guide { 1.5 } else { 2.0 };
+            p.line_segment([pos2(x, *y), pos2(ui.max_rect().left() + ROW_X - 3.0, *y)], Stroke::new(w, *col));
+            if *col != self.pal.guide {
+                p.circle_filled(pos2(x, *y), 2.5, *col);
+            }
         }
     }
 
@@ -773,7 +781,7 @@ impl App {
             })
             .response;
         // accent edge, like the selected row's
-        ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.rect.top()), vec2(2.0, r.rect.height())), 0.0, pal.accent);
+        ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.rect.top()), vec2(3.0, r.rect.height())), 0.0, pal.accent);
         ui.add_space(6.0);
     }
 
