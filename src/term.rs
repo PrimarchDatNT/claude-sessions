@@ -687,6 +687,21 @@ impl Terminal {
         }
     }
 
+    /// The visible screen as text, one line per row (to recognize prompts such as Claude's trust question).
+    pub fn screen_text(&self) -> String {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let mut out = String::new();
+        for line in 0..grid.screen_lines() {
+            let row = &grid[Line(line as i32)];
+            for col in 0..grid.columns() {
+                out.push(row[Column(col)].c);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     pub fn alt_screen(&self) -> bool {
         self.term.lock().mode().contains(TermMode::ALT_SCREEN)
     }
@@ -883,5 +898,27 @@ mod konsole_tests {
         println!("fg {} bg {} fg_faint {}", hex(k.palette.fg), hex(k.palette.bg), hex(k.palette.fg_faint));
         println!("ansi {:?}", k.palette.ansi.iter().map(|c| hex(*c)).collect::<Vec<_>>());
         println!("font {:?} {:?}px", k.font, k.font_px);
+    }
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+
+    #[test]
+    fn screen_text_sees_claudes_trust_question() {
+        let ctx = egui::Context::default();
+        let script = "printf ' Claude Code will be able to read files here. This is your home folder, so Yes lasts for this session only.\\n ❯ No, exit\\n   Yes, I trust this folder\\n'; sleep 3";
+        let t = Terminal::spawn(&ctx, "sh", &["-c".into(), script.into()], "/tmp", HashMap::new()).expect("spawn");
+        let mut seen = false;
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let s = t.screen_text();
+            if s.contains("This is your home folder") && s.contains("Yes, I trust this folder") {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "screen: {}", t.screen_text());
     }
 }

@@ -43,6 +43,8 @@ struct Tab {
     attention: bool,
     notified: bool,
     demo_title: Option<String>,
+    /// Waiting for Claude's home-folder trust question to answer it
+    trust_watch: Option<TrustWatch>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,11 +53,19 @@ struct Saved {
     session: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct UiState {
     folded: [bool; 2],
     tree_hidden: bool,
+    /// Answer "Yes" when Claude asks to trust the HOME folder (it asks on every start there and its default is "No, exit").
+    auto_trust_home: bool,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self { folded: [false; 2], tree_hidden: false, auto_trust_home: true }
+    }
 }
 
 struct IconPick {
@@ -63,6 +73,15 @@ struct IconPick {
     title: String,
     cwd: String,
     query: String,
+}
+
+#[derive(Clone, Copy)]
+struct TrustWatch {
+    until: f64,
+    step: u8,
+    at: f64,
+    seen: Option<f64>,
+    tries: u8,
 }
 
 struct NewDlg {
@@ -112,6 +131,7 @@ pub struct App {
     icons: crate::icons::Icons,
     icon_pick: Option<IconPick>,
     last_icon_check: f64,
+    settings_open: bool,
 }
 
 fn home() -> String {
@@ -162,6 +182,7 @@ impl App {
             icons: crate::icons::Icons::new(!demo),
             icon_pick: None,
             last_icon_check: 0.0,
+            settings_open: false,
             ui: std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
         };
         app.rescan();
@@ -174,6 +195,7 @@ impl App {
                 let title = app.tab_title(t);
                 app.icon_pick = Some(IconPick { key: "demo".into(), title, cwd: t.cwd.clone(), query: q });
             }
+            app.settings_open = std::env::var_os("CSA_SETTINGS").is_some();
         } else if let Ok(b) = std::fs::read(state_file()) {
             let saved: Vec<Saved> = serde_json::from_slice(&b).unwrap_or_default();
             for s in saved.into_iter().filter(|s| s.session.is_some() && Path::new(&s.cwd).is_dir()) {
@@ -181,6 +203,10 @@ impl App {
             }
             if !app.tabs.is_empty() {
                 app.sel = Some(0);
+            }
+            // testing aid: CSA_OPEN="DIR|SESSION_ID" opens that session at start
+            if let Some((dir, id)) = std::env::var("CSA_OPEN").ok().as_deref().and_then(|v| v.split_once('|')) {
+                app.open(&cc.egui_ctx, dir.to_string(), Some(id.to_string()), true);
             }
         }
         app
@@ -247,9 +273,11 @@ impl App {
         };
         let mut env = HashMap::new();
         env.insert(ENV_TAB.to_string(), id.to_string());
+        // Claude asks to trust the home folder on every start (no setting makes it stick): answer it for the user
+        let trust_watch = (self.ui.auto_trust_home && cwd == home()).then(|| TrustWatch { until: ctx.input(|i| i.time) + 40.0, step: 0, at: 0.0, seen: None, tries: 0 });
         match Terminal::spawn(ctx, "fish", &["-C".into(), cmd], &cwd, env) {
             Ok(term) => {
-                self.tabs.push(Tab { id, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None });
+                self.tabs.push(Tab { id, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, trust_watch });
                 if select || self.sel.is_none() {
                     self.sel = Some(self.tabs.len() - 1);
                 }
@@ -351,6 +379,77 @@ impl App {
                     self.notify(&title, &body);
                 }
             }
+        }
+    }
+
+    /// Answers Claude's trust question for the home folder (only that one: its text says so and the tab runs in ~).
+    /// Waits until the dialog has been up for a moment (keys sent while it is still mounting get lost), moves to
+    /// "Yes, I trust this folder", and presses Enter ONLY once the ❯ marker is on that line, so it can never
+    /// confirm the default "No, exit" (4/12: an early Down was lost and Enter exited claude).
+    fn answer_home_trust(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let mut answered = false;
+        for t in &mut self.tabs {
+            let Some(mut w) = t.trust_watch else { continue };
+            if now > w.until || t.term.exited {
+                t.trust_watch = None;
+                continue;
+            }
+            let screen = t.term.screen_text();
+            let asking = screen.contains("Yes, I trust this folder") && screen.contains("This is your home folder");
+            let yes_selected = screen.lines().any(|l| l.contains("Yes, I trust this folder") && l.contains('❯'));
+            if let Some(dir) = std::env::var_os("CSA_DEBUG") {
+                let _ = std::fs::write(PathBuf::from(dir).join(format!("tab{}-screen.txt", t.id)), format!("step {} asking {asking} yes {yes_selected} t={now:.1}\n{screen}", w.step));
+            }
+            match w.step {
+                // dialog seen: let it settle
+                0 if asking => {
+                    w.seen.get_or_insert(now);
+                    if now - w.seen.unwrap_or(now) > 0.8 && w.tries < 5 {
+                        t.term.write("\x1b[B");
+                        w.tries += 1;
+                        w.step = 1;
+                        w.at = now;
+                    }
+                }
+                0 => w.seen = None,
+                // Down sent: Enter only when "Yes" is the selected line; else Down again after a while
+                1 if yes_selected => {
+                    t.term.write("\r");
+                    w.step = 2;
+                    w.at = now;
+                }
+                1 if !asking => {
+                    w.step = 0;
+                    w.seen = None;
+                }
+                // the Down was lost (claude not reading keys yet): again, a few times at most, so stale text
+                // left on screen can never make us type into a shell
+                1 if now - w.at > 1.0 && w.tries < 5 => {
+                    t.term.write("\x1b[B");
+                    w.tries += 1;
+                    w.at = now;
+                }
+                // Enter sent: done once the question is gone
+                2 if now - w.at > 1.2 => {
+                    if asking {
+                        w.step = 0;
+                        w.seen = None;
+                    } else {
+                        answered = true;
+                        t.trust_watch = None;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            t.trust_watch = Some(w);
+        }
+        if self.tabs.iter().any(|t| t.trust_watch.is_some()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if answered {
+            self.toast("Đã tự đồng ý trust thư mục home cho phiên này (tắt trong ⚙ Cài đặt)".into(), ctx);
         }
     }
 
@@ -471,7 +570,7 @@ impl App {
             self.next_id += 1;
             if let Ok(term) = Terminal::spawn(ctx, "sh", &["-c".into(), script.into()], &cwd, HashMap::new()) {
                 let state = [State::Running, State::Waiting, State::Idle][k % 3];
-                self.tabs.push(Tab { id, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title) });
+                self.tabs.push(Tab { id, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), trust_watch: None });
             }
         }
         self.sel = if self.tabs.is_empty() { None } else { Some(0) };
@@ -690,6 +789,10 @@ impl App {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(16.0), pal.fg_muted);
             resp.clicked()
         };
+        let bs = Rect::from_center_size(pos2(hrect.right() - 116.0, hrect.center().y), vec2(28.0, 28.0));
+        if btn(ui, bs, "⚙", "Cài đặt") {
+            self.settings_open = true;
+        }
         let b0 = Rect::from_center_size(pos2(hrect.right() - 84.0, hrect.center().y), vec2(28.0, 28.0));
         let b1 = Rect::from_center_size(pos2(hrect.right() - 52.0, hrect.center().y), vec2(28.0, 28.0));
         let b2 = Rect::from_center_size(pos2(hrect.right() - 20.0, hrect.center().y), vec2(28.0, 28.0));
@@ -1101,6 +1204,49 @@ impl App {
         }
     }
 
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let pal = self.pal;
+        let mut close = false;
+        let before = self.ui.auto_trust_home;
+        let resp = egui::Modal::new(egui::Id::unique("settings")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.label(egui::RichText::new("Cài đặt").size(15.0).color(pal.fg_strong));
+            ui.add_space(8.0);
+            ui.checkbox(&mut self.ui.auto_trust_home, "Tự đồng ý khi Claude hỏi trust thư mục home (~)");
+            ui.label(
+                egui::RichText::new(
+                    "Claude Code hỏi lại mỗi lần mở một phiên ở ~ và mặc định là \"No, exit\". Bật thì app chọn \"Yes\" thay bạn, \
+                     chỉ cho đúng thư mục home. Đổi lại Claude không còn cảnh báo nếu trong ~ có file cấu hình hay hook lạ.",
+                )
+                .size(12.0)
+                .color(pal.fg_muted),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Sửa luật icon (icons.toml)").clicked() {
+                    let _ = std::process::Command::new("xdg-open").arg(crate::icons::Icons::config_path()).spawn();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Đóng").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+        if resp.should_close() {
+            close = true;
+        }
+        if self.ui.auto_trust_home != before {
+            self.save_ui();
+        }
+        if close {
+            self.settings_open = false;
+        }
+    }
+
     fn new_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let Some(dlg) = self.new_dlg.as_mut() else { return };
         let mut close = false;
@@ -1167,6 +1313,7 @@ impl eframe::App for App {
             }
         }
         self.hook_events(&ctx);
+        self.answer_home_trust(&ctx);
         // tabs whose shell exited (`exit`, or the terminal died) go away
         let before = self.tabs.len();
         self.tabs.retain(|t| !t.term.exited);
@@ -1234,6 +1381,7 @@ impl eframe::App for App {
         });
         self.new_dialog(&ctx, &mut acts);
         self.icon_picker(&ctx);
+        self.settings_dialog(&ctx);
         if let Some((msg, t)) = &self.toast {
             if now - t < 4.0 {
                 egui::Area::new(egui::Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -40.0)).show(&ctx, |ui| {
