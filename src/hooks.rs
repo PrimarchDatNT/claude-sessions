@@ -25,7 +25,10 @@ pub struct HookEvent {
 }
 
 pub fn events_path() -> PathBuf {
-    let dir = std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    // macOS has no XDG_RUNTIME_DIR, and TMPDIR may differ between the app and claude's hook process:
+    // a fixed per-user folder both agree on
+    let fallback = || if cfg!(target_os = "macos") { dirs_home().join("Library/Caches") } else { std::env::temp_dir() };
+    let dir = std::env::var("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|_| fallback());
     dir.join("claude-sessions").join("events.jsonl")
 }
 

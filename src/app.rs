@@ -117,6 +117,7 @@ pub struct App {
     icon_pick: Option<IconPick>,
     last_icon_check: f64,
     last_launch_check: f64,
+    clock: std::time::Instant,
 }
 
 fn home() -> String {
@@ -131,18 +132,75 @@ fn state_file() -> PathBuf {
     PathBuf::from(home()).join(".local/state/claude-sessions/tabs.json")
 }
 
+/// macOS: the window has no title bar of its own, the traffic-light buttons sit over the top-left corner.
+const MAC: bool = cfg!(target_os = "macos");
+/// room left of the tree title / above the rail for the traffic lights
+const LIGHTS_W: f32 = 78.0;
+const LIGHTS_H: f32 = 28.0;
+
+/// Shortcut names in this platform's keys: on macOS ⌘ stands in for Ctrl+Shift and Alt.
+fn k(s: &str) -> String {
+    if MAC { s.replace("Ctrl+Shift+", "⌘").replace("Alt+", "⌘").replace("Alt ", "⌘") } else { s.to_string() }
+}
+
+/// The claude command: $CSA_CLAUDE, else the user's `cl` (a fish function; on macOS what a zsh/bash alias `cl`
+/// stands for, since the tab's first shell doesn't read the rc files), else `claude`.
+fn default_claude() -> String {
+    if let Ok(c) = std::env::var("CSA_CLAUDE") {
+        return c;
+    }
+    let h = home();
+    if !MAC && Path::new(&format!("{h}/.config/fish/functions/cl.fish")).exists() {
+        return "cl".into();
+    }
+    if MAC {
+        if let Some(a) = [".zshrc", ".bashrc", ".bash_profile"].iter().find_map(|f| shell_alias(&format!("{h}/{f}"), "cl")) {
+            return a;
+        }
+    }
+    "claude".into()
+}
+
+/// `alias NAME='…'` (or "…", or bare) in a shell rc file → what it stands for.
+fn shell_alias(file: &str, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let prefix = format!("alias {name}=");
+    let v = text.lines().filter_map(|l| l.trim_start().strip_prefix(&prefix)).last()?.trim();
+    let v = v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).or_else(|| v.strip_prefix('"').and_then(|v| v.strip_suffix('"'))).unwrap_or(v);
+    (!v.trim().is_empty()).then(|| v.trim().to_string())
+}
+
+/// The shell a tab runs, given the claude command: after claude exits the tab stays a shell in that dir.
+/// Linux: fish -C. macOS: the login shell ($SHELL, zsh by default): a login shell runs claude (PATH from
+/// .zshenv/.zprofile, even when the app was started from Finder), then becomes an interactive one. Not an
+/// interactive shell that execs another: powerlevel10k's gitstatus breaks when the new shell keeps the pid.
+fn shell_for(cmd: &str) -> (String, Vec<String>) {
+    if !MAC {
+        return ("fish".into(), vec!["-C".into(), cmd.into()]);
+    }
+    let sh = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
+    if sh.ends_with("/fish") {
+        return (sh, vec!["-l".into(), "-C".into(), cmd.into()]);
+    }
+    let then = format!("{cmd}; exec '{}' -l -i", sh.replace('\'', ""));
+    (sh, vec!["-l".into(), "-c".into(), then])
+}
+
+/// Ctrl+Shift+key, or ⌘+key on macOS (extra Shift allowed: ⌘⇧T works too).
+fn hit(i: &mut egui::InputState, key: Key) -> bool {
+    i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, key) || (MAC && i.consume_key(Modifiers::MAC_CMD, key))
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>) -> Self {
         // the terminal looks like the user's Konsole: same color scheme and font (Claude's dark-ansi theme uses its 16 colors)
-        let konsole = term::KonsoleLook::load();
+        let konsole = term::KonsoleLook::load().or_else(term::KonsoleLook::load_ghostty);
         theme::install_fonts(&cc.egui_ctx, konsole.as_ref().and_then(|k| k.font.as_deref()));
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let pal = Palette::default();
         theme::apply(&cc.egui_ctx, &pal);
         let demo = shot.is_some() || std::env::var_os("CSA_DEMO").is_some();
-        let claude = std::env::var("CSA_CLAUDE").unwrap_or_else(|_| {
-            if Path::new(&format!("{}/.config/fish/functions/cl.fish", home())).exists() { "cl" } else { "claude" }.into()
-        });
+        let claude = default_claude();
         let mut app = Self {
             pal,
             tpal: match &konsole {
@@ -170,6 +228,7 @@ impl App {
             icon_pick: None,
             last_icon_check: 0.0,
             last_launch_check: 0.0,
+            clock: std::time::Instant::now(),
             ui: std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
         };
         app.rescan();
@@ -260,7 +319,15 @@ impl App {
         };
         let mut env = HashMap::new();
         env.insert(ENV_TAB.to_string(), id.to_string());
-        match Terminal::spawn(ctx, "fish", &["-C".into(), cmd], &cwd, env) {
+        if MAC {
+            let local_bin = format!("{}/.local/bin", home());
+            let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+            if !path.split(':').any(|p| p == local_bin) {
+                env.insert("PATH".into(), format!("{local_bin}:{path}"));
+            }
+        }
+        let (shell, args) = shell_for(&cmd);
+        match Terminal::spawn(ctx, &shell, &args, &cwd, env) {
             Ok(term) => {
                 self.tabs.push(Tab { id, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false });
                 if select || self.sel.is_none() {
@@ -303,8 +370,17 @@ impl App {
         if self.demo {
             return;
         }
-        let _ = std::process::Command::new("notify-send")
-            .args(["-a", "Claude Sessions", "-i", "utilities-terminal", "--", title, body])
+        let mut cmd = if MAC {
+            // title and body as arguments, never inside the script text
+            let mut c = std::process::Command::new("osascript");
+            c.args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body]);
+            c
+        } else {
+            let mut c = std::process::Command::new("notify-send");
+            c.args(["-a", "Claude Sessions", "-i", "utilities-terminal", "--", title, body]);
+            c
+        };
+        let _ = cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -326,7 +402,7 @@ impl App {
             return;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(300));
-        let now = ctx.input(|i| i.time);
+        let now = self.clock.elapsed().as_secs_f64();
         if now - self.last_launch_check < 0.25 {
             return;
         }
@@ -353,7 +429,8 @@ impl App {
     }
 
     fn hook_events(&mut self, ctx: &egui::Context) {
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        // you can see the window: focused, and not covered or minimized (macOS keeps a covered window focused)
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true) && i.viewport().visible() != Some(false));
         for ev in self.tail.poll() {
             let Some(i) = self.tabs.iter().position(|t| t.id == ev.tab) else { continue };
             let visible = focused && self.sel == Some(i);
@@ -403,44 +480,47 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
-        let cs = Modifiers::CTRL | Modifiers::SHIFT;
         // read the terminal before entering egui's input lock: never lock a terminal inside an egui closure
         let plain_shell = self.sel.filter(|&s| !self.tabs[s].term.alt_screen());
         let mut scroll = None;
         ctx.input_mut(|i| {
-            if i.consume_key(cs, Key::T) {
+            if hit(i, Key::T) {
                 acts.push(Act::NewDlg(None));
             }
-            if i.consume_key(cs, Key::W) {
+            if hit(i, Key::W) {
                 if let Some(s) = self.sel {
                     acts.push(Act::Close(s));
                 }
             }
-            if i.consume_key(cs, Key::K) {
+            if hit(i, Key::K) {
                 self.focus_search = true;
                 if self.ui.tree_hidden {
                     acts.push(Act::ToggleTree);
                 }
             }
-            if i.consume_key(cs, Key::B) {
+            if hit(i, Key::B) {
                 acts.push(Act::ToggleTree);
             }
-            if i.consume_key(cs, Key::J) {
+            if hit(i, Key::J) {
                 let start = self.sel.map_or(0, |s| s + 1);
                 let n = self.tabs.len();
                 if let Some(k) = (0..n).map(|k| (start + k) % n.max(1)).find(|&k| self.tabs[k].state == State::Waiting) {
                     acts.push(Act::Select(k));
                 }
             }
-            if i.consume_key(Modifiers::CTRL, Key::PageDown) && !self.tabs.is_empty() {
+            let mac_next = MAC && [Key::CloseBracket, Key::CloseCurlyBracket].into_iter().any(|k| i.consume_key(Modifiers::MAC_CMD | Modifiers::SHIFT, k));
+            let mac_prev = MAC && [Key::OpenBracket, Key::OpenCurlyBracket].into_iter().any(|k| i.consume_key(Modifiers::MAC_CMD | Modifiers::SHIFT, k));
+            if (mac_next || i.consume_key(Modifiers::CTRL, Key::PageDown)) && !self.tabs.is_empty() {
                 acts.push(Act::Select(self.sel.map_or(0, |s| (s + 1) % self.tabs.len())));
             }
-            if i.consume_key(Modifiers::CTRL, Key::PageUp) && !self.tabs.is_empty() {
+            if (mac_prev || i.consume_key(Modifiers::CTRL, Key::PageUp)) && !self.tabs.is_empty() {
                 acts.push(Act::Select(self.sel.map_or(0, |s| (s + self.tabs.len() - 1) % self.tabs.len())));
             }
             let nums = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
             for (k, key) in nums.iter().enumerate() {
-                if i.consume_key(Modifiers::ALT, *key) && k < self.tabs.len() {
+                // macOS: ⌘1–9 (Option+digit types a character there)
+                let tab_mods = if MAC { Modifiers::MAC_CMD } else { Modifiers::ALT };
+                if i.consume_key(tab_mods, *key) && k < self.tabs.len() {
                     acts.push(Act::Select(k));
                 }
             }
@@ -478,7 +558,7 @@ impl App {
                     }
                 }
                 Act::OpenDir(d) => {
-                    let _ = std::process::Command::new("file-manager").arg(&d).spawn();
+                    let _ = std::process::Command::new(if MAC { "open" } else { "file-manager" }).arg(&d).spawn();
                 }
                 Act::PickIcon(key, title, cwd) => self.icon_pick = Some(IconPick { key, title, cwd, query: String::new() }),
                 Act::Unpin(key) => self.icons.pin(&key, None),
@@ -729,7 +809,8 @@ impl App {
         if hresp.drag_started() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        ui.painter().text(pos2(hrect.left() + 14.0, hrect.center().y), Align2::LEFT_CENTER, "PHIÊN CLAUDE", FontId::proportional(12.0), pal.header);
+        let title_x = if MAC { LIGHTS_W } else { 14.0 };
+        ui.painter().text(pos2(hrect.left() + title_x, hrect.center().y), Align2::LEFT_CENTER, "PHIÊN CLAUDE", FontId::proportional(12.0), pal.header);
         let btn = |ui: &mut egui::Ui, r: Rect, label: &str, tip: &str| -> bool {
             let resp = ui.interact(r, egui::Id::unique(("tree-btn", label)), Sense::click()).on_hover_text(tip);
             if resp.hovered() {
@@ -741,10 +822,10 @@ impl App {
         let b0 = Rect::from_center_size(pos2(hrect.right() - 84.0, hrect.center().y), vec2(28.0, 28.0));
         let b1 = Rect::from_center_size(pos2(hrect.right() - 52.0, hrect.center().y), vec2(28.0, 28.0));
         let b2 = Rect::from_center_size(pos2(hrect.right() - 20.0, hrect.center().y), vec2(28.0, 28.0));
-        if btn(ui, b0, "«", "Ẩn cây (Ctrl+Shift+B)") {
+        if btn(ui, b0, "«", &k("Ẩn cây (Ctrl+Shift+B)")) {
             acts.push(Act::ToggleTree);
         }
-        if btn(ui, b1, "+", "Phiên mới (Ctrl+Shift+T)") {
+        if btn(ui, b1, "+", &k("Phiên mới (Ctrl+Shift+T)")) {
             acts.push(Act::NewDlg(None));
         }
         if btn(ui, b2, "⟳", "Làm mới danh sách") {
@@ -754,7 +835,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_space(12.0);
             let te = egui::TextEdit::singleline(&mut self.search)
-                .hint_text("Tìm phiên, thư mục, nhánh…  (Ctrl+Shift+K)")
+                .hint_text(k("Tìm phiên, thư mục, nhánh…  (Ctrl+Shift+K)"))
                 .desired_width(ui.available_width() - 12.0)
                 .margin(vec2(8.0, 5.0));
             let r = ui.add(te);
@@ -795,7 +876,7 @@ impl App {
                     (kind, self.tab_title(t), format!("{}{branch}", cs::tilde(&cwd)), info.map(|s| s.ctx).filter(|c| *c > 0), status,
                      self.sel == Some(i), t.session.clone(), t.term.pid, cwd)
                 };
-                let chip = (i < 9).then(|| format!("Alt {}", i + 1));
+                let chip = (i < 9).then(|| k(&format!("Alt {}", i + 1)));
                 let key = sid.clone().unwrap_or_else(|| format!("tab-{}", self.tabs[i].id));
                 let icon = self.icons.for_session(&key, &cwd, &title);
                 let d = RowData { kind, icon, title: &title, sub, top_right: status, ctx, chip, selected, dim: false };
@@ -971,7 +1052,7 @@ impl App {
                             if ui.add(b("Thư mục")).on_hover_text("Mở thư mục trong File Manager").clicked() {
                                 acts.push(Act::OpenDir(cwd.to_string()));
                             }
-                            if ui.add(b("Đóng").fill(alpha(pal.danger, 0.12))).on_hover_text("Đóng terminal (Ctrl+Shift+W)").clicked() {
+                            if ui.add(b("Đóng").fill(alpha(pal.danger, 0.12))).on_hover_text(k("Đóng terminal (Ctrl+Shift+W)")).clicked() {
                                 acts.push(Act::Close(i));
                             }
                         });
@@ -996,12 +1077,13 @@ impl App {
     fn rail(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let pal = self.pal;
         let w = ui.available_width();
-        let (top, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click_and_drag());
+        let lights = if MAC { LIGHTS_H } else { 0.0 };
+        let (top, resp) = ui.allocate_exact_size(vec2(w, 40.0 + lights), Sense::click_and_drag());
         if resp.drag_started() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        let b = Rect::from_center_size(top.center(), vec2(30.0, 28.0));
-        let br = ui.interact(b, egui::Id::unique("rail-expand"), Sense::click()).on_hover_text("Hiện cây (Ctrl+Shift+B)");
+        let b = Rect::from_center_size(top.center() + vec2(0.0, lights / 2.0), vec2(30.0, 28.0));
+        let br = ui.interact(b, egui::Id::unique("rail-expand"), Sense::click()).on_hover_text(k("Hiện cây (Ctrl+Shift+B)"));
         if br.hovered() {
             ui.painter().rect_filled(b, 6.0, Color32::from_white_alpha(18));
         }
@@ -1040,7 +1122,7 @@ impl App {
                 ui.painter().circle_filled(at, 5.5, pal.bg_side);
                 ui.painter().circle_filled(at, 4.0, c);
             }
-            let tip = format!("{title}\n{} · Alt+{}", cs::tilde(&cwd), i + 1);
+            let tip = format!("{title}\n{} · {}", cs::tilde(&cwd), k(&format!("Alt+{}", i + 1)));
             let r = r.on_hover_text(tip);
             if r.clicked() {
                 acts.push(Act::Select(i));
@@ -1061,7 +1143,7 @@ impl App {
             ui.painter().rect_filled(b, 6.0, Color32::from_white_alpha(18));
         }
         ui.painter().text(b.center(), Align2::CENTER_CENTER, "+", FontId::proportional(18.0), pal.fg_muted);
-        if r.on_hover_text("Phiên mới (Ctrl+Shift+T)").clicked() {
+        if r.on_hover_text(&k("Phiên mới (Ctrl+Shift+T)")).clicked() {
             acts.push(Act::NewDlg(None));
         }
     }
@@ -1077,7 +1159,7 @@ impl App {
             if waiting > 0 {
                 ui.label(t(format!("{waiting} chờ bạn"), pal.wait));
             }
-            ui.label(t("Ctrl+Shift+B ẩn/hiện cây · Ctrl+Shift+K tìm · Ctrl+Shift+J tới phiên chờ · Ctrl+Shift+T phiên mới · Alt+1–9 chuyển tab".into(), pal.fg_dim));
+            ui.label(t(k("Ctrl+Shift+B ẩn/hiện cây · Ctrl+Shift+K tìm · Ctrl+Shift+J tới phiên chờ · Ctrl+Shift+T phiên mới · Alt+1–9 chuyển tab"), pal.fg_dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 ui.label(t(format!("{} phiên", self.sessions.len()), pal.fg_muted));
@@ -1141,7 +1223,8 @@ impl App {
                     chosen = Some(None);
                 }
                 if ui.button("Sửa luật icons.toml").clicked() {
-                    let _ = std::process::Command::new("xdg-open").arg(crate::icons::Icons::config_path()).spawn();
+                    let path = crate::icons::Icons::config_path();
+                    let _ = if MAC { std::process::Command::new("open").arg("-t").arg(path).spawn() } else { std::process::Command::new("xdg-open").arg(path).spawn() };
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Đóng").clicked() {
@@ -1211,14 +1294,30 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let now = ctx.input(|i| i.time);
+    /// Runs before every ui() and also while the window is hidden (covered, minimized, another Space on macOS),
+    /// when eframe skips ui(): hook events, notifications and tab cleanup must not wait for the window to show.
+    /// Times from the wall clock: egui's input time stands still while the window is hidden.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = self.clock.elapsed().as_secs_f64();
         if now - self.last_scan > 3.0 {
             self.last_scan = now;
             self.rescan();
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        self.hook_events(ctx);
+        self.close_untrusted(ctx);
+        // tabs whose shell exited (`exit`, or the terminal died) go away
+        let before = self.tabs.len();
+        self.tabs.retain(|t| !t.term.exited);
+        if self.tabs.len() != before {
+            self.sel = if self.tabs.is_empty() { None } else { Some(self.sel.unwrap_or(0).min(self.tabs.len() - 1)) };
+            self.save_tabs();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
         if now - self.last_icon_check > 2.0 {
             self.last_icon_check = now;
             match self.icons.reload_if_changed() {
@@ -1226,15 +1325,6 @@ impl eframe::App for App {
                 Some(Err(e)) => self.toast(e, &ctx),
                 None => {}
             }
-        }
-        self.hook_events(&ctx);
-        self.close_untrusted(&ctx);
-        // tabs whose shell exited (`exit`, or the terminal died) go away
-        let before = self.tabs.len();
-        self.tabs.retain(|t| !t.term.exited);
-        if self.tabs.len() != before {
-            self.sel = if self.tabs.is_empty() { None } else { Some(self.sel.unwrap_or(0).min(self.tabs.len() - 1)) };
-            self.save_tabs();
         }
         if let Some(s) = self.sel {
             if ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
@@ -1252,7 +1342,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.status_bar(ui));
         if self.ui.tree_hidden {
             egui::Panel::left("rail")
-                .exact_size(56.0)
+                .exact_size(if MAC { 72.0 } else { 56.0 })
                 .resizable(false)
                 .frame(egui::Frame::new().fill(pal.bg_side))
                 .show(ui, |ui| self.rail(ui, &mut acts));
@@ -1274,7 +1364,7 @@ impl eframe::App for App {
                 }
                 _ => {
                     let r = ui.max_rect();
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, "Chọn một phiên bên trái, hoặc Ctrl+Shift+T để mở phiên mới", FontId::proportional(14.0), pal.fg_dim);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, k("Chọn một phiên bên trái, hoặc Ctrl+Shift+T để mở phiên mới"), FontId::proportional(14.0), pal.fg_dim);
                 }
             }
             // files dropped from the file manager → their paths, quoted, into the terminal

@@ -72,9 +72,19 @@ impl Palette {
 }
 
 fn fc_file(pattern: &str) -> Option<Vec<u8>> {
-    let o = std::process::Command::new("fc-match").args(["-f", "%{file}", pattern]).output().ok()?;
+    // an app started from Finder/Dock has no Homebrew in PATH: try its fc-match by full path too
+    let bins = ["fc-match", "/opt/homebrew/bin/fc-match", "/usr/local/bin/fc-match"];
+    let o = bins.iter().find_map(|b| std::process::Command::new(b).args(["-f", "%{file}", pattern]).output().ok())?;
     let path = String::from_utf8_lossy(&o.stdout).to_string();
     std::fs::read(path.trim()).ok()
+}
+
+/// macOS without fontconfig: the system monospace font.
+fn system_mono() -> Option<Vec<u8>> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    std::fs::read("/System/Library/Fonts/SFNSMono.ttf").ok()
 }
 
 /// `mono_pattern`: the terminal font as a fontconfig pattern (from the Konsole profile), else RobotoMono Nerd Font.
@@ -90,13 +100,22 @@ pub fn install_fonts(ctx: &egui::Context, mono_pattern: Option<&str>) {
     }
     let pattern = mono_pattern.unwrap_or("RobotoMono Nerd Font:style=Medium");
     let family = pattern.split(':').next().unwrap_or(pattern);
-    let mono = fc_file(pattern).or_else(|| fc_file("monospace"));
+    let mono = fc_file(pattern).or_else(system_mono).or_else(|| fc_file("monospace"));
     let mono_bold = fc_file(&format!("{family}:style=Bold")).or_else(|| fc_file("monospace:bold"));
     let mut mono_fallbacks = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     if let Some(b) = mono {
         fonts.font_data.insert("mono".into(), Arc::new(FontData::from_owned(b)));
         mono_fallbacks.insert(0, "mono".into());
         fonts.families.insert(FontFamily::Monospace, mono_fallbacks.clone());
+    }
+    // macOS: Apple Symbols last, for the symbols Claude Code draws (⏺ ⎿ ✻ …) that the mono font lacks
+    if cfg!(target_os = "macos") {
+        if let Ok(b) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
+            fonts.font_data.insert("symbols".into(), Arc::new(FontData::from_owned(b)));
+            mono_fallbacks.push("symbols".into());
+            fonts.families.insert(FontFamily::Monospace, mono_fallbacks.clone());
+            fonts.families.entry(FontFamily::Proportional).or_default().push("symbols".into());
+        }
     }
     let mut bold = mono_fallbacks.clone();
     if let Some(b) = mono_bold {

@@ -51,6 +51,10 @@ fn main() -> eframe::Result {
         .with_icon(std::sync::Arc::new(
             eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon-512.png")).expect("embedded app icon"),
         ));
+    if cfg!(target_os = "macos") {
+        // native traffic lights over the content instead of no frame at all: the tree header still drags the window
+        viewport = viewport.with_decorations(true).with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
+    }
     if shot.is_some() {
         viewport = viewport.with_active(false);
     }

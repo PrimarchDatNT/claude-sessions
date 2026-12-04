@@ -194,16 +194,83 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
 }
 
 /// claude command run inside the new window's fish: $CS_CLAUDE, else the user's `cl` function if it exists.
+/// macOS: the window's first shell is a login shell that doesn't read .zshrc, so `cl` means what the alias says.
 fn claude_cmd() -> String {
     if let Ok(c) = std::env::var("CS_CLAUDE") {
         if !c.trim().is_empty() {
             return c;
         }
     }
+    if cfg!(target_os = "macos") {
+        for f in [".zshrc", ".bashrc", ".bash_profile"] {
+            let Ok(text) = fs::read_to_string(home().join(f)) else { continue };
+            if let Some(v) = text.lines().filter_map(|l| l.trim_start().strip_prefix("alias cl=")).last() {
+                let v = v.trim();
+                let v = v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).or_else(|| v.strip_prefix('"').and_then(|v| v.strip_suffix('"'))).unwrap_or(v);
+                if !v.trim().is_empty() {
+                    return v.trim().to_string();
+                }
+            }
+        }
+        return "claude".into();
+    }
     if home().join(".config/fish/functions/cl.fish").exists() { "cl".into() } else { "claude".into() }
 }
 
+/// 'text' for a shell command line (single quotes, ' as '\'').
+#[cfg(target_os = "macos")]
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// macOS: a new window of Ghostty (if installed and $CS_TERMINAL isn't "terminal") or else Terminal.app, in the
+/// session's dir: a login shell runs claude, then stays as an interactive shell there.
+#[cfg(target_os = "macos")]
+fn spawn_window(s: &Info, action: Action) -> Result<String, String> {
+    let dir = s.cwd.clone().unwrap_or_default();
+    if !Path::new(&dir).is_dir() {
+        return Err(format!("thư mục không còn: {dir}"));
+    }
+    let run = match action {
+        Action::Resume => format!("{} --resume {}", claude_cmd(), s.id),
+        Action::New => claude_cmd(),
+    };
+    let sh = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
+    let line = format!("{run}; exec {} -l -i", sh_quote(&sh));
+    let want = std::env::var("CS_TERMINAL").unwrap_or_default().to_lowercase();
+    let ghostty = ["/Applications/Ghostty.app", &format!("{}/Applications/Ghostty.app", home().display())]
+        .into_iter()
+        .find(|p| Path::new(p).is_dir())
+        .map(String::from);
+    let mut cmd;
+    let name;
+    match ghostty.filter(|_| want != "terminal") {
+        Some(app) => {
+            // its own Ghostty instance (open -n) that quits with its window and restores nothing
+            cmd = Command::new("open");
+            cmd.args(["-na", &app, "--args"])
+                .arg(format!("--working-directory={dir}"))
+                .args(["--window-save-state=never", "--quit-after-last-window-closed=true", "-e", &sh, "-l", "-c", &line]);
+            name = "Ghostty";
+        }
+        None => {
+            // Terminal.app runs the line in its own login shell: cd there first
+            let script = format!("cd {} && {line}", sh_quote(&dir));
+            cmd = Command::new("osascript");
+            cmd.args(["-e", "on run argv", "-e", "tell application \"Terminal\"", "-e", "activate", "-e", "do script (item 1 of argv)", "-e", "end tell", "-e", "end run", &script]);
+            name = "Terminal";
+        }
+    }
+    cmd.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    match cmd.status() {
+        Ok(st) if st.success() => Ok(format!("đã mở cửa sổ mới: {} ({})", right_trunc(&title(s), 60), tilde(&dir))),
+        Ok(st) => Err(format!("{name} thoát với mã {st}")),
+        Err(e) => Err(format!("không mở được {name}: {e}")),
+    }
+}
+
 /// terminal: $CS_TERMINAL, else `terminal = ...` from ~/.config/tre/config, else konsole.
+#[cfg(not(target_os = "macos"))]
 fn terminal_cmd() -> Vec<String> {
     let from_env = std::env::var("CS_TERMINAL").ok().filter(|s| !s.trim().is_empty());
     let from_tre = || {
@@ -218,6 +285,7 @@ fn terminal_cmd() -> Vec<String> {
 
 /// New terminal window in the session's dir running claude (fish -C: after claude exits the window stays a shell
 /// in that dir). setsid -f detaches it, so closing the window cs ran in does not take it down.
+#[cfg(not(target_os = "macos"))]
 fn spawn_window(s: &Info, action: Action) -> Result<String, String> {
     let dir = s.cwd.clone().unwrap_or_default();
     if !Path::new(&dir).is_dir() {

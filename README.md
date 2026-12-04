@@ -13,6 +13,28 @@ Every Claude Code session on this machine, in one place. Two programs share one 
 Linux/Wayland (written for the TRE session, works on any compositor); needs Rust 1.85+, `rsvg-convert` for the icon,
 fish with a `cl` function (or set `claude` as the command, see `claude_cmd`), Papirus for session icons (optional).
 
+### macOS
+
+```sh
+./scripts/install-macos.sh   # cargo build --release, "Claude Sessions.app" in /Applications, ~/.local/bin symlinks, hook
+```
+
+Same app, with these differences (Rust 1.85+, `brew install librsvg` for the icon):
+- A tab runs `$SHELL -l -c "CMD; exec $SHELL -l -i"`: a login shell (PATH from .zshenv/.zprofile, also when started
+  from Finder) runs claude, then the tab stays an interactive shell in that dir. CMD = $CSA_CLAUDE, else what an
+  `alias cl=` in ~/.zshrc (or .bashrc) stands for, else `claude`.
+- Terminal look and font from the Ghostty config (~/.config/ghostty/config: background, foreground, palette, font-family,
+  font-style, font-size) when there is no Konsole profile; fonts found through Homebrew's fc-match.
+- Keys: ⌘ in place of Ctrl+Shift (⌘T new · ⌘W close · ⌘K search · ⌘J next waiting · ⌘B tree) and of Alt (⌘1–9);
+  ⌘⇧[ / ⌘⇧] prev/next tab. ⌘C copies the selection (Ctrl+C is the interrupt), ⌘V pastes (an image → ^V for Claude),
+  ⌘←/→ line start/end, ⌘⌫ delete to line start. Ctrl+Shift shortcuts keep working.
+- Native traffic lights over the tree header (no title bar); notifications through `osascript`; "Thư mục" opens Finder.
+- Hook events in ~/Library/Caches/claude-sessions/events.jsonl; claude processes found through libproc (no /proc).
+- `cs` opens sessions in a new Ghostty window (its own instance, `open -na`), or Terminal.app without Ghostty or with
+  `CS_TERMINAL=terminal`.
+- macOS asks once for access to Desktop/Documents/Downloads (sessions run there); the ad-hoc signature changes on every
+  rebuild, so it may ask again after reinstalling.
+
 ## claude-sessions
 
 Claude Code sessions as vertical tabs, each tab a terminal. egui/eframe 0.37 with the file manager's look

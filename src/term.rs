@@ -70,6 +70,7 @@ pub struct Terminal {
 }
 
 /// Children are listed per thread (/proc/PID/task/TID/children) and fish is multi-threaded: read them all.
+#[cfg(not(target_os = "macos"))]
 fn child_named(pid: u32, name: &str) -> bool {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return false };
     tasks.flatten().any(|task| {
@@ -77,6 +78,14 @@ fn child_named(pid: u32, name: &str) -> bool {
             list.split_whitespace().any(|c| std::fs::read_to_string(format!("/proc/{c}/comm")).is_ok_and(|n| n.trim_end() == name))
         })
     })
+}
+
+/// macOS: libproc lists a process's children and names them.
+#[cfg(target_os = "macos")]
+fn child_named(pid: u32, name: &str) -> bool {
+    cs::macos::children(pid as libc::pid_t)
+        .into_iter()
+        .any(|c| cs::macos::name(c).as_deref() == Some(name) || cs::macos::arg0_name(c).as_deref() == Some(name))
 }
 
 impl Drop for Terminal {
@@ -189,6 +198,85 @@ impl KonsoleLook {
             font_px = parts.get(1).and_then(|p| p.trim().parse::<f32>().ok()).filter(|p| *p > 0.0).map(|pt| pt * 96.0 / 72.0);
         }
         Some(Self { palette: pal, font, font_px })
+    }
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+fn parse_hex(v: &str) -> Option<Color32> {
+    let h = v.trim().trim_start_matches('#');
+    let n = u32::from_str_radix(h.get(..6)?, 16).ok()?;
+    (h.len() == 6).then(|| Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8))
+}
+
+impl KonsoleLook {
+    /// The same look from the user's Ghostty config (the terminal on macOS): background, foreground,
+    /// palette = N=#rrggbb, font-family + font-style, font-size (points = logical px on macOS).
+    /// Dim text like Ghostty's default faint-opacity 0.5: the color halfway to the background.
+    pub fn load_ghostty() -> Option<Self> {
+        let home = std::env::var("HOME").ok()?;
+        let xdg = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+        let paths = [
+            format!("{xdg}/ghostty/config"),
+            format!("{xdg}/ghostty/config.ghostty"),
+            format!("{home}/Library/Application Support/com.mitchellh.ghostty/config"),
+            format!("{home}/Library/Application Support/com.mitchellh.ghostty/config.ghostty"),
+        ];
+        let mut text = String::new();
+        for p in &paths {
+            if let Ok(t) = std::fs::read_to_string(p) {
+                text.push_str(&t);
+                text.push('\n');
+            }
+        }
+        if text.trim().is_empty() {
+            return None;
+        }
+        let mut pal = Palette::default();
+        let (mut family, mut style, mut size) = (None, None, None);
+        let mut any = false;
+        for line in text.lines() {
+            let l = line.trim();
+            if l.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = l.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim().trim_matches('"'));
+            match k {
+                "background" => pal.bg = parse_hex(v).unwrap_or(pal.bg),
+                "foreground" => pal.fg = parse_hex(v).unwrap_or(pal.fg),
+                "palette" => {
+                    if let Some((i, c)) = v.split_once('=') {
+                        if let (Ok(i), Some(c)) = (i.trim().parse::<usize>(), parse_hex(c)) {
+                            if i < 16 {
+                                pal.ansi[i] = c;
+                            }
+                        }
+                    }
+                }
+                "font-family" if family.is_none() && !v.is_empty() => family = Some(v.to_string()),
+                "font-style" if !v.is_empty() => style = Some(v.to_string()),
+                "font-size" => size = v.parse::<f32>().ok().filter(|s| *s > 0.0),
+                _ => continue,
+            }
+            any = true;
+        }
+        if !any {
+            return None;
+        }
+        pal.cursor = pal.fg;
+        pal.fg_faint = mix(pal.fg, pal.bg, 0.5);
+        for i in 0..8 {
+            pal.faint[i] = mix(pal.ansi[i], pal.bg, 0.5);
+        }
+        let font = family.map(|f| match style {
+            Some(st) => format!("{f}:style={st}"),
+            None => f,
+        });
+        Some(Self { palette: pal, font, font_px: size })
     }
 }
 
@@ -488,7 +576,7 @@ impl Terminal {
         for e in events {
             match e {
                 egui::Event::Text(t) => {
-                    if mods.alt && !mods.ctrl {
+                    if mods.alt && !mods.ctrl && (!cfg!(target_os = "macos") || t.is_ascii()) {
                         out.push(0x1b);
                     }
                     out.extend(t.as_bytes());
@@ -515,7 +603,13 @@ impl Terminal {
                             ctx.copy_text(s);
                             self.term.lock().selection = None;
                         }
+                        None if cfg!(target_os = "macos") => {}
                         None => out.push(0x03),
+                    }
+                }
+                egui::Event::Cut if cfg!(target_os = "macos") => {
+                    if let Some(s) = self.term.lock().selection_to_string().filter(|s| !s.is_empty()) {
+                        ctx.copy_text(s);
                     }
                 }
                 egui::Event::Cut => out.push(0x18),
@@ -753,6 +847,13 @@ fn wheel_bytes(mode: TermMode, n: i32, col: usize, row: usize) -> Option<Vec<u8>
     None
 }
 
+#[cfg(target_os = "macos")]
+fn wl_paste() -> Option<String> {
+    let s = arboard::Clipboard::new().ok()?.get_text().ok()?;
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn wl_paste() -> Option<String> {
     use std::io::Read;
     use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
@@ -779,6 +880,16 @@ fn key_bytes(key: egui::Key, m: egui::Modifiers, mode: TermMode) -> Option<Vec<u
     let tilde = |n: u8| -> Vec<u8> {
         if modnum > 1 { format!("\x1b[{n};{modnum}~").into_bytes() } else { format!("\x1b[{n}~").into_bytes() }
     };
+    if cfg!(target_os = "macos") && m.mac_cmd && !m.ctrl {
+        // Cmd is not a terminal modifier: line-editing keys of mac terminals, nothing for the rest
+        return match key {
+            ArrowLeft => Some(vec![0x01]),  // ^A line start
+            ArrowRight => Some(vec![0x05]), // ^E line end
+            Backspace => Some(vec![0x15]),  // ^U delete to line start
+            Enter if m.shift => Some(b"\x1b\r".to_vec()),
+            _ => None,
+        };
+    }
     let b = match key {
         Enter if m.shift || m.alt => b"\x1b\r".to_vec(),
         Enter => b"\r".to_vec(),

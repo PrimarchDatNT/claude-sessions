@@ -269,41 +269,178 @@ pub fn encode(dir: &str) -> String {
     dir.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-/// session path → pid, for claude processes running now (exact via --resume/--session-id, else newest file in its dir
-/// modified after the process started).
-pub fn running(sessions: &[Info]) -> HashMap<String, u32> {
-    let mut res = HashMap::new();
+/// A running `claude` process (not `claude -p`): its argv, working directory and start time (unix seconds).
+struct ClaudeProc {
+    pid: u32,
+    args: Vec<String>,
+    cwd: Option<PathBuf>,
+    start: Option<u64>,
+}
+
+fn is_interactive_claude(args: &[String]) -> bool {
+    let exe = args.first().map(|a| a.rsplit('/').next().unwrap_or("")).unwrap_or_default();
+    exe == "claude" && !args.iter().any(|a| a == "-p" || a == "--print")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn claude_procs() -> Vec<ClaudeProc> {
+    let mut out = vec![];
     let btime = fs::read_to_string("/proc/stat").ok().and_then(|s| {
         s.lines().find(|l| l.starts_with("btime ")).and_then(|l| l[6..].trim().parse::<u64>().ok())
     });
-    let Ok(procs) = fs::read_dir("/proc") else { return res };
+    let Ok(procs) = fs::read_dir("/proc") else { return out };
     for p in procs.flatten() {
         let Ok(pid) = p.file_name().to_string_lossy().parse::<u32>() else { continue };
         let Ok(cmd) = fs::read(format!("/proc/{pid}/cmdline")) else { continue };
         let args: Vec<String> = cmd.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).to_string()).collect();
-        let exe = args.first().map(|a| a.rsplit('/').next().unwrap_or("").to_string()).unwrap_or_default();
-        if exe != "claude" || args.iter().any(|a| a == "-p" || a == "--print") {
+        if !is_interactive_claude(&args) {
             continue;
         }
-        let pos = args.iter().position(|a| a == "--resume" || a == "-r" || a == "--session-id");
-        if let Some(id) = pos.and_then(|i| args.get(i + 1)) {
-            if let Some(s) = sessions.iter().find(|s| &s.id == id) {
-                res.insert(s.path.clone(), pid);
-                continue;
-            }
-        }
-        let Ok(cwd) = fs::read_link(format!("/proc/{pid}/cwd")) else { continue };
-        let folder = encode(&cwd.to_string_lossy());
+        let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok();
         let start = fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| {
             let after = s.rsplit(')').next()?.split_whitespace().nth(19)?.parse::<u64>().ok()?;
             Some(btime? + after / 100)
         });
+        out.push(ClaudeProc { pid, args, cwd, start });
+    }
+    out
+}
+
+/// macOS: libproc for the pid list, name, cwd and start time; sysctl KERN_PROCARGS2 for argv.
+#[cfg(target_os = "macos")]
+fn claude_procs() -> Vec<ClaudeProc> {
+    let mut out = vec![];
+    for pid in macos::all_pids() {
+        // not the process name: the native claude is a symlink to versions/<version>, so the kernel names it "2.1.x"
+        let Some(args) = macos::args(pid) else { continue };
+        if !is_interactive_claude(&args) {
+            continue;
+        }
+        out.push(ClaudeProc { pid: pid as u32, args, cwd: macos::cwd(pid), start: macos::start(pid) });
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+pub mod macos {
+    //! Process queries through libproc / sysctl (no /proc on macOS).
+    use std::ffi::CStr;
+    use std::path::PathBuf;
+
+    pub fn all_pids() -> Vec<libc::pid_t> {
+        // SAFETY: a null buffer asks for the count; the second call fills at most `buf.len()` pids.
+        unsafe {
+            let n = libc::proc_listallpids(std::ptr::null_mut(), 0);
+            if n <= 0 {
+                return vec![];
+            }
+            let mut buf = vec![0 as libc::pid_t; n as usize + 64];
+            let got = libc::proc_listallpids(buf.as_mut_ptr().cast(), (buf.len() * size_of::<libc::pid_t>()) as libc::c_int);
+            buf.truncate(got.max(0) as usize);
+            buf.retain(|&p| p > 0);
+            // oldest first, like /proc: running() lets older claudes claim their session files first
+            buf.sort_unstable();
+            buf
+        }
+    }
+
+    pub fn children(pid: libc::pid_t) -> Vec<libc::pid_t> {
+        let mut buf = vec![0 as libc::pid_t; 256];
+        // SAFETY: the buffer size passed is the buffer's size in bytes.
+        let got = unsafe { libc::proc_listchildpids(pid, buf.as_mut_ptr().cast(), (buf.len() * size_of::<libc::pid_t>()) as libc::c_int) };
+        buf.truncate(got.max(0) as usize);
+        buf.retain(|&p| p > 0);
+        buf
+    }
+
+    /// argv[0]'s file name: the name a process was started as ("claude" for the symlinked native claude,
+    /// whose own file name is its version).
+    pub fn arg0_name(pid: libc::pid_t) -> Option<String> {
+        let a = args(pid)?;
+        Some(a.first()?.rsplit('/').next()?.to_string())
+    }
+
+    pub fn name(pid: libc::pid_t) -> Option<String> {
+        let mut buf = [0u8; 256];
+        // SAFETY: proc_name writes at most `buf.len()` bytes and returns the length.
+        let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+    }
+
+    pub fn args(pid: libc::pid_t) -> Option<Vec<String>> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let mut size: libc::size_t = 0;
+        // SAFETY: standard two-step sysctl (size, then data into a buffer of that size).
+        unsafe {
+            if libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) != 0 || size < 4 {
+                return None;
+            }
+            let mut buf = vec![0u8; size];
+            if libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) != 0 {
+                return None;
+            }
+            buf.truncate(size);
+            // layout: argc (i32), exec path, NUL padding, then argc NUL-terminated strings
+            let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?).max(0) as usize;
+            let mut rest = &buf[4..];
+            let path_end = rest.iter().position(|&b| b == 0)?;
+            rest = &rest[path_end..];
+            let start = rest.iter().position(|&b| b != 0)?;
+            rest = &rest[start..];
+            let args: Vec<String> = rest.split(|&b| b == 0).take(argc).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+            (!args.is_empty()).then_some(args)
+        }
+    }
+
+    pub fn cwd(pid: libc::pid_t) -> Option<PathBuf> {
+        // SAFETY: proc_pidinfo fills a plain C struct of the size given.
+        unsafe {
+            let mut info: libc::proc_vnodepathinfo = std::mem::zeroed();
+            let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+            if libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, (&mut info as *mut libc::proc_vnodepathinfo).cast(), size) != size {
+                return None;
+            }
+            let raw = &info.pvi_cdir.vip_path;
+            let bytes = std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), size_of_val(raw));
+            let s = CStr::from_bytes_until_nul(bytes).ok()?.to_str().ok()?;
+            (!s.is_empty()).then(|| PathBuf::from(s))
+        }
+    }
+
+    pub fn start(pid: libc::pid_t) -> Option<u64> {
+        // SAFETY: as in cwd().
+        unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            if libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) != size {
+                return None;
+            }
+            Some(info.pbi_start_tvsec)
+        }
+    }
+}
+
+/// session path → pid, for claude processes running now (exact via --resume/--session-id, else newest file in its dir
+/// modified after the process started).
+pub fn running(sessions: &[Info]) -> HashMap<String, u32> {
+    let mut res = HashMap::new();
+    for p in claude_procs() {
+        let pos = p.args.iter().position(|a| a == "--resume" || a == "-r" || a == "--session-id");
+        if let Some(id) = pos.and_then(|i| p.args.get(i + 1)) {
+            if let Some(s) = sessions.iter().find(|s| &s.id == id) {
+                res.insert(s.path.clone(), p.pid);
+                continue;
+            }
+        }
+        let Some(cwd) = &p.cwd else { continue };
+        let folder = encode(&cwd.to_string_lossy());
+        let start = p.start;
         let cand = sessions
             .iter()
             .filter(|s| s.folder == folder && start.map_or(true, |st| s.mtime + 5 >= st) && !res.contains_key(&s.path))
             .max_by_key(|s| s.mtime);
         if let Some(s) = cand {
-            res.insert(s.path.clone(), pid);
+            res.insert(s.path.clone(), p.pid);
         }
     }
     res
