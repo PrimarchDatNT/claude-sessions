@@ -14,6 +14,7 @@ use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty::{self, Options, Shell};
 use alacritty_terminal::vte::ansi::{Color as AColor, CursorShape, NamedColor, Rgb};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Vec2, pos2, vec2};
+use eframe::emath::GuiRounding as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -63,6 +64,8 @@ pub struct Terminal {
     pub bell: bool,
     size: (usize, usize),
     cell: Vec2,
+    /// the fonts' own advance (regular, bold): runs get letter spacing up to the whole-pixel cell width
+    advance: (f32, f32),
     preedit: String,
     scroll_acc: f32,
     notice: Option<(String, f64)>,
@@ -136,6 +139,8 @@ pub struct KonsoleLook {
     pub font: Option<String>,
     /// font size in logical px (points × 96/72, as Konsole draws it)
     pub font_px: Option<f32>,
+    /// heavier glyphs (Ghostty's font-thicken)
+    pub thicken: bool,
 }
 
 fn ini_get<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
@@ -197,7 +202,7 @@ impl KonsoleLook {
             });
             font_px = parts.get(1).and_then(|p| p.trim().parse::<f32>().ok()).filter(|p| *p > 0.0).map(|pt| pt * 96.0 / 72.0);
         }
-        Some(Self { palette: pal, font, font_px })
+        Some(Self { palette: pal, font, font_px, thicken: false })
     }
 }
 
@@ -236,7 +241,7 @@ impl KonsoleLook {
             return None;
         }
         let mut pal = Palette::default();
-        let (mut family, mut style, mut size) = (None, None, None);
+        let (mut family, mut style, mut size, mut thicken) = (None, None, None, false);
         let mut any = false;
         for line in text.lines() {
             let l = line.trim();
@@ -260,6 +265,7 @@ impl KonsoleLook {
                 "font-family" if family.is_none() && !v.is_empty() => family = Some(v.to_string()),
                 "font-style" if !v.is_empty() => style = Some(v.to_string()),
                 "font-size" => size = v.parse::<f32>().ok().filter(|s| *s > 0.0),
+                "font-thicken" => thicken = v == "true",
                 _ => continue,
             }
             any = true;
@@ -276,7 +282,7 @@ impl KonsoleLook {
             Some(st) => format!("{f}:style={st}"),
             None => f,
         });
-        Some(Self { palette: pal, font, font_px: size })
+        Some(Self { palette: pal, font, font_px: size, thicken })
     }
 }
 
@@ -383,6 +389,7 @@ impl Terminal {
             bell: false,
             size: (100, 30),
             cell: vec2(8.0, 16.0),
+            advance: (8.0, 8.0),
             preedit: String::new(),
             scroll_acc: 0.0,
             notice: None,
@@ -447,7 +454,8 @@ impl Terminal {
     }
 
     /// Draws the terminal into the remaining space and feeds it input while focused.
-    pub fn ui(&mut self, ui: &mut egui::Ui, font: &FontId, bold: &FontId, pal: &Palette) -> egui::Response {
+    /// `thicken`: heavier glyphs, as Ghostty's font-thicken.
+    pub fn ui(&mut self, ui: &mut egui::Ui, font: &FontId, bold: &FontId, pal: &Palette, thicken: bool) -> egui::Response {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx, pal);
         let rect = ui.available_rect_before_wrap();
@@ -455,8 +463,13 @@ impl Terminal {
         let id = resp.id;
 
         // cell size from the font, grid size from the rect
-        let (cw, ch) = ui.fonts_mut(|f| (f.glyph_width(font, 'M'), f.row_height(font)));
-        self.cell = vec2(cw.max(1.0), ch.ceil().max(1.0));
+        let (cw, cwb, ch) = ui.fonts_mut(|f| (f.glyph_width(font, 'M'), f.glyph_width(bold, 'M'), f.row_height(font)));
+        // whole device pixels per cell, like Ghostty and Konsole: every glyph then starts on a pixel boundary
+        // (a 9.6 px cell put glyphs at fractional positions: blurry, uneven text on a 1x screen)
+        let ppp = ui.ctx().pixels_per_point();
+        let snap = |v: f32| ((v * ppp).round() / ppp).max(1.0);
+        self.cell = vec2(snap(cw), snap(ch));
+        self.advance = (cw, cwb);
         let cols = (((rect.width() - 2.0 * PAD) / self.cell.x) as usize).max(10);
         let lines = (((rect.height() - 2.0 * PAD) / self.cell.y) as usize).max(3);
         if (cols, lines) != self.size {
@@ -553,7 +566,7 @@ impl Terminal {
             }
         }
 
-        self.paint(ui, rect, font, bold, pal, focused);
+        self.paint(ui, rect, font, bold, pal, focused, thicken);
         if let Some((msg, t)) = &self.notice {
             if now - t < 1.6 {
                 let pos = rect.right_top() + vec2(-14.0, 10.0);
@@ -670,7 +683,7 @@ impl Terminal {
         });
     }
 
-    fn paint(&self, ui: &egui::Ui, rect: Rect, font: &FontId, bold: &FontId, pal: &Palette, focused: bool) {
+    fn paint(&self, ui: &egui::Ui, rect: Rect, font: &FontId, bold: &FontId, pal: &Palette, focused: bool, thicken: bool) {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, pal.bg);
         let term = self.term.lock();
@@ -678,14 +691,37 @@ impl Terminal {
         let offset = content.display_offset as i32;
         let colors = content.colors;
         let sel = content.selection;
-        let origin = rect.min + vec2(PAD, PAD);
+        let origin = (rect.min + vec2(PAD, PAD)).round_to_pixels(ui.ctx().pixels_per_point());
+        // half a device pixel: measured against Ghostty with font-thicken, the same amount of ink per glyph
+        let thick = if thicken { 0.5 / ui.ctx().pixels_per_point() } else { 0.0 };
         let cell = self.cell;
+        // draws `text` with its first glyph's left edge at x (or centered in `center_w` when given); every glyph
+        // advanced by one cell. With `thick`, drawn a second time `thick` points to the right (sub-pixel, as the
+        // galley's leading space: galley positions are rounded to pixels) to widen stems, like Ghostty's font-thicken.
+        let draw = |text: &str, x: f32, y: f32, center_w: Option<f32>, b: bool, c: Color32| {
+            let (font_id, adv) = if b { (bold.clone(), self.advance.1) } else { (font.clone(), self.advance.0) };
+            let job = |lead: f32| {
+                let format = egui::TextFormat { font_id: font_id.clone(), color: c, extra_letter_spacing: cell.x - adv, ..Default::default() };
+                let mut j = egui::text::LayoutJob::default();
+                j.append(text, lead, format);
+                painter.layout_job(j)
+            };
+            let g = job(0.0);
+            let x = match center_w {
+                Some(w) => x + (w - (g.size().x - (cell.x - adv))) / 2.0,
+                None => x,
+            };
+            if thick > 0.0 {
+                painter.galley(pos2(x, y), job(thick), c);
+            }
+            painter.galley(pos2(x, y), g, c);
+        };
         let mut run = String::new();
         let mut run_start: Option<(f32, f32, Color32, bool)> = None;
         let flush = |run: &mut String, start: &mut Option<(f32, f32, Color32, bool)>| {
             if let Some((x, y, c, b)) = start.take() {
                 if !run.trim().is_empty() {
-                    painter.text(pos2(x, y), egui::Align2::LEFT_TOP, run.as_str(), if b { bold.clone() } else { font.clone() }, c);
+                    draw(run.as_str(), x, y, None, b, c);
                 }
             }
             run.clear();
@@ -746,7 +782,7 @@ impl Terminal {
                     run.push(c);
                 } else {
                     // centered in its cell(s): glyphs from fallback fonts (box drawing, icons) have other widths
-                    painter.text(pos2(x + cell.x * w / 2.0, y), egui::Align2::CENTER_TOP, s, if is_bold { bold.clone() } else { font.clone() }, fg);
+                    draw(&s, x, y, Some(cell.x * w), is_bold, fg);
                 }
             }
         }

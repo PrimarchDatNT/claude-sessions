@@ -112,6 +112,7 @@ pub struct App {
     demo: bool,
     claude: String,
     term_font: f32,
+    term_thicken: bool,
     ui: UiState,
     icons: crate::icons::Icons,
     icon_pick: Option<IconPick>,
@@ -224,6 +225,7 @@ impl App {
             demo,
             claude,
             term_font: konsole.as_ref().and_then(|k| k.font_px).unwrap_or(13.5),
+            term_thicken: konsole.as_ref().is_some_and(|k| k.thicken),
             icons: crate::icons::Icons::new(!demo),
             icon_pick: None,
             last_icon_check: 0.0,
@@ -1360,7 +1362,7 @@ impl eframe::App for App {
             match self.sel {
                 Some(s) if s < self.tabs.len() => {
                     let tpal = &self.tpal;
-                    self.tabs[s].term.ui(ui, &font, &bold, tpal);
+                    self.tabs[s].term.ui(ui, &font, &bold, tpal, self.term_thicken);
                 }
                 _ => {
                     let r = ui.max_rect();
