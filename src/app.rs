@@ -823,7 +823,7 @@ impl App {
                     }
                 });
                 if selected {
-                    self.details(ui, i, sid, pid, &cwd, acts);
+                    self.details(ui, i, mid, sid, pid, &cwd, acts);
                 }
             }
             self.connectors(ui, top, &mids);
@@ -913,23 +913,26 @@ impl App {
         });
     }
 
-    fn details(&self, ui: &mut egui::Ui, i: usize, sid: Option<String>, pid: u32, cwd: &str, acts: &mut Vec<Act>) {
+    /// The selected tab's details, drawn as a child node of its row: a link runs down from under the row's
+    /// icon and turns into this box, which sits one level in (under the icon), so it can't be read as
+    /// belonging to the row below it.
+    fn details(&self, ui: &mut egui::Ui, i: usize, row_mid: f32, sid: Option<String>, pid: u32, cwd: &str, acts: &mut Vec<Act>) {
         let pal = self.pal;
         let info = self.info(&sid);
-        // aligned with the selected row's rounded box
-        let left = ui.max_rect().left() + ROW_X - 7.0;
+        let link_x = ui.max_rect().left() + ROW_X + ICON / 2.0 + 2.0; // the row's icon center
+        let left = link_x + 7.0; // like a row's box: 7 px right of its connector
         let width = ui.max_rect().right() - 8.0 - left;
         let frame = egui::Frame::new()
             .fill(pal.bg_main)
-            .corner_radius(egui::CornerRadius { nw: 0, ne: 6, sw: 0, se: 6 })
-            .stroke(Stroke::NONE)
-            .inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 12 });
+            .corner_radius(6)
+            .stroke(Stroke::new(1.0, alpha(pal.accent, 0.35)))
+            .inner_margin(egui::Margin { left: 10, right: 10, top: 9, bottom: 10 });
         ui.add_space(2.0);
-        let r = ui
-            .horizontal(|ui| {
-                ui.add_space(ROW_X - 7.0);
+        let mut panel = Rect::NOTHING;
+        ui.horizontal(|ui| {
+                ui.add_space(left - ui.max_rect().left());
                 ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    frame.show(ui, |ui| {
+                    panel = frame.show(ui, |ui| {
                         ui.set_width(width - 20.0);
                         ui.spacing_mut().item_spacing.y = 8.0;
                         let small = |t: String, c: Color32| egui::Label::new(egui::RichText::new(t).size(11.5).color(c)).truncate();
@@ -954,9 +957,11 @@ impl App {
                             ui.add(small(format!("phiên mới · {}", cs::tilde(cwd)), pal.fg_muted));
                         }
                         ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let b = |t: &str| egui::Button::new(egui::RichText::new(t).size(12.0)).min_size(vec2(0.0, 24.0));
+                        // wraps instead of clipping when the tree is narrow
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                            ui.spacing_mut().button_padding = vec2(6.0, 3.0);
+                            let b = |t: &str| egui::Button::new(egui::RichText::new(t).size(11.5)).min_size(vec2(0.0, 24.0));
                             if ui.add(b("/compact")).on_hover_text("Gửi /compact cho Claude ở tab này").clicked() {
                                 acts.push(Act::Compact(i));
                             }
@@ -971,11 +976,19 @@ impl App {
                             }
                         });
                     })
+                    .response
+                    .rect;
                 })
-            })
-            .response;
-        // accent edge, like the selected row's
-        ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.rect.top()), vec2(3.0, r.rect.height())), 0.0, pal.accent);
+            });
+        // the link: down from under the icon, rounded turn into the box at its first line
+        let (top, y, r) = (row_mid + ICON / 2.0 + 3.0, panel.top() + 17.0, 6.0);
+        let mut pts = vec![pos2(link_x, top)];
+        pts.extend((0..=6).map(|k| {
+            let a = std::f32::consts::FRAC_PI_2 * k as f32 / 6.0; // quarter circle, from going down to going right
+            pos2(link_x + r - r * a.cos(), y - r + r * a.sin())
+        }));
+        pts.push(pos2(panel.left() + 1.0, y));
+        ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, pal.accent)));
         ui.add_space(6.0);
     }
 
