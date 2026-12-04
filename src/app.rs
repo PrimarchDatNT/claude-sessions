@@ -155,12 +155,21 @@ fn default_claude() -> String {
     if !MAC && Path::new(&format!("{h}/.config/fish/functions/cl.fish")).exists() {
         return "cl".into();
     }
+    // Linux: an alias or function `cl` in ~/.zshrc / ~/.bashrc; shell_for runs it from an interactive shell
+    if !MAC && cs::rc_defines("cl") {
+        return "cl".into();
+    }
     if MAC {
         if let Some(a) = [".zshrc", ".bashrc", ".bash_profile"].iter().find_map(|f| shell_alias(&format!("{h}/{f}"), "cl")) {
             return a;
         }
     }
     "claude".into()
+}
+
+/// An executable `name` in $PATH
+fn in_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
 /// `alias NAME='…'` (or "…", or bare) in a shell rc file → what it stands for.
@@ -173,12 +182,13 @@ fn shell_alias(file: &str, name: &str) -> Option<String> {
 }
 
 /// The shell a tab runs, given the claude command: after claude exits the tab stays a shell in that dir.
-/// Linux: fish -C. macOS: the login shell ($SHELL, zsh by default): a login shell runs claude (PATH from
+/// Linux: fish -C for a fish user, else cs::login_shell_running ($SHELL; claude from an interactive child, so a
+/// zsh/bash `cl` function works). macOS: the login shell ($SHELL, zsh by default): a login shell runs claude (PATH from
 /// .zshenv/.zprofile, even when the app was started from Finder), then becomes an interactive one. Not an
 /// interactive shell that execs another: powerlevel10k's gitstatus breaks when the new shell keeps the pid.
 fn shell_for(cmd: &str) -> (String, Vec<String>) {
     if !MAC {
-        return ("fish".into(), vec!["-C".into(), cmd.into()]);
+        return if cs::fish_user() { ("fish".into(), vec!["-C".into(), cmd.into()]) } else { cs::login_shell_running(cmd) };
     }
     let sh = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
     if sh.ends_with("/fish") {
@@ -573,7 +583,9 @@ impl App {
                     }
                 }
                 Act::OpenDir(d) => {
-                    let _ = std::process::Command::new(if MAC { "open" } else { "file-manager" }).arg(&d).spawn();
+                    // the file manager this was written with (~/Desktop/DE/file-manager) when installed, else the desktop's
+                    let fm = if MAC { "open" } else if in_path("file-manager") { "file-manager" } else { "xdg-open" };
+                    let _ = std::process::Command::new(fm).arg(&d).spawn();
                 }
                 Act::PickIcon(key, title, cwd) => self.icon_pick = Some(IconPick { key, title, cwd, query: String::new() }),
                 Act::Unpin(key) => self.icons.pin(&key, None),

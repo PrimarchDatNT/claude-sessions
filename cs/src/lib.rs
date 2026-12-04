@@ -186,6 +186,62 @@ pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
 }
 
+// ---------------------------------------------------------------- the shell claude runs in (terminal tabs, windows)
+
+/// Linux: a fish user (a `cl` fish function, or fish as $SHELL) gets `fish -C CMD`, as this was first written for.
+pub fn fish_user() -> bool {
+    home().join(".config/fish/functions/cl.fish").exists() || std::env::var("SHELL").is_ok_and(|s| s.ends_with("/fish"))
+}
+
+/// `name` is an alias or a function in ~/.zshrc or ~/.bashrc (e.g. `alias cl=…`, `cl() {`, `function cl`).
+pub fn rc_defines(name: &str) -> bool {
+    [".zshrc", ".bashrc"].iter().any(|f| fs::read_to_string(home().join(f)).is_ok_and(|t| defines(&t, name)))
+}
+
+fn defines(rc: &str, name: &str) -> bool {
+    rc.lines().map(str::trim_start).any(|l| {
+        if let Some(a) = l.strip_prefix("alias ") {
+            return a.trim_start().starts_with(&format!("{name}="));
+        }
+        let (func, rest) = match l.strip_prefix("function ") {
+            Some(r) => (true, r.trim_start()),
+            None => (false, l),
+        };
+        let Some(after) = rest.strip_prefix(name) else { return false };
+        let after = after.trim_start();
+        after.starts_with('(') || (func && (after.is_empty() || after.starts_with('{')))
+    })
+}
+
+/// 'text' for a shell command line (single quotes, ' as '\'').
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// $SHELL and its argv to run CMD, then stay an interactive shell in the same dir. CMD runs in an interactive
+/// child shell, so aliases and functions from the rc file work (a zsh `cl()`); the login shell then execs an
+/// interactive one: each process initialises once (prompt daemons such as gitstatus don't start twice in one pid).
+pub fn login_shell_running(cmd: &str) -> (String, Vec<String>) {
+    let sh = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/bash".into());
+    let q = sh_quote(&sh);
+    (sh, vec!["-l".into(), "-c".into(), format!("{q} -i -c {}; exec {q} -l -i", sh_quote(cmd))])
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::{defines, sh_quote};
+
+    #[test]
+    fn rc_definitions() {
+        assert!(defines("# Claude\ncl() {\n  claude --x \"$@\"\n}\n", "cl"));
+        assert!(defines("function cl {\n}", "cl"));
+        assert!(defines("  alias cl='claude --dangerously-skip-permissions'", "cl"));
+        assert!(defines("cl () { claude; }", "cl"));
+        assert!(!defines("clear() { }\nalias cls=clear\n# cl() {", "cl"));
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+    }
+}
+
 pub fn cache_path() -> PathBuf {
     home().join(".cache/cs/index.json")
 }

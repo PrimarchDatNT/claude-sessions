@@ -214,13 +214,8 @@ fn claude_cmd() -> String {
         }
         return "claude".into();
     }
-    if home().join(".config/fish/functions/cl.fish").exists() { "cl".into() } else { "claude".into() }
-}
-
-/// 'text' for a shell command line (single quotes, ' as '\'').
-#[cfg(target_os = "macos")]
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    // a `cl` fish function, or an alias/function `cl` in ~/.zshrc or ~/.bashrc (run from an interactive shell)
+    if home().join(".config/fish/functions/cl.fish").exists() || rc_defines("cl") { "cl".into() } else { "claude".into() }
 }
 
 /// macOS: a new window of Ghostty (if installed and $CS_TERMINAL isn't "terminal") or else Terminal.app, in the
@@ -283,8 +278,9 @@ fn terminal_cmd() -> Vec<String> {
     from_env.or_else(from_tre).unwrap_or_else(|| "konsole".into()).split_whitespace().map(String::from).collect()
 }
 
-/// New terminal window in the session's dir running claude (fish -C: after claude exits the window stays a shell
-/// in that dir). setsid -f detaches it, so closing the window cs ran in does not take it down.
+/// New terminal window in the session's dir running claude; after claude exits the window stays a shell in that
+/// dir (fish -C for a fish user, else $SHELL as login_shell_running sets it up). setsid -f detaches it, so closing
+/// the window cs ran in does not take it down.
 #[cfg(not(target_os = "macos"))]
 fn spawn_window(s: &Info, action: Action) -> Result<String, String> {
     let dir = s.cwd.clone().unwrap_or_default();
@@ -297,7 +293,8 @@ fn spawn_window(s: &Info, action: Action) -> Result<String, String> {
     };
     let term = terminal_cmd();
     let mut cmd = Command::new("setsid");
-    cmd.arg("-f").args(&term).args(["--workdir", &dir, "-e", "fish", "-C", &run]);
+    let (sh, args) = if fish_user() { ("fish".to_string(), vec!["-C".to_string(), run]) } else { login_shell_running(&run) };
+    cmd.arg("-f").args(&term).args(["--workdir", &dir, "-e", &sh]).args(&args);
     cmd.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     match cmd.status() {
         Ok(st) if st.success() => Ok(format!("đã mở cửa sổ mới: {} ({})", right_trunc(&title(s), 60), tilde(&dir))),
