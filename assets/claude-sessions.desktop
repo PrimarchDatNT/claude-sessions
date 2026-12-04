@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Claude Sessions
+GenericName=Claude Code sessions
+Comment=Các phiên Claude Code thành tab dọc, mỗi tab một terminal
+Exec=claude-sessions
+Icon=claude-sessions
+Terminal=false
+Categories=Development;
+Keywords=claude;session;resume;terminal;phiên;
+StartupWMClass=claude-sessions

@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 alacritty_terminal = "0.26"
 chrono = "0.4.45"
-cs = { version = "0.1.0", path = "../cs" }
+cs = { version = "0.1.0", path = "cs" }
 eframe = "0.37"
 egui_extras = { version = "0.37", features = ["svg", "file"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -15,3 +15,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = "0.9"
 wl-clipboard-rs = "0.9"
+
+[workspace]
+members = [".", "cs"]
+# `cargo build --release` builds both the GUI (claude-sessions) and the TUI (cs)
+default-members = [".", "cs"]

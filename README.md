@@ -1,5 +1,20 @@
 # Claude Sessions
 
+Every Claude Code session on this machine, in one place. Two programs share one session index
+(`cs/src/lib.rs`: scans `~/.claude/projects/*/<id>.jsonl` incrementally, cache `~/.cache/cs/index.json`):
+
+- **`claude-sessions`** (GUI, this crate): vertical tabs, each tab a terminal running the session. Details below.
+- **`cs`** (TUI, `cs/`): list every session, Enter opens it in a new terminal window. See [cs/README.md](cs/README.md).
+
+```sh
+./scripts/install.sh   # cargo build --release, ~/.local/bin symlinks, icon, launcher entry, Claude Code hook
+```
+
+Linux/Wayland (written for the TRE session, works on any compositor); needs Rust 1.85+, `rsvg-convert` for the icon,
+fish with a `cl` function (or set `claude` as the command, see `claude_cmd`), Papirus for session icons (optional).
+
+## claude-sessions
+
 Claude Code sessions as vertical tabs, each tab a terminal. egui/eframe 0.37 with the file manager's look
 (~/Desktop/DE/file-manager: palette, style), Google Sans Medium for the UI, the Konsole profile's RobotoMono Nerd
 Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for the terminal itself.
