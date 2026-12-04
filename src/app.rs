@@ -128,7 +128,9 @@ fn state_file() -> PathBuf {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>) -> Self {
-        theme::install_fonts(&cc.egui_ctx);
+        // the terminal looks like the user's Konsole: same color scheme and font (Claude's dark-ansi theme uses its 16 colors)
+        let konsole = term::KonsoleLook::load();
+        theme::install_fonts(&cc.egui_ctx, konsole.as_ref().and_then(|k| k.font.as_deref()));
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let pal = Palette::default();
         theme::apply(&cc.egui_ctx, &pal);
@@ -136,7 +138,10 @@ impl App {
         let claude = if Path::new(&format!("{}/.config/fish/functions/cl.fish", home())).exists() { "cl" } else { "claude" };
         let mut app = Self {
             pal,
-            tpal: term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
+            tpal: match &konsole {
+                Some(k) => term::Palette { selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..k.palette.clone() },
+                None => term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
+            },
             sessions: vec![],
             elsewhere: HashMap::new(),
             last_scan: -100.0,
@@ -153,7 +158,7 @@ impl App {
             shot: shot.map(|path| Shot { path, frame: 0, requested: false }),
             demo,
             claude: claude.into(),
-            term_font: 13.5,
+            term_font: konsole.as_ref().and_then(|k| k.font_px).unwrap_or(13.5),
             icons: crate::icons::Icons::new(!demo),
             icon_pick: None,
             last_icon_check: 0.0,
@@ -1197,7 +1202,7 @@ impl eframe::App for App {
                 .frame(egui::Frame::new().fill(pal.bg_side))
                 .show(ui, |ui| self.tree(ui, &mut acts));
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.term_bg)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(self.tpal.bg)).show(ui, |ui| {
             let font = theme::mono(self.term_font);
             let bold = theme::mono_bold(self.term_font);
             match self.sel {

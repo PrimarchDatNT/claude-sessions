@@ -76,12 +76,16 @@ impl Drop for Terminal {
     }
 }
 
+#[derive(Clone)]
 pub struct Palette {
     pub fg: Color32,
     pub bg: Color32,
     pub cursor: Color32,
     pub selection: Color32,
     pub ansi: [Color32; 16],
+    /// colors for dim (SGR 2) text: Konsole's ColorNFaint / ForegroundFaint
+    pub faint: [Color32; 8],
+    pub fg_faint: Color32,
 }
 
 impl Default for Palette {
@@ -96,7 +100,85 @@ impl Default for Palette {
                 h(0x1f1f20), h(0xf28b82), h(0x3fb27f), h(0xe8b33c), h(0x3d8bfd), h(0xa879e8), h(0x4fb3c8), h(0xd4d4d4),
                 h(0x6b6b70), h(0xf6a39c), h(0x5fd19b), h(0xf2c766), h(0x6aa7ff), h(0xc19bf2), h(0x75cde0), h(0xf2f2f2),
             ],
+            faint: [
+                h(0x1f1f20), h(0xb8706a), h(0x32906a), h(0xba8f30), h(0x3170cc), h(0x8661ba), h(0x3f90a0), h(0x9a9a9a),
+            ],
+            fg_faint: h(0x9a9a9a),
         }
+    }
+}
+
+/// The terminal look of the user's default Konsole profile: its color scheme (16 colors, faint colors,
+/// foreground, background) and font. Claude Code themes based on `dark-ansi` draw with these 16 colors,
+/// so Claude looks the same here as in Konsole.
+pub struct KonsoleLook {
+    pub palette: Palette,
+    /// fontconfig pattern, e.g. "RobotoMono Nerd Font:style=Medium"
+    pub font: Option<String>,
+    /// font size in logical px (points × 96/72, as Konsole draws it)
+    pub font_px: Option<f32>,
+}
+
+fn ini_get<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
+    let mut in_sec = false;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_sec = l == format!("[{section}]");
+        } else if in_sec {
+            if let Some((k, v)) = l.split_once('=') {
+                if k.trim() == key {
+                    return Some(v.trim());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_rgb(v: &str) -> Option<Color32> {
+    let p: Vec<u8> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    (p.len() >= 3).then(|| Color32::from_rgb(p[0], p[1], p[2]))
+}
+
+impl KonsoleLook {
+    pub fn load() -> Option<Self> {
+        let home = std::env::var("HOME").ok()?;
+        let rc = std::fs::read_to_string(format!("{home}/.config/konsolerc")).unwrap_or_default();
+        let profile_name = ini_get(&rc, "Desktop Entry", "DefaultProfile").unwrap_or("").to_string();
+        let profile = std::fs::read_to_string(format!("{home}/.local/share/konsole/{profile_name}")).ok()?;
+        let scheme_name = ini_get(&profile, "Appearance", "ColorScheme").unwrap_or("Breeze");
+        let scheme = [format!("{home}/.local/share/konsole/{scheme_name}.colorscheme"), format!("/usr/share/konsole/{scheme_name}.colorscheme")]
+            .iter()
+            .find_map(|p| std::fs::read_to_string(p).ok())?;
+        let c = |sec: &str| ini_get(&scheme, sec, "Color").and_then(parse_rgb);
+        let mut pal = Palette::default();
+        pal.fg = c("Foreground")?;
+        pal.bg = c("Background")?;
+        pal.fg_faint = c("ForegroundFaint").unwrap_or(pal.fg);
+        for i in 0..8 {
+            if let Some(v) = c(&format!("Color{i}")) {
+                pal.ansi[i] = v;
+            }
+            if let Some(v) = c(&format!("Color{i}Intense")) {
+                pal.ansi[i + 8] = v;
+            }
+            pal.faint[i] = c(&format!("Color{i}Faint")).unwrap_or(pal.ansi[i]);
+        }
+        pal.cursor = pal.fg;
+        // Font=RobotoMono Nerd Font [GOOG],12,-1,5,500,0,0,0,0,0,0,0,0,0,0,1,Medium,0,0
+        let (mut font, mut font_px) = (None, None);
+        if let Some(f) = ini_get(&profile, "Appearance", "Font") {
+            let parts: Vec<&str> = f.split(',').collect();
+            let family = parts.first().map(|s| s.split(" [").next().unwrap_or(s).trim().to_string());
+            let style = parts.get(16).map(|s| s.trim()).filter(|s| !s.is_empty());
+            font = family.map(|fam| match style {
+                Some(st) => format!("{fam}:style={st}"),
+                None => fam,
+            });
+            font_px = parts.get(1).and_then(|p| p.trim().parse::<f32>().ok()).filter(|p| *p > 0.0).map(|pt| pt * 96.0 / 72.0);
+        }
+        Some(Self { palette: pal, font, font_px })
     }
 }
 
@@ -121,6 +203,16 @@ impl Palette {
         }
     }
 
+    /// Dim text: the scheme's faint color for the default foreground and the 8 base colors.
+    fn resolve_faint(&self, c: AColor, colors: &Colors) -> Option<Color32> {
+        match c {
+            AColor::Named(NamedColor::Foreground) | AColor::Named(NamedColor::DimForeground) => Some(self.fg_faint),
+            AColor::Named(n) if (n as usize) < 8 && colors[n].is_none() => Some(self.faint[n as usize]),
+            AColor::Indexed(i) if i < 8 && colors[i as usize].is_none() => Some(self.faint[i as usize]),
+            _ => None,
+        }
+    }
+
     fn resolve(&self, c: AColor, colors: &Colors, bold: bool) -> Color32 {
         match c {
             AColor::Spec(v) => rgb(v),
@@ -135,11 +227,11 @@ impl Palette {
                 }
                 match n {
                     NamedColor::Foreground | NamedColor::BrightForeground => self.fg,
-                    NamedColor::DimForeground => self.fg.gamma_multiply(0.7),
+                    NamedColor::DimForeground => self.fg_faint,
                     NamedColor::Background => self.bg,
                     NamedColor::Cursor => self.cursor,
                     n if (n as usize) < 16 => self.ansi[n as usize],
-                    n => self.ansi[(n as usize - NamedColor::DimBlack as usize) % 8].gamma_multiply(0.7),
+                    n => self.faint[(n as usize - NamedColor::DimBlack as usize) % 8],
                 }
             }
         }
@@ -170,6 +262,7 @@ impl Terminal {
         let mut env = env;
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("COLORTERM".into(), "truecolor".into());
+        env.entry("COLORFGBG".into()).or_insert_with(|| "15;0".into());
         let opts = Options {
             shell: Some(Shell::new(program.into(), args.to_vec())),
             working_directory: Some(cwd.into()),
@@ -514,7 +607,7 @@ impl Terminal {
                 std::mem::swap(&mut fg, &mut bg);
             }
             if flags.contains(Flags::DIM) {
-                fg = fg.gamma_multiply(0.66);
+                fg = pal.resolve_faint(item.cell.fg, colors).unwrap_or_else(|| fg.gamma_multiply(0.66));
             }
             let w = if flags.contains(Flags::WIDE_CHAR) { 2.0 } else { 1.0 };
             let selected = sel.is_some_and(|s| s.contains(p));
@@ -755,5 +848,30 @@ mod tests {
         assert_eq!(p.indexed(16), Color32::from_rgb(0, 0, 0));
         assert_eq!(p.indexed(231), Color32::from_rgb(255, 255, 255));
         assert_eq!(p.indexed(232), Color32::from_rgb(8, 8, 8));
+    }
+}
+
+#[cfg(test)]
+mod konsole_tests {
+    use super::*;
+
+    #[test]
+    fn ini_and_font_parsing() {
+        let scheme = "[Background]\nColor=40,40,40\n\n[Color4]\nColor=65,199,124\n";
+        assert_eq!(ini_get(scheme, "Color4", "Color").and_then(parse_rgb), Some(Color32::from_rgb(65, 199, 124)));
+        assert_eq!(ini_get(scheme, "Background", "Color"), Some("40,40,40"));
+        assert_eq!(ini_get(scheme, "Color1", "Color"), None);
+    }
+
+    /// Prints what the app reads from this machine's Konsole profile:
+    /// `cargo test --release konsole_look_on_this_machine -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn konsole_look_on_this_machine() {
+        let k = KonsoleLook::load().expect("a Konsole profile");
+        let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+        println!("fg {} bg {} fg_faint {}", hex(k.palette.fg), hex(k.palette.bg), hex(k.palette.fg_faint));
+        println!("ansi {:?}", k.palette.ansi.iter().map(|c| hex(*c)).collect::<Vec<_>>());
+        println!("font {:?} {:?}px", k.font, k.font_px);
     }
 }

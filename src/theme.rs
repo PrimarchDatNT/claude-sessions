@@ -77,7 +77,8 @@ fn fc_file(pattern: &str) -> Option<Vec<u8>> {
     std::fs::read(path.trim()).ok()
 }
 
-pub fn install_fonts(ctx: &egui::Context) {
+/// `mono_pattern`: the terminal font as a fontconfig pattern (from the Konsole profile), else RobotoMono Nerd Font.
+pub fn install_fonts(ctx: &egui::Context, mono_pattern: Option<&str>) {
     let mut fonts = FontDefinitions::default();
     let home = std::env::var("HOME").unwrap_or_default();
     let ui_font = std::fs::read(format!("{home}/.local/share/fonts/GoogleSans/GoogleSans-Medium.ttf"))
@@ -87,8 +88,10 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("ui".into(), Arc::new(FontData::from_owned(b)));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ui".into());
     }
-    let mono = fc_file("RobotoMono Nerd Font:style=Medium").or_else(|| fc_file("monospace"));
-    let mono_bold = fc_file("RobotoMono Nerd Font:style=Bold").or_else(|| fc_file("monospace:bold"));
+    let pattern = mono_pattern.unwrap_or("RobotoMono Nerd Font:style=Medium");
+    let family = pattern.split(':').next().unwrap_or(pattern);
+    let mono = fc_file(pattern).or_else(|| fc_file("monospace"));
+    let mono_bold = fc_file(&format!("{family}:style=Bold")).or_else(|| fc_file("monospace:bold"));
     let mut mono_fallbacks = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     if let Some(b) = mono {
         fonts.font_data.insert("mono".into(), Arc::new(FontData::from_owned(b)));
