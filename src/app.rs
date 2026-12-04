@@ -196,6 +196,18 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>) -> Self {
         // the terminal looks like the user's Konsole: same color scheme and font (Claude's dark-ansi theme uses its 16 colors)
         let konsole = term::KonsoleLook::load().or_else(term::KonsoleLook::load_ghostty);
+        #[cfg(target_os = "macos")]
+        if let Some(w) = cc.winit_window() {
+            use winit::platform::macos::{OptionAsAlt, WindowExtMacOS as _};
+            // ⌥ as Meta for the shell and Claude (⌥B/⌥F by word, ⌥D, ⌥.) instead of typing ∫ ƒ ∂ ≥: which ⌥ as in
+            // Ghostty's macos-option-as-alt, the left one when it doesn't say; the other ⌥ still types them
+            w.set_option_as_alt(match term::ghostty_option_as_alt().as_deref() {
+                Some("false") => OptionAsAlt::None,
+                Some("right") => OptionAsAlt::OnlyRight,
+                Some("true") => OptionAsAlt::Both,
+                _ => OptionAsAlt::OnlyLeft,
+            });
+        }
         theme::install_fonts(&cc.egui_ctx, konsole.as_ref().and_then(|k| k.font.as_deref()));
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let pal = Palette::default();

@@ -729,6 +729,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "winit",
  "wl-clipboard-rs",
 ]
 

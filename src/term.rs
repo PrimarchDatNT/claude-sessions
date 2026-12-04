@@ -239,24 +239,7 @@ impl KonsoleLook {
     /// palette = N=#rrggbb, font-family + font-style, font-size (points = logical px on macOS).
     /// Dim text like Ghostty's default faint-opacity 0.5: the color halfway to the background.
     pub fn load_ghostty() -> Option<Self> {
-        let home = std::env::var("HOME").ok()?;
-        let xdg = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
-        let paths = [
-            format!("{xdg}/ghostty/config"),
-            format!("{xdg}/ghostty/config.ghostty"),
-            format!("{home}/Library/Application Support/com.mitchellh.ghostty/config"),
-            format!("{home}/Library/Application Support/com.mitchellh.ghostty/config.ghostty"),
-        ];
-        let mut text = String::new();
-        for p in &paths {
-            if let Ok(t) = std::fs::read_to_string(p) {
-                text.push_str(&t);
-                text.push('\n');
-            }
-        }
-        if text.trim().is_empty() {
-            return None;
-        }
+        let text = ghostty_config()?;
         let mut pal = Palette::default();
         let (mut family, mut style, mut size, mut thicken) = (None, None, None, false);
         let mut any = false;
@@ -301,6 +284,42 @@ impl KonsoleLook {
         });
         Some(Self { palette: pal, font, font_px: size, thicken })
     }
+}
+
+/// The user's Ghostty config files, joined (later lines win, as in Ghostty); None without any.
+fn ghostty_config() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let xdg = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+    let paths = [
+        format!("{xdg}/ghostty/config"),
+        format!("{xdg}/ghostty/config.ghostty"),
+        format!("{home}/Library/Application Support/com.mitchellh.ghostty/config"),
+        format!("{home}/Library/Application Support/com.mitchellh.ghostty/config.ghostty"),
+    ];
+    let mut text = String::new();
+    for p in &paths {
+        if let Ok(t) = std::fs::read_to_string(p) {
+            text.push_str(&t);
+            text.push('\n');
+        }
+    }
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Ghostty's macos-option-as-alt (the last one set): "left", "right", "true" (both) or "false".
+#[cfg(target_os = "macos")]
+pub fn ghostty_option_as_alt() -> Option<String> {
+    option_as_alt_in(&ghostty_config()?)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn option_as_alt_in(config: &str) -> Option<String> {
+    config
+        .lines()
+        .filter_map(|l| l.trim().split_once('='))
+        .filter(|(k, _)| k.trim() == "macos-option-as-alt")
+        .map(|(_, v)| v.trim().trim_matches('"').to_ascii_lowercase())
+        .last()
 }
 
 fn rgb(c: Rgb) -> Color32 {
@@ -638,6 +657,8 @@ impl Terminal {
         for e in events {
             match e {
                 egui::Event::Text(t) => {
+                    // Alt+key = ESC key. On macOS the ⌥ set as Alt (App::new) arrives here as the plain key ("b"),
+                    // the other ⌥ as the character it types ("∫"), which goes out as is
                     if mods.alt && !mods.ctrl && (!cfg!(target_os = "macos") || t.is_ascii()) {
                         out.push(0x1b);
                     }
@@ -1302,5 +1323,17 @@ mod process_tests {
         let _ = c.kill();
         let _ = c.wait();
         assert!(wait_for(false), "sleep still seen");
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::option_as_alt_in;
+
+    #[test]
+    fn ghostty_option_as_alt() {
+        assert_eq!(option_as_alt_in("font-size = 16\nmacos-option-as-alt = left\n").as_deref(), Some("left"));
+        assert_eq!(option_as_alt_in("macos-option-as-alt=true\nmacos-option-as-alt = \"Right\"").as_deref(), Some("right"));
+        assert_eq!(option_as_alt_in("# macos-option-as-alt = true\nfont-thicken = true"), None);
     }
 }

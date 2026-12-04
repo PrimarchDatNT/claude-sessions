@@ -28,6 +28,8 @@ Same app, with these differences (Rust 1.85+, `brew install librsvg` for the ico
 - Keys: ⌘ in place of Ctrl+Shift (⌘T new · ⌘W close · ⌘K search · ⌘J next waiting · ⌘B tree) and of Alt (⌘1–9);
   ⌘⇧[ / ⌘⇧] prev/next tab. ⌘C copies the selection (Ctrl+C is the interrupt), ⌘V pastes (an image → ^V for Claude),
   ⌘←/→ line start/end, ⌘⌫ delete to line start. Ctrl+Shift shortcuts keep working.
+- ⌥ as Meta (ESC + key: ⌥B/⌥F by word, ⌥D, ⌥.): the ⌥ named by Ghostty's `macos-option-as-alt` (left, right, true =
+  both, false = none), the left one when it isn't set; the other ⌥ still types ∫ ƒ é….
 - Native traffic lights over the tree header (no title bar); notifications through `osascript`; "Thư mục" opens Finder.
 - Hook events in ~/Library/Caches/claude-sessions/events.jsonl; claude processes found through libproc (no /proc).
 - `cs` opens sessions in a new Ghostty window (its own instance, `open -na`), or Terminal.app without Ghostty or with

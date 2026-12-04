@@ -21,6 +21,8 @@ wl-clipboard-rs = "0.9"
 [target.'cfg(target_os = "macos")'.dependencies]
 # already in the tree through egui-winit; text only
 arboard = { version = "3.7", default-features = false }
+# the window eframe made, for Option as Alt (WindowExtMacOS::set_option_as_alt); the version eframe uses
+winit = { version = "0.30", default-features = false }
 
 [workspace]
 members = [".", "cs"]
