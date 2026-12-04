@@ -7,7 +7,7 @@ edition = "2024"
 alacritty_terminal = "0.26"
 chrono = "0.4.45"
 cs = { version = "0.1.0", path = "cs" }
-eframe = "0.37"
+eframe = { version = "0.37", features = ["persistence"] }
 egui_extras = { version = "0.37", features = ["svg", "file"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2.191"

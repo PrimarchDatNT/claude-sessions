@@ -48,7 +48,31 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
-codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+# Sign with a local self-signed identity, made once: macOS keeps privacy grants (Desktop, Documents…) for the
+# signer, so they survive rebuilds; an ad-hoc signature changes with every build and macOS asks again.
+# It lives in a keychain of its own, outside the search list (Keychain Access doesn't show it), with an empty
+# password so signing needs no prompt. To remove it: security delete-keychain "$KC". Ad-hoc when this fails.
+KC="$HOME/Library/Keychains/claude-sessions-signing.keychain-db"
+ID="Claude Sessions Local Signing"
+if [ ! -f "$KC" ]; then
+  T="$(mktemp -d)"
+  printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=%s\n[ext]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n' "$ID" >"$T/c.cnf"
+  # /usr/bin/openssl (LibreSSL) writes a .p12 that `security import` reads; Homebrew's OpenSSL 3 defaults may not
+  /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$T/c.cnf" -keyout "$T/k.pem" -out "$T/c.pem" >/dev/null 2>&1 &&
+    /usr/bin/openssl pkcs12 -export -inkey "$T/k.pem" -in "$T/c.pem" -out "$T/id.p12" -passout pass:cs &&
+    security create-keychain -p "" "$KC" &&
+    security set-keychain-settings "$KC" &&
+    security unlock-keychain -p "" "$KC" &&
+    security import "$T/id.p12" -k "$KC" -P cs -T /usr/bin/codesign >/dev/null &&
+    security set-key-partition-list -S apple-tool:,apple: -s -k "" "$KC" >/dev/null ||
+    { echo "warning: could not create the signing identity, signing ad-hoc" >&2; security delete-keychain "$KC" 2>/dev/null || true; }
+  rm -rf "$T"
+fi
+if [ -f "$KC" ] && security unlock-keychain -p "" "$KC" && codesign --force --keychain "$KC" --sign "$ID" "$APP" 2>/dev/null; then
+  echo "signed: $ID"
+else
+  codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+fi
 touch "$APP"
 # refresh Launch Services so Spotlight/Launchpad show the new icon and name
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" >/dev/null 2>&1 || true

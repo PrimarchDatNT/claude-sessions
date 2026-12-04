@@ -17,6 +17,7 @@ use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Vec2, pos2, vec2};
 use eframe::emath::GuiRounding as _;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 const PAD: f32 = 10.0;
@@ -24,18 +25,31 @@ const PAD: f32 = 10.0;
 /// Runs on the PTY thread, often while it holds the terminal lock. It must never wait on egui's lock
 /// (the UI thread locks the terminal while drawing), so it only queues the event and pokes a waker thread
 /// that calls request_repaint. Calling egui from here deadlocked the app (4/12: froze while scrolling).
+/// New output (Wakeup) only wakes the UI while this terminal is on screen: a background tab or a covered
+/// window costs no frames. Every other event (exit, bell, title, replies the shell waits for) always does.
 #[derive(Clone)]
 pub struct Listener {
     tx: Sender<TermEvent>,
     wake: Sender<()>,
+    shown: Arc<AtomicBool>,
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
+        if matches!(event, TermEvent::Wakeup) {
+            if self.shown.load(Ordering::Relaxed) {
+                let _ = self.wake.send(());
+            }
+            return; // nothing to do with it but draw
+        }
         let _ = self.tx.send(event);
         let _ = self.wake.send(());
     }
 }
+
+/// At most this often a terminal asks for a frame while output streams (~60 fps); the first output after a
+/// quiet moment (a typed key's echo) is drawn at once.
+const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 
 struct Size {
     cols: usize,
@@ -69,7 +83,10 @@ pub struct Terminal {
     preedit: String,
     scroll_acc: f32,
     notice: Option<(String, f64)>,
+    /// cells of the link under the pointer while ⌘ (Ctrl elsewhere) is held: drawn underlined
+    hover_link: Vec<Point>,
     pub focus_next: bool,
+    shown: Arc<AtomicBool>,
 }
 
 /// Children are listed per thread (/proc/PID/task/TID/children) and fish is multi-threaded: read them all.
@@ -358,9 +375,12 @@ impl Terminal {
             while wake_rx.recv().is_ok() {
                 while wake_rx.try_recv().is_ok() {}
                 c.request_repaint();
+                // what arrives meanwhile is drawn by one frame right after
+                std::thread::sleep(MIN_FRAME);
             }
         })?;
-        let listener = Listener { tx, wake };
+        let shown = Arc::new(AtomicBool::new(true));
+        let listener = Listener { tx, wake, shown: shown.clone() };
         let size = Size { cols: 100, lines: 30 };
         let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, listener.clone())));
         let mut env = env;
@@ -393,7 +413,9 @@ impl Terminal {
             preedit: String::new(),
             scroll_acc: 0.0,
             notice: None,
+            hover_link: Vec::new(),
             focus_next: true,
+            shown,
         })
     }
 
@@ -414,7 +436,14 @@ impl Terminal {
         }
     }
 
-    fn drain_events(&mut self, ctx: &egui::Context, pal: &Palette) {
+    /// Whether this terminal is on screen (selected tab of a visible window): only then does output ask for frames.
+    pub fn set_shown(&self, shown: bool) {
+        self.shown.store(shown, Ordering::Relaxed);
+    }
+
+    /// Handles what the terminal reported: replies the shell waits for, exit, title, bell. Called for every tab
+    /// each tick (App::logic), not only the one on screen.
+    pub fn drain_events(&mut self, ctx: &egui::Context, pal: &Palette) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
                 TermEvent::PtyWrite(s) => self.write(s),
@@ -518,8 +547,28 @@ impl Terminal {
             }
         } else if resp.drag_stopped_by(egui::PointerButton::Primary) {
             self.copy_selection(&ctx, now);
+        } else if resp.clicked() && ui.input(|i| i.modifiers.command) {
+            // ⌘+click (Ctrl+click elsewhere) opens the link under the pointer
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (pt, _) = self.point_at(rect, p, offset);
+                if let Some(link) = link_at(&self.term.lock(), pt) {
+                    open_url(&link.url);
+                    self.notice = Some((format!("Mở {}", right_trunc_chars(&link.url, 60)), now));
+                }
+            }
         } else if resp.clicked() {
             self.term.lock().selection = None;
+        }
+        // link under the pointer while the modifier is held: underline + hand cursor
+        self.hover_link.clear();
+        if ui.input(|i| i.modifiers.command) {
+            if let Some(p) = resp.hover_pos() {
+                let (pt, _) = self.point_at(rect, p, offset);
+                if let Some(link) = link_at(&self.term.lock(), pt) {
+                    self.hover_link = link.cells;
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            }
         }
         resp.context_menu(|ui| {
             let has_sel = self.term.lock().selection_to_string().is_some_and(|s| !s.is_empty());
@@ -790,6 +839,13 @@ impl Terminal {
         }
         flush(&mut run, &mut run_start);
 
+        for p in &self.hover_link {
+            let row = p.line.0 + offset;
+            let x = origin.x + p.column.0 as f32 * cell.x;
+            let y = origin.y + row as f32 * cell.y + cell.y - 1.5;
+            painter.hline(x..=x + cell.x, y, egui::Stroke::new(1.0, pal.ansi[12]));
+        }
+
         // cursor (Claude Code mostly hides it and draws its own) and IME preedit
         let cur = content.cursor;
         let cpos = origin + vec2(cur.point.column.0 as f32 * cell.x, (cur.point.line.0 + offset) as f32 * cell.y);
@@ -860,6 +916,128 @@ impl Terminal {
 
 /// Wheel steps (n > 0 = up) for an app that asked for mouse reports (SGR or X10), or arrow keys for a
 /// full-screen app with alternate scroll; None = scroll our own scrollback.
+pub struct Link {
+    pub url: String,
+    /// grid points of its characters (line as in the grid: negative = scrollback)
+    pub cells: Vec<Point>,
+}
+
+/// Schemes ⌘+click may open: web pages and local files, nothing that launches other apps.
+fn openable(url: &str) -> bool {
+    ["https://", "http://", "file://"].iter().any(|s| url.len() > s.len() && url[..s.len()].eq_ignore_ascii_case(s))
+}
+
+fn open_url(url: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn right_trunc_chars(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n - 1).collect::<String>() + "…" }
+}
+
+/// The link at a grid point: the cell's OSC 8 hyperlink, else an http(s)/file URL written in the text of its
+/// line (soft-wrapped rows joined, so a URL the terminal wrapped is found whole).
+pub fn link_at(term: &Term<Listener>, pt: Point) -> Option<Link> {
+    let grid = term.grid();
+    let (top, bottom) = (-(grid.history_size() as i32), grid.screen_lines() as i32 - 1);
+    let cols = grid.columns();
+    if pt.line.0 < top || pt.line.0 > bottom || pt.column.0 >= cols {
+        return None;
+    }
+    let wraps = |l: i32| grid[Line(l)][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+    if let Some(h) = grid[pt.line][pt.column].hyperlink() {
+        let uri = h.uri().to_string();
+        if !openable(&uri) {
+            return None;
+        }
+        // every cell around it carrying the same link
+        let mut cells = vec![];
+        let (mut l0, mut l1) = (pt.line.0, pt.line.0);
+        while l0 > top && wraps(l0 - 1) {
+            l0 -= 1;
+        }
+        while l1 < bottom && wraps(l1) {
+            l1 += 1;
+        }
+        for l in l0..=l1 {
+            for c in 0..cols {
+                if grid[Line(l)][Column(c)].hyperlink().is_some_and(|x| x.uri() == uri) {
+                    cells.push(Point::new(Line(l), Column(c)));
+                }
+            }
+        }
+        return Some(Link { url: uri, cells });
+    }
+    // the logical line around the point, one char per cell (wide-char spacers skipped)
+    let (mut l0, mut l1) = (pt.line.0, pt.line.0);
+    while l0 > top && wraps(l0 - 1) {
+        l0 -= 1;
+    }
+    while l1 < bottom && wraps(l1) {
+        l1 += 1;
+    }
+    let mut chars: Vec<char> = vec![];
+    let mut at: Vec<Point> = vec![];
+    let mut click = None;
+    for l in l0..=l1 {
+        for c in 0..cols {
+            let cell = &grid[Line(l)][Column(c)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            if l == pt.line.0 && c == pt.column.0 {
+                click = Some(chars.len());
+            }
+            chars.push(cell.c);
+            at.push(Point::new(Line(l), Column(c)));
+        }
+    }
+    let click = click?;
+    let (start, end) = url_span(&chars, click)?;
+    Some(Link { url: chars[start..end].iter().collect(), cells: at[start..end].to_vec() })
+}
+
+/// The http(s)/file URL in `chars` that covers index `i`, as a char range.
+fn url_span(chars: &[char], i: usize) -> Option<(usize, usize)> {
+    let stop = |c: char| c.is_whitespace() || c == '\0' || "<>\"'`|{}^\\".contains(c) || ('\u{2500}'..='\u{259f}').contains(&c);
+    let mut start = i;
+    while start > 0 && !stop(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = i;
+    while end < chars.len() && !stop(chars[end]) {
+        end += 1;
+    }
+    if start >= end {
+        return None;
+    }
+    // the scheme may sit after other text in the same word, e.g. (https://…) or url=https://…
+    let word: String = chars[start..end].iter().collect::<String>().to_ascii_lowercase();
+    let off = ["https://", "http://", "file://"].iter().filter_map(|s| word.find(s)).min()?;
+    let start = start + word[..off].chars().count();
+    if i < start {
+        return None;
+    }
+    // trailing punctuation belongs to the sentence; a closing paren only when it has no partner in the URL
+    let mut end = end;
+    while end > start {
+        let c = chars[end - 1];
+        let count = |x: char| chars[start..end].iter().filter(|&&y| y == x).count();
+        if ".,;:!?".contains(c) || (c == ')' && count(')') > count('(')) || (c == ']' && count(']') > count('[')) {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    (i < end && end - start > 8).then_some((start, end))
+}
+
 fn wheel_bytes(mode: TermMode, n: i32, col: usize, row: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     if mode.intersects(TermMode::MOUSE_MODE) {
@@ -983,6 +1161,53 @@ fn key_bytes(key: egui::Key, m: egui::Modifiers, mode: TermMode) -> Option<Vec<u
         _ => return None,
     };
     Some(b)
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::url_span;
+
+    fn url(text: &str, at: &str) -> Option<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let i = text[..text.find(at).unwrap()].chars().count();
+        url_span(&chars, i).map(|(a, b)| chars[a..b].iter().collect())
+    }
+
+    #[test]
+    fn links_on_a_real_grid() {
+        use super::{Listener, Size, link_at};
+        use alacritty_terminal::index::{Column, Line, Point};
+        use alacritty_terminal::term::{Config, Term};
+        use alacritty_terminal::vte::ansi::Processor;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, mpsc::channel};
+        let (tx, _rx) = channel();
+        let (wake, _wrx) = channel();
+        let listener = Listener { tx, wake, shown: Arc::new(AtomicBool::new(false)) };
+        let mut term = Term::new(Config::default(), &Size { cols: 20, lines: 6 }, listener);
+        let mut vt: Processor = Processor::new();
+        // a URL the terminal soft-wraps over two rows, then an OSC 8 hyperlink on plain text
+        vt.advance(&mut term, b"see https://example.com/path/x ok\r\n\x1b]8;;https://a.dev/doc\x1b\\the docs\x1b]8;;\x1b\\ here");
+        let at = |l: i32, c: usize| link_at(&term, Point::new(Line(l), Column(c))).map(|k| (k.url, k.cells.len()));
+        assert_eq!(at(1, 3), Some(("https://example.com/path/x".to_string(), 26)));
+        assert_eq!(at(0, 6), Some(("https://example.com/path/x".to_string(), 26)));
+        assert_eq!(at(0, 1), None);
+        assert_eq!(at(2, 2), Some(("https://a.dev/doc".to_string(), 8)));
+        assert_eq!(at(2, 12), None);
+    }
+
+    #[test]
+    fn urls_in_terminal_text() {
+        assert_eq!(url("xem https://example.com/a?b=1. rồi", "example").as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(url("(https://x.dev/foo(bar)) ok", "x.dev").as_deref(), Some("https://x.dev/foo(bar)"));
+        assert_eq!(url("url=https://a.dev/c,", "a.dev").as_deref(), Some("https://a.dev/c"));
+        assert_eq!(url("url=https://a.dev/c", "url"), None);
+        assert_eq!(url("│ https://a.dev/c │", "a.dev").as_deref(), Some("https://a.dev/c"));
+        assert_eq!(url("mở file:///Users/x/a.png đi", "Users").as_deref(), Some("file:///Users/x/a.png"));
+        assert_eq!(url("<https://a.dev/x>", "a.dev").as_deref(), Some("https://a.dev/x"));
+        assert_eq!(url("không có link ở đây", "link"), None);
+        assert_eq!(url("ftp://a.dev/x", "a.dev"), None);
+    }
 }
 
 #[cfg(test)]

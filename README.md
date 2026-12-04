@@ -32,8 +32,11 @@ Same app, with these differences (Rust 1.85+, `brew install librsvg` for the ico
 - Hook events in ~/Library/Caches/claude-sessions/events.jsonl; claude processes found through libproc (no /proc).
 - `cs` opens sessions in a new Ghostty window (its own instance, `open -na`), or Terminal.app without Ghostty or with
   `CS_TERMINAL=terminal`.
-- macOS asks once for access to Desktop/Documents/Downloads (sessions run there); the ad-hoc signature changes on every
-  rebuild, so it may ask again after reinstalling.
+- macOS asks once for access to Desktop/Documents/Downloads (sessions run there). The install script signs the app with
+  a self-signed identity it makes on first run, in a keychain of its own
+  (~/Library/Keychains/claude-sessions-signing.keychain-db, not in the search list), so the grant survives rebuilds;
+  `security delete-keychain` on it removes it (the next install makes a new one, and macOS asks once more).
+- ⌘+click opens a link in the terminal (http, https, file; OSC 8 links too); holding ⌘ underlines the one under the mouse.
 
 ## claude-sessions
 
@@ -56,6 +59,8 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   Ctrl+PgUp/PgDn prev/next · Shift+PgUp/PgDn scrollback · Ctrl+Shift+C/V copy/paste · Ctrl+V with an image → ^V for Claude.
   In the terminal Shift+Enter sends ESC CR (newline in Claude's prompt), Shift+Tab ESC[Z.
 - No title bar: drag the window by the tree header. Ctrl+Shift+B (or « / ») folds the tree into a 56 px icon rail.
+- Window size, position (where the system allows it: not on Wayland) and the tree's width come back on the next start
+  (~/.local/state/claude-sessions/window.ron); screenshot and test runs (CSA_SCREENSHOT/SIZE/DEMO/OPEN) leave it alone.
 - Icons: Papirus, loaded from the installed theme. Order: icon pinned to the session (right-click → Đổi icon…, saved in
   ~/.local/state/claude-sessions/icon-pins.json) → [[project]] files in its dir → [[topic]] words in its title (whole words,
   no diacritics needed) → [[place]] by location → default. Rules: ~/.config/claude-sessions/icons.toml (written with the

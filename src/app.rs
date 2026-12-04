@@ -1296,6 +1296,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// egui's memory (the tree's width) is saved with the window; demo and test runs keep the user's untouched
+    fn persist_egui_memory(&self) -> bool {
+        !self.demo
+    }
+
     /// Runs before every ui() and also while the window is hidden (covered, minimized, another Space on macOS),
     /// when eframe skips ui(): hook events, notifications and tab cleanup must not wait for the window to show.
     /// Times from the wall clock: egui's input time stands still while the window is hidden.
@@ -1306,6 +1311,13 @@ impl eframe::App for App {
             self.rescan();
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        // every tab's terminal events (a background tab's exit or the replies its shell waits for), and only
+        // the tab on screen draws frames for its output
+        let window_shown = ctx.input(|i| i.viewport().visible() != Some(false));
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            t.term.drain_events(ctx, &self.tpal);
+            t.term.set_shown(window_shown && self.sel == Some(i));
+        }
         self.hook_events(ctx);
         self.close_untrusted(ctx);
         // tabs whose shell exited (`exit`, or the terminal died) go away

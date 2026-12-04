@@ -58,6 +58,14 @@ fn main() -> eframe::Result {
     if shot.is_some() {
         viewport = viewport.with_active(false);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    // window size, position (macOS, X11) and the tree's width come back from the last run, kept beside tabs.json;
+    // screenshots and test runs (fixed size, demo tabs) neither read nor write it
+    let test = shot.is_some() || ["CSA_SIZE", "CSA_DEMO", "CSA_OPEN"].iter().any(|v| std::env::var_os(v).is_some());
+    let state = if test {
+        std::env::temp_dir().join(format!("claude-sessions-test-{}.ron", std::process::id()))
+    } else {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state/claude-sessions/window.ron")
+    };
+    let options = eframe::NativeOptions { viewport, persist_window: !test, persistence_path: Some(state), ..Default::default() };
     eframe::run_native("claude-sessions", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot)))))
 }
