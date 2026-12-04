@@ -420,18 +420,51 @@ pub mod macos {
     }
 }
 
-/// session path → pid, for claude processes running now (exact via --resume/--session-id, else newest file in its dir
-/// modified after the process started).
+/// The session a running claude has open now, from Claude Code's own registry ~/.claude/sessions/<pid>.json
+/// (written by every interactive claude, kept current across /clear and /resume). Ignored when it is older than
+/// the process (a file left by an earlier process with the same pid).
+fn registered_session(pid: u32, start: Option<u64>) -> Option<String> {
+    parse_registry(&fs::read(home().join(format!(".claude/sessions/{pid}.json"))).ok()?, start)
+}
+
+fn parse_registry(bytes: &[u8], start: Option<u64>) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(rename = "sessionId", default)]
+        session_id: String,
+        #[serde(rename = "startedAt", default)]
+        started_at: u64,
+    }
+    let e: Entry = serde_json::from_slice(bytes).ok()?;
+    if let Some(st) = start {
+        if e.started_at > 0 && e.started_at / 1000 + 5 < st {
+            return None;
+        }
+    }
+    (!e.session_id.is_empty()).then_some(e.session_id)
+}
+
+/// session path → pid, for claude processes running now. Exact first: Claude Code's registry, else
+/// --resume/--session-id. Only a claude with neither gets a guess: the newest session in its dir modified after
+/// it started. A claude whose session is known but not listed (no messages yet) marks nothing.
 pub fn running(sessions: &[Info]) -> HashMap<String, u32> {
     let mut res = HashMap::new();
+    let mut unknown = vec![];
     for p in claude_procs() {
-        let pos = p.args.iter().position(|a| a == "--resume" || a == "-r" || a == "--session-id");
-        if let Some(id) = pos.and_then(|i| p.args.get(i + 1)) {
-            if let Some(s) = sessions.iter().find(|s| &s.id == id) {
-                res.insert(s.path.clone(), p.pid);
-                continue;
+        let from_args = || {
+            let pos = p.args.iter().position(|a| a == "--resume" || a == "-r" || a == "--session-id");
+            pos.and_then(|i| p.args.get(i + 1)).cloned()
+        };
+        match registered_session(p.pid, p.start).or_else(from_args) {
+            Some(id) => {
+                if let Some(s) = sessions.iter().find(|s| s.id == id) {
+                    res.insert(s.path.clone(), p.pid);
+                }
             }
+            None => unknown.push(p),
         }
+    }
+    for p in unknown {
         let Some(cwd) = &p.cwd else { continue };
         let folder = encode(&cwd.to_string_lossy());
         let start = p.start;
@@ -537,3 +570,18 @@ pub fn kfmt(n: u64) -> String {
     }
 }
 
+#[cfg(test)]
+mod registry_tests {
+    use super::parse_registry;
+
+    #[test]
+    fn session_of_a_running_claude() {
+        let j = br#"{"pid":3262,"sessionId":"6477f390-f7cc","cwd":"/x","startedAt":1796402193758,"kind":"interactive"}"#;
+        assert_eq!(parse_registry(j, Some(1796402192)).as_deref(), Some("6477f390-f7cc"));
+        assert_eq!(parse_registry(j, None).as_deref(), Some("6477f390-f7cc"));
+        // left by an earlier process with this pid: older than the process
+        assert_eq!(parse_registry(j, Some(1796402193 + 3600)), None);
+        assert_eq!(parse_registry(br#"{"pid":1}"#, None), None);
+        assert_eq!(parse_registry(b"not json", None), None);
+    }
+}
