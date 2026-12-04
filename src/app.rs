@@ -51,6 +51,13 @@ struct Saved {
     session: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct UiState {
+    folded: [bool; 2],
+    tree_hidden: bool,
+}
+
 struct NewDlg {
     path: String,
     dirs: Vec<String>,
@@ -69,6 +76,7 @@ enum Act {
     Compact(usize),
     OpenDir(String),
     NewDlg(Option<String>),
+    ToggleTree,
 }
 
 pub struct App {
@@ -91,7 +99,7 @@ pub struct App {
     demo: bool,
     claude: String,
     term_font: f32,
-    folded: [bool; 2],
+    ui: UiState,
     icons: crate::icons::Icons,
 }
 
@@ -136,9 +144,12 @@ impl App {
             claude: claude.into(),
             term_font: 13.5,
             icons: crate::icons::Icons::new(),
-            folded: std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+            ui: std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
         };
         app.rescan();
+        if demo {
+            app.ui = UiState { tree_hidden: std::env::var("CSA_TREE").as_deref() == Ok("hidden"), ..Default::default() };
+        }
         if demo {
             app.demo_tabs(&cc.egui_ctx);
         } else if let Ok(b) = std::fs::read(state_file()) {
@@ -236,10 +247,17 @@ impl App {
     }
 
     fn toggle_fold(&mut self, k: usize) {
-        self.folded[k] = !self.folded[k];
+        self.ui.folded[k] = !self.ui.folded[k];
+        self.save_ui();
+    }
+
+    fn save_ui(&self) {
+        if self.demo {
+            return;
+        }
         let path = ui_file();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
-        let _ = std::fs::write(path, serde_json::to_vec(&self.folded).unwrap_or_default());
+        let _ = std::fs::write(path, serde_json::to_vec(&self.ui).unwrap_or_default());
     }
 
     fn toast(&mut self, msg: String, ctx: &egui::Context) {
@@ -330,6 +348,12 @@ impl App {
             }
             if i.consume_key(cs, Key::K) {
                 self.focus_search = true;
+                if self.ui.tree_hidden {
+                    acts.push(Act::ToggleTree);
+                }
+            }
+            if i.consume_key(cs, Key::B) {
+                acts.push(Act::ToggleTree);
             }
             if i.consume_key(cs, Key::J) {
                 let start = self.sel.map_or(0, |s| s + 1);
@@ -385,6 +409,10 @@ impl App {
                 }
                 Act::OpenDir(d) => {
                     let _ = std::process::Command::new("file-manager").arg(&d).spawn();
+                }
+                Act::ToggleTree => {
+                    self.ui.tree_hidden = !self.ui.tree_hidden;
+                    self.save_ui();
                 }
                 Act::NewDlg(dir) => {
                     let mut dirs: Vec<String> = vec![];
@@ -638,8 +666,12 @@ impl App {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(16.0), pal.fg_muted);
             resp.clicked()
         };
+        let b0 = Rect::from_center_size(pos2(hrect.right() - 84.0, hrect.center().y), vec2(28.0, 28.0));
         let b1 = Rect::from_center_size(pos2(hrect.right() - 52.0, hrect.center().y), vec2(28.0, 28.0));
         let b2 = Rect::from_center_size(pos2(hrect.right() - 20.0, hrect.center().y), vec2(28.0, 28.0));
+        if btn(ui, b0, "«", "Ẩn cây (Ctrl+Shift+B)") {
+            acts.push(Act::ToggleTree);
+        }
         if btn(ui, b1, "+", "Phiên mới (Ctrl+Shift+T)") {
             acts.push(Act::NewDlg(None));
         }
@@ -670,12 +702,12 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             let waiting = self.tabs.iter().filter(|t| t.state == State::Waiting).count();
             let badge = (waiting > 0).then(|| (format!("{waiting} chờ bạn"), pal.wait));
-            let (top, click) = self.section(ui, &format!("ĐANG MỞ · {}", self.tabs.len()), badge, self.folded[0]);
+            let (top, click) = self.section(ui, &format!("ĐANG MỞ · {}", self.tabs.len()), badge, self.ui.folded[0]);
             if click {
                 self.toggle_fold(0);
             }
             let mut mids = vec![];
-            let n = if self.folded[0] { 0 } else { self.tabs.len() };
+            let n = if self.ui.folded[0] { 0 } else { self.tabs.len() };
             for i in 0..n {
                 let (kind, title, sub, ctx, status, selected, sid, pid, cwd) = {
                     let cwd = self.tabs[i].cwd.clone();
@@ -744,11 +776,11 @@ impl App {
                 .cloned()
                 .collect();
             ui.add_space(6.0);
-            let (top, click) = self.section(ui, &format!("GẦN ĐÂY · {}", list.len()), None, self.folded[1]);
+            let (top, click) = self.section(ui, &format!("GẦN ĐÂY · {}", list.len()), None, self.ui.folded[1]);
             if click {
                 self.toggle_fold(1);
             }
-            let list: Vec<Info> = if self.folded[1] { vec![] } else { list };
+            let list: Vec<Info> = if self.ui.folded[1] { vec![] } else { list };
             let now = chrono::Utc::now().timestamp();
             let mut mids = vec![];
             for s in &list {
@@ -859,6 +891,70 @@ impl App {
         ui.add_space(6.0);
     }
 
+    /// Collapsed tree: a narrow rail with the open tabs' icons (status dot, selected bar), » to expand, + new.
+    fn rail(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let pal = self.pal;
+        let w = ui.available_width();
+        let (top, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click_and_drag());
+        if resp.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let b = Rect::from_center_size(top.center(), vec2(30.0, 28.0));
+        let br = ui.interact(b, egui::Id::unique("rail-expand"), Sense::click()).on_hover_text("Hiện cây (Ctrl+Shift+B)");
+        if br.hovered() {
+            ui.painter().rect_filled(b, 6.0, Color32::from_white_alpha(18));
+        }
+        ui.painter().text(b.center(), Align2::CENTER_CENTER, "»", FontId::proportional(17.0), pal.fg_muted);
+        if br.clicked() {
+            acts.push(Act::ToggleTree);
+        }
+        ui.add_space(6.0);
+        for i in 0..self.tabs.len() {
+            let (rect, r) = ui.allocate_exact_size(vec2(w, 50.0), Sense::click());
+            let selected = self.sel == Some(i);
+            let title = self.tab_title(&self.tabs[i]);
+            let cwd = self.tabs[i].cwd.clone();
+            let key = self.tabs[i].session.clone().unwrap_or_else(|| format!("tab-{}", self.tabs[i].id));
+            let icon = self.icons.for_session(&key, &cwd, &title);
+            let kind = self.kind(&cwd);
+            let cell = Rect::from_center_size(rect.center(), vec2(44.0, 44.0));
+            if selected {
+                ui.painter().rect_filled(cell, 8.0, alpha(pal.accent, 0.18));
+                ui.painter().rect_filled(Rect::from_min_size(pos2(rect.left(), cell.top() + 6.0), vec2(3.0, cell.height() - 12.0)), 2.0, pal.accent);
+            } else if r.hovered() {
+                ui.painter().rect_filled(cell, 8.0, Color32::from_white_alpha(12));
+            }
+            let ir = Rect::from_center_size(rect.center(), vec2(ICON, ICON));
+            match icon {
+                Some(uri) => egui::Image::new(uri).paint_at(ui, ir),
+                None => paint_icon(ui.painter(), ir, kind, false),
+            }
+            let dot = match self.tabs[i].state {
+                State::Running => Some(pal.run),
+                State::Waiting => Some(pal.wait),
+                State::Idle => None,
+            };
+            if let Some(c) = dot {
+                let at = ir.right_top() + vec2(-1.0, 1.0);
+                ui.painter().circle_filled(at, 5.5, pal.bg_side);
+                ui.painter().circle_filled(at, 4.0, c);
+            }
+            let tip = format!("{title}\n{} · Alt+{}", cs::tilde(&cwd), i + 1);
+            if r.on_hover_text(tip).clicked() {
+                acts.push(Act::Select(i));
+            }
+        }
+        let (rect, r) = ui.allocate_exact_size(vec2(w, 44.0), Sense::click());
+        let b = Rect::from_center_size(rect.center(), vec2(30.0, 28.0));
+        if r.hovered() {
+            ui.painter().rect_filled(b, 6.0, Color32::from_white_alpha(18));
+        }
+        ui.painter().text(b.center(), Align2::CENTER_CENTER, "+", FontId::proportional(18.0), pal.fg_muted);
+        if r.on_hover_text("Phiên mới (Ctrl+Shift+T)").clicked() {
+            acts.push(Act::NewDlg(None));
+        }
+    }
+
     fn status_bar(&self, ui: &mut egui::Ui) {
         let pal = self.pal;
         ui.horizontal_centered(|ui| {
@@ -870,7 +966,7 @@ impl App {
             if waiting > 0 {
                 ui.label(t(format!("{waiting} chờ bạn"), pal.wait));
             }
-            ui.label(t("Ctrl+Shift+K tìm · Ctrl+Shift+J tới phiên chờ · Ctrl+Shift+T phiên mới · Alt+1–9 chuyển tab".into(), pal.fg_dim));
+            ui.label(t("Ctrl+Shift+B ẩn/hiện cây · Ctrl+Shift+K tìm · Ctrl+Shift+J tới phiên chờ · Ctrl+Shift+T phiên mới · Alt+1–9 chuyển tab".into(), pal.fg_dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 ui.label(t(format!("{} phiên", self.sessions.len()), pal.fg_muted));
@@ -957,12 +1053,20 @@ impl eframe::App for App {
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(pal.bg_title).stroke(Stroke::new(1.0, pal.border)))
             .show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("tree")
-            .resizable(true)
-            .default_size(340.0)
-            .size_range(260.0..=560.0)
-            .frame(egui::Frame::new().fill(pal.bg_side))
-            .show(ui, |ui| self.tree(ui, &mut acts));
+        if self.ui.tree_hidden {
+            egui::Panel::left("rail")
+                .exact_size(56.0)
+                .resizable(false)
+                .frame(egui::Frame::new().fill(pal.bg_side))
+                .show(ui, |ui| self.rail(ui, &mut acts));
+        } else {
+            egui::Panel::left("tree")
+                .resizable(true)
+                .default_size(340.0)
+                .size_range(260.0..=560.0)
+                .frame(egui::Frame::new().fill(pal.bg_side))
+                .show(ui, |ui| self.tree(ui, &mut acts));
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.term_bg)).show(ui, |ui| {
             let font = theme::mono(self.term_font);
             let bold = theme::mono_bold(self.term_font);
