@@ -45,7 +45,10 @@ fn main() -> eframe::Result {
         .with_app_id("claude-sessions")
         .with_inner_size(size)
         .with_min_inner_size([760.0, 480.0])
-        .with_decorations(false);
+        .with_decorations(false)
+        .with_icon(std::sync::Arc::new(
+            eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon-512.png")).expect("embedded app icon"),
+        ));
     if shot.is_some() {
         viewport = viewport.with_active(false);
     }
