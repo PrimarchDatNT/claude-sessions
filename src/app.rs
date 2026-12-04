@@ -12,7 +12,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const ROW_H: f32 = 46.0;
+const ROW_H: f32 = 56.0;
+const ROW_GAP: f32 = 3.0;
 const LINE_X: f32 = 18.0; // vertical connector, under the section caret
 const ROW_X: f32 = 32.0; // icon column
 const ICON: f32 = 30.0;
@@ -90,10 +91,15 @@ pub struct App {
     demo: bool,
     claude: String,
     term_font: f32,
+    folded: [bool; 2],
 }
 
 fn home() -> String {
     std::env::var("HOME").unwrap_or_default()
+}
+
+fn ui_file() -> PathBuf {
+    PathBuf::from(home()).join(".local/state/claude-sessions/ui.json")
 }
 
 fn state_file() -> PathBuf {
@@ -127,6 +133,7 @@ impl App {
             demo,
             claude: claude.into(),
             term_font: 13.5,
+            folded: std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
         };
         app.rescan();
         if demo {
@@ -223,6 +230,13 @@ impl App {
         self.tabs.remove(i); // drop → SIGHUP to the shell and claude
         self.sel = if self.tabs.is_empty() { None } else { Some(i.min(self.tabs.len() - 1)) };
         self.save_tabs();
+    }
+
+    fn toggle_fold(&mut self, k: usize) {
+        self.folded[k] = !self.folded[k];
+        let path = ui_file();
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let _ = std::fs::write(path, serde_json::to_vec(&self.folded).unwrap_or_default());
     }
 
     fn toast(&mut self, msg: String, ctx: &egui::Context) {
@@ -420,6 +434,17 @@ fn elided(ui: &egui::Ui, text: &str, font: FontId, color: Color32, max_w: f32) -
     ui.fonts_mut(|f| f.layout_job(job))
 }
 
+/// "claude-opus-5-5" → "Opus 5.5", "claude-sonnet-5-20261101" → "Sonnet 5"
+fn model_name(id: &str) -> String {
+    let parts: Vec<&str> = id.trim_start_matches("claude-").split('-').collect();
+    let name: Vec<String> = parts.iter().take_while(|p| !p.chars().all(|c| c.is_ascii_digit())).map(|w| {
+        let mut c = w.chars();
+        c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    }).collect();
+    let ver: Vec<&str> = parts.iter().skip(name.len()).filter(|p| p.len() <= 2 && p.chars().all(|c| c.is_ascii_digit())).copied().collect();
+    format!("{} {}", name.join(" "), ver.join(".")).trim().to_string()
+}
+
 fn kind_color(k: Kind) -> Color32 {
     match k {
         Kind::Rust => theme::hex(0xe0896b),
@@ -475,9 +500,11 @@ struct RowData<'a> {
     kind: Kind,
     title: &'a str,
     sub: String,
-    ctx: u64,
-    right: String,
-    status: Option<(&'a str, Color32)>,
+    /// line 1, right: status ("Đang chạy", with a dot) or the time for recent sessions
+    top_right: Option<(String, Color32, bool)>,
+    /// line 2, right: context size when worth showing
+    ctx: Option<u64>,
+    /// shown on hover only (Alt+N)
     chip: Option<String>,
     selected: bool,
     dim: bool,
@@ -487,64 +514,79 @@ impl App {
     fn row(&self, ui: &mut egui::Ui, d: &RowData) -> (egui::Response, f32) {
         let pal = &self.pal;
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+        ui.add_space(ROW_GAP);
         let p = ui.painter();
+        let bg = Rect::from_min_max(pos2(rect.left() + ROW_X - 7.0, rect.top() + 2.0), pos2(rect.right() - 8.0, rect.bottom() - 2.0));
         if d.selected {
-            p.rect_filled(rect, 0.0, alpha(pal.accent, 0.20));
-            p.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 0.0, pal.accent);
+            p.rect_filled(bg, 8.0, alpha(pal.accent, 0.16));
+            p.rect_stroke(bg, 8.0, Stroke::new(1.0, alpha(pal.accent, 0.65)), egui::StrokeKind::Inside);
         } else if resp.hovered() {
-            p.rect_filled(rect, 0.0, Color32::from_white_alpha(12));
+            p.rect_filled(bg, 8.0, Color32::from_white_alpha(10));
         }
         let mid = rect.center().y;
-        let icon = Rect::from_center_size(pos2(rect.left() + ROW_X + ICON / 2.0, mid), vec2(ICON, ICON));
-        paint_icon(p, icon, d.kind, d.dim);
-        let x = icon.right() + 10.0;
-        let right_edge = rect.right() - 10.0;
-        // line 1: title · ctx · chip
+        let icon = Rect::from_center_size(pos2(rect.left() + ROW_X + ICON / 2.0 + 2.0, mid), vec2(ICON, ICON));
+        paint_icon(p, icon, d.kind, d.dim && !d.selected);
+        let x = icon.right() + 12.0;
+        let right_edge = bg.right() - 10.0;
+        let (y1, y2) = (mid - 18.0, mid + 3.0);
+        // line 1: title … status / time (chip on hover)
         let mut rx = right_edge;
-        if let Some(chip) = &d.chip {
-            let g = elided(ui, chip, FontId::proportional(10.5), pal.fg_dim, 80.0);
-            let r = Rect::from_min_size(pos2(rx - g.size().x - 8.0, mid - 17.0), vec2(g.size().x + 8.0, 15.0));
+        if let Some((t, col, dot)) = &d.top_right {
+            let g = elided(ui, t, FontId::proportional(12.0), *col, 110.0);
+            p.galley(pos2(rx - g.size().x, y1 + 1.0), g.clone(), *col);
+            rx -= g.size().x;
+            if *dot {
+                p.circle_filled(pos2(rx - 7.0, y1 + 1.0 + g.size().y / 2.0), 3.5, *col);
+                rx -= 12.0;
+            }
+            rx -= 10.0;
+        }
+        if let (Some(chip), true) = (&d.chip, resp.hovered()) {
+            let g = elided(ui, chip, FontId::proportional(10.5), pal.fg_dim, 60.0);
+            let r = Rect::from_min_size(pos2(rx - g.size().x - 8.0, y1 + 1.0), vec2(g.size().x + 8.0, 16.0));
             p.rect_stroke(r, 3.0, Stroke::new(1.0, pal.border_input), egui::StrokeKind::Inside);
-            p.galley(r.min + vec2(4.0, (15.0 - g.size().y) / 2.0), g, pal.fg_dim);
-            rx = r.left() - 6.0;
+            p.galley(r.min + vec2(4.0, (16.0 - g.size().y) / 2.0), g, pal.fg_dim);
+            rx = r.left() - 8.0;
         }
-        let ctx_txt = if d.ctx > 0 { format!("{}k", (d.ctx + 500) / 1000) } else { String::new() };
-        let cg = elided(ui, &ctx_txt, FontId::proportional(12.0), pal.ctx_color(d.ctx), 60.0);
-        p.galley(pos2(rx - cg.size().x, mid - 17.0), cg.clone(), pal.ctx_color(d.ctx));
-        rx -= cg.size().x + 8.0;
-        let tcol = if d.dim { pal.fg } else { pal.fg_strong };
-        let tg = elided(ui, d.title, FontId::proportional(13.5), tcol, rx - x);
-        p.galley(pos2(x, mid - 18.0), tg, tcol);
-        // line 2: dir · branch · status / time
+        let tcol = if d.dim && !d.selected { pal.fg } else { pal.fg_strong };
+        let tg = elided(ui, d.title, FontId::proportional(14.0), tcol, rx - x);
+        p.galley(pos2(x, y1), tg, tcol);
+        // line 2: dir · branch … ctx
         let mut rx2 = right_edge;
-        if let Some((label, col)) = d.status {
-            let g = elided(ui, label, FontId::proportional(11.5), col, 90.0);
-            p.galley(pos2(rx2 - g.size().x, mid + 2.0), g.clone(), col);
-            p.circle_filled(pos2(rx2 - g.size().x - 7.0, mid + 2.0 + g.size().y / 2.0), 3.5, col);
-            rx2 -= g.size().x + 16.0;
-        } else if !d.right.is_empty() {
-            let g = elided(ui, &d.right, FontId::proportional(11.5), pal.fg_dim, 90.0);
-            p.galley(pos2(rx2 - g.size().x, mid + 2.0), g.clone(), pal.fg_dim);
-            rx2 -= g.size().x + 8.0;
+        if let Some(c) = d.ctx {
+            let col = pal.ctx_color(c);
+            let g = elided(ui, &format!("{}k", (c + 500) / 1000), FontId::proportional(12.0), col, 60.0);
+            p.galley(pos2(rx2 - g.size().x, y2 + 1.0), g.clone(), col);
+            rx2 -= g.size().x + 10.0;
         }
-        let sg = elided(ui, &d.sub, FontId::proportional(11.5), pal.fg_muted, rx2 - x);
-        p.galley(pos2(x, mid + 2.0), sg, pal.fg_muted);
+        let sg = elided(ui, &d.sub, FontId::proportional(12.0), pal.fg_dim, rx2 - x);
+        p.galley(pos2(x, y2 + 1.0), sg, pal.fg_dim);
         (resp, mid)
     }
 
-    fn section(&self, ui: &mut egui::Ui, label: &str, badge: Option<(String, Color32)>) -> f32 {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    /// Section header; clicking it folds the section. Returns (bottom y, clicked).
+    fn section(&self, ui: &mut egui::Ui, label: &str, badge: Option<(String, Color32)>, folded: bool) -> (f32, bool) {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
         let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(rect.shrink2(vec2(6.0, 2.0)), 6.0, Color32::from_white_alpha(8));
+        }
         let c = pos2(rect.left() + LINE_X, rect.center().y);
-        p.add(egui::Shape::convex_polygon(vec![c + vec2(-4.0, -2.5), c + vec2(4.0, -2.5), c + vec2(0.0, 2.5)], self.pal.header, Stroke::NONE));
-        p.text(pos2(rect.left() + LINE_X + 10.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.0), self.pal.header);
+        let tri = if folded {
+            vec![c + vec2(-2.5, -4.0), c + vec2(-2.5, 4.0), c + vec2(2.5, 0.0)]
+        } else {
+            vec![c + vec2(-4.0, -2.5), c + vec2(4.0, -2.5), c + vec2(0.0, 2.5)]
+        };
+        p.add(egui::Shape::convex_polygon(tri, self.pal.header, Stroke::NONE));
+        p.text(pos2(rect.left() + LINE_X + 12.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.5), self.pal.header);
         if let Some((t, col)) = badge {
             let g = elided(ui, &t, FontId::proportional(11.0), col, 120.0);
             let r = Rect::from_min_size(pos2(rect.right() - g.size().x - 22.0, rect.center().y - 9.0), vec2(g.size().x + 14.0, 18.0));
             p.rect_filled(r, 9.0, alpha(col, 0.16));
             p.galley(r.min + vec2(7.0, (18.0 - g.size().y) / 2.0), g, col);
         }
-        rect.bottom()
+        ui.add_space(2.0);
+        (rect.bottom() - 6.0, resp.clicked())
     }
 
     fn connectors(&self, ui: &egui::Ui, top: f32, mids: &[(f32, Color32)]) {
@@ -615,9 +657,12 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             let waiting = self.tabs.iter().filter(|t| t.state == State::Waiting).count();
             let badge = (waiting > 0).then(|| (format!("{waiting} chờ bạn"), pal.wait));
-            let top = self.section(ui, &format!("ĐANG MỞ · {}", self.tabs.len()), badge);
+            let (top, click) = self.section(ui, &format!("ĐANG MỞ · {}", self.tabs.len()), badge, self.folded[0]);
+            if click {
+                self.toggle_fold(0);
+            }
             let mut mids = vec![];
-            let n = self.tabs.len();
+            let n = if self.folded[0] { 0 } else { self.tabs.len() };
             for i in 0..n {
                 let (kind, title, sub, ctx, status, selected, sid, pid, cwd) = {
                     let cwd = self.tabs[i].cwd.clone();
@@ -625,17 +670,16 @@ impl App {
                     let t = &self.tabs[i];
                     let info = self.info(&t.session);
                     let branch = info.and_then(|s| s.branch.clone()).map(|b| format!(" · {b}")).unwrap_or_default();
-                    let status = match (t.state, t.attention) {
-                        (State::Running, _) => ("Đang chạy", pal.run),
-                        (State::Waiting, true) => ("Chờ bạn", pal.wait),
-                        (State::Waiting, false) => ("Chờ bạn", pal.wait.gamma_multiply(0.8)),
-                        (State::Idle, _) => ("Rảnh", pal.fg_dim),
+                    let status = match t.state {
+                        State::Running => Some(("Đang chạy".to_string(), pal.run, true)),
+                        State::Waiting => Some(("Chờ bạn".to_string(), pal.wait, true)),
+                        State::Idle => None, // nothing to say: less text
                     };
-                    (kind, self.tab_title(t), format!("{}{branch}", cs::tilde(&cwd)), info.map_or(0, |s| s.ctx), status,
+                    (kind, self.tab_title(t), format!("{}{branch}", cs::tilde(&cwd)), info.map(|s| s.ctx).filter(|c| *c > 0), status,
                      self.sel == Some(i), t.session.clone(), t.term.pid, cwd)
                 };
                 let chip = (i < 9).then(|| format!("Alt {}", i + 1));
-                let d = RowData { kind, title: &title, sub, ctx, right: String::new(), status: Some(status), chip, selected, dim: false };
+                let d = RowData { kind, title: &title, sub, top_right: status, ctx, chip, selected, dim: false };
                 let (resp, mid) = self.row(ui, &d);
                 let blink = self.tabs[i].attention && (ui.input(|i| i.time) * 2.0) as i64 % 2 == 0;
                 let stub = if selected { pal.accent } else if self.tabs[i].state == State::Waiting && (blink || !self.tabs[i].attention) { pal.wait } else { pal.guide };
@@ -684,7 +728,12 @@ impl App {
                 .take(200)
                 .cloned()
                 .collect();
-            let top = self.section(ui, &format!("GẦN ĐÂY · {}", list.len()), None);
+            ui.add_space(6.0);
+            let (top, click) = self.section(ui, &format!("GẦN ĐÂY · {}", list.len()), None, self.folded[1]);
+            if click {
+                self.toggle_fold(1);
+            }
+            let list: Vec<Info> = if self.folded[1] { vec![] } else { list };
             let now = chrono::Utc::now().timestamp();
             let mut mids = vec![];
             for s in &list {
@@ -692,9 +741,15 @@ impl App {
                 let kind = self.kind(&cwd);
                 let branch = s.branch.clone().map(|b| format!(" · {b}")).unwrap_or_default();
                 let elsewhere = self.elsewhere.contains_key(&s.path);
-                let right = if elsewhere { "● đang mở".to_string() } else { cs::ago(&s.last_ts, now) };
+                let top_right = if elsewhere {
+                    Some(("đang mở".to_string(), pal.run, true))
+                } else {
+                    Some((cs::ago(&s.last_ts, now), pal.fg_dim, false))
+                };
                 let title = cs::title(s);
-                let d = RowData { kind, title: &title, sub: format!("{}{branch}", cs::tilde(&cwd)), ctx: s.ctx, right, status: None, chip: None, selected: false, dim: true };
+                // context only when it matters (≥200k): less text in the list
+                let ctx = Some(s.ctx).filter(|c| *c >= 200_000);
+                let d = RowData { kind, title: &title, sub: format!("{}{branch}", cs::tilde(&cwd)), top_right, ctx, chip: None, selected: false, dim: true };
                 let (resp, mid) = self.row(ui, &d);
                 mids.push((mid, pal.guide));
                 let resp = resp.on_hover_text(s.last_prompt.clone().unwrap_or_default());
@@ -725,41 +780,44 @@ impl App {
     fn details(&self, ui: &mut egui::Ui, i: usize, sid: Option<String>, pid: u32, cwd: &str, acts: &mut Vec<Act>) {
         let pal = self.pal;
         let info = self.info(&sid);
-        let left = ui.max_rect().left() + ROW_X;
-        let width = ui.max_rect().right() - 12.0 - left;
+        // aligned with the selected row's rounded box
+        let left = ui.max_rect().left() + ROW_X - 7.0;
+        let width = ui.max_rect().right() - 8.0 - left;
         let frame = egui::Frame::new()
             .fill(pal.bg_main)
             .corner_radius(egui::CornerRadius { nw: 0, ne: 6, sw: 0, se: 6 })
             .stroke(Stroke::NONE)
-            .inner_margin(egui::Margin { left: 10, right: 10, top: 8, bottom: 10 });
+            .inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 12 });
         ui.add_space(2.0);
         let r = ui
             .horizontal(|ui| {
-                ui.add_space(ROW_X);
+                ui.add_space(ROW_X - 7.0);
                 ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                     frame.show(ui, |ui| {
                         ui.set_width(width - 20.0);
-                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.spacing_mut().item_spacing.y = 8.0;
                         let small = |t: String, c: Color32| egui::Label::new(egui::RichText::new(t).size(11.5).color(c)).truncate();
                         if let Some(s) = info {
-                            let model = s.model.as_deref().unwrap_or("?").trim_start_matches("claude-").to_string();
-                            ui.add(small(format!("{model} · {} prompt · từ {} · {:.1} MB", s.prompts, cs::local(&s.first_ts), s.size as f64 / 1e6), pal.fg_muted));
-                            // context bar
-                            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
+                            let model = model_name(s.model.as_deref().unwrap_or("?"));
+                            ui.add(small(format!("{model} · {} prompt · {:.1} MB", s.prompts, s.size as f64 / 1e6), pal.fg_muted));
+                            // context bar; id, pid and the hint live in its tooltip
+                            let (bar, bar_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
                             let col = pal.ctx_color(s.ctx);
-                            let track = Rect::from_min_size(pos2(bar.left(), bar.center().y - 2.5), vec2(bar.width() - 70.0, 5.0));
+                            let track = Rect::from_min_size(pos2(bar.left(), bar.center().y - 3.0), vec2(bar.width() - 74.0, 6.0));
                             ui.painter().rect_filled(track, 3.0, pal.border);
                             let frac = (s.ctx as f32 / 1_000_000.0).clamp(0.0, 1.0);
-                            ui.painter().rect_filled(Rect::from_min_size(track.min, vec2(track.width() * frac, 5.0)), 3.0, col);
-                            ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, format!("{}k / 1M", (s.ctx + 500) / 1000), FontId::proportional(11.5), col);
+                            ui.painter().rect_filled(Rect::from_min_size(track.min, vec2(track.width() * frac, 6.0)), 3.0, col);
+                            ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, format!("{}k / 1M", (s.ctx + 500) / 1000), FontId::proportional(12.0), col);
                             let now = chrono::Utc::now().timestamp();
-                            ui.add(small(format!("{} · pid {pid} · hoạt động {} trước", &s.id[..8.min(s.id.len())], cs::ago(&s.last_ts, now)), pal.fg_dim));
+                            let mut tip = format!("Context lượt cuối: {}k token\nSession {} · pid {pid}\nBắt đầu {} · hoạt động {} trước", (s.ctx + 500) / 1000, s.id, cs::local(&s.first_ts), cs::ago(&s.last_ts, now));
                             if s.ctx >= 400_000 {
-                                ui.add(small("Mỗi lượt gửi lại cả context: /compact hoặc mở phiên mới cho rẻ".into(), pal.danger));
+                                tip.push_str("\nMỗi lượt gửi lại cả context: /compact hoặc mở phiên mới cho rẻ");
                             }
+                            bar_resp.on_hover_text(tip);
                         } else {
-                            ui.add(small(format!("phiên mới · pid {pid} · {}", cs::tilde(cwd)), pal.fg_muted));
+                            ui.add(small(format!("phiên mới · {}", cs::tilde(cwd)), pal.fg_muted));
                         }
+                        ui.add_space(2.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let b = |t: &str| egui::Button::new(egui::RichText::new(t).size(12.0)).min_size(vec2(0.0, 24.0));
@@ -956,5 +1014,15 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn model_names() {
+        assert_eq!(super::model_name("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(super::model_name("claude-sonnet-5-20261101"), "Sonnet 5");
+        assert_eq!(super::model_name("claude-haiku-5-5"), "Haiku 5.5");
     }
 }
