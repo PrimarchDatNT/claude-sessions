@@ -248,10 +248,10 @@ pub fn cache_path() -> PathBuf {
 
 pub fn load_sessions() -> Vec<Info> {
     let root = home().join(".claude/projects");
-    let mut cache: Cache = fs::read(cache_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    if cache.version != CACHE_VERSION {
-        cache = Cache { version: CACHE_VERSION, ..Default::default() };
-    }
+    let loaded: Option<Cache> = fs::read(cache_path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    // written back only when something changed: the app rescans every few seconds
+    let mut dirty = !matches!(&loaded, Some(c) if c.version == CACHE_VERSION);
+    let mut cache = loaded.filter(|c| c.version == CACHE_VERSION).unwrap_or_else(|| Cache { version: CACHE_VERSION, ..Default::default() });
     let mut out = Vec::new();
     let mut fresh = HashMap::new();
     let Ok(dirs) = fs::read_dir(&root) else { return out };
@@ -280,6 +280,7 @@ pub fn load_sessions() -> Vec<Info> {
                 let _ = scan(&p, &mut info);
                 info.size = size;
                 info.mtime = mtime;
+                dirty = true;
             }
             fresh.insert(key, info.clone());
             if info.sdk != Some(true) && (info.first_prompt.is_some() || info.last_prompt.is_some()) && info.cwd.is_some() {
@@ -287,14 +288,17 @@ pub fn load_sessions() -> Vec<Info> {
             }
         }
     }
-    let c = Cache { version: CACHE_VERSION, files: fresh };
-    if let Some(dir) = cache_path().parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    if let Ok(b) = serde_json::to_vec(&c) {
-        let tmp = cache_path().with_extension("tmp");
-        if fs::write(&tmp, b).is_ok() {
-            let _ = fs::rename(tmp, cache_path());
+    // what is left in the old cache are files that are gone
+    if dirty || !cache.files.is_empty() {
+        let c = Cache { version: CACHE_VERSION, files: fresh };
+        if let Some(dir) = cache_path().parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        if let Ok(b) = serde_json::to_vec(&c) {
+            let tmp = cache_path().with_extension("tmp");
+            if fs::write(&tmp, b).is_ok() {
+                let _ = fs::rename(tmp, cache_path());
+            }
         }
     }
     // the same session can show up twice when one project folder is a symlink of another:

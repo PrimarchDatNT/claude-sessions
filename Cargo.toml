@@ -17,12 +17,20 @@ toml = "0.9"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 wl-clipboard-rs = "0.9"
+# the tab count on the taskbar icon (D-Bus); already in the tree through accesskit
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # already in the tree through egui-winit; text only
 arboard = { version = "3.7", default-features = false }
 # the window eframe made, for Option as Alt (WindowExtMacOS::set_option_as_alt); the version eframe uses
 winit = { version = "0.30", default-features = false }
+# the app's own notifications (a click brings you to the tab) and its Dock badge; the objc2 eframe uses
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSBundle", "NSDictionary", "NSError", "NSObject", "NSThread"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotification", "UNNotificationTrigger"] }
 
 [workspace]
 members = [".", "cs"]

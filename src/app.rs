@@ -99,6 +99,11 @@ pub struct App {
     sessions: Vec<Info>,
     elsewhere: HashMap<String, u32>,
     last_scan: f64,
+    /// a rescan running on its own thread (reading every session file and the process table can take a
+    /// while, e.g. after a cold start): its sessions and the claudes running them
+    scanning: Option<std::sync::mpsc::Receiver<(Vec<Info>, HashMap<String, u32>)>>,
+    /// the count on the app's icon: tabs that finished or need you while you weren't looking
+    badge: usize,
     tabs: Vec<Tab>,
     sel: Option<usize>,
     next_id: u64,
@@ -240,6 +245,8 @@ impl App {
             sessions: vec![],
             elsewhere: HashMap::new(),
             last_scan: -100.0,
+            scanning: None,
+            badge: 0,
             tabs: vec![],
             sel: None,
             next_id: 1,
@@ -271,6 +278,9 @@ impl App {
         }
         #[cfg(target_os = "macos")]
         quit_guard::install(&cc.egui_ctx);
+        if !demo && std::env::var_os("CSA_OPEN").is_none() {
+            crate::notify::init(&cc.egui_ctx);
+        }
         if demo {
             app.demo_tabs(&cc.egui_ctx);
             if let (Ok(q), Some(t)) = (std::env::var("CSA_PICK"), app.tabs.first()) {
@@ -300,13 +310,30 @@ impl App {
         app
     }
 
+    /// at startup, so the first frame already has the list
     fn rescan(&mut self) {
-        self.sessions = cs::load_sessions();
+        let sessions = cs::load_sessions();
+        let running = cs::running(&sessions);
+        self.apply_scan(sessions, running);
+    }
+
+    /// later rescans run off the UI thread; the result arrives in logic()
+    fn rescan_in_background(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let sessions = cs::load_sessions();
+            let running = cs::running(&sessions);
+            let _ = tx.send((sessions, running));
+            ctx.request_repaint();
+        });
+        self.scanning = Some(rx);
+    }
+
+    fn apply_scan(&mut self, sessions: Vec<Info>, running: HashMap<String, u32>) {
+        self.sessions = sessions;
         let open: Vec<&str> = self.tabs.iter().filter_map(|t| t.session.as_deref()).collect();
-        self.elsewhere = cs::running(&self.sessions)
-            .into_iter()
-            .filter(|(path, _)| !open.iter().any(|id| path.contains(id)))
-            .collect();
+        self.elsewhere = running.into_iter().filter(|(path, _)| !open.iter().any(|id| path.contains(id))).collect();
     }
 
     fn info(&self, session: &Option<String>) -> Option<&Info> {
@@ -418,27 +445,6 @@ impl App {
         self.toast = Some((msg, ctx.input(|i| i.time)));
     }
 
-    fn notify(&self, title: &str, body: &str) {
-        if self.demo {
-            return;
-        }
-        let mut cmd = if MAC {
-            // title and body as arguments, never inside the script text
-            let mut c = std::process::Command::new("osascript");
-            c.args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body]);
-            c
-        } else {
-            let mut c = std::process::Command::new("notify-send");
-            c.args(["-a", "Claude Sessions", "-i", "utilities-terminal", "--", title, body]);
-            c
-        };
-        let _ = cmd
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-
     fn tab_title(&self, t: &Tab) -> String {
         if let Some(d) = &t.demo_title {
             return d.clone();
@@ -522,10 +528,14 @@ impl App {
             self.save_tabs();
             if let Some(body) = alert {
                 // one desktop notification per turn, only when you can't see that tab
-                if !visible && !self.tabs[i].notified {
+                if !visible && !self.tabs[i].notified && !self.demo {
                     self.tabs[i].notified = true;
                     let title = self.tab_title(&self.tabs[i]);
-                    self.notify(&title, &body);
+                    crate::notify::send(self.tabs[i].id, &title, &body);
+                    if !focused {
+                        // the Dock icon bounces once (macOS); the taskbar entry asks for attention (Linux)
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+                    }
                 }
             }
         }
@@ -1027,7 +1037,7 @@ impl App {
                     let branch = info.and_then(|s| s.branch.clone()).map(|b| format!(" · {b}")).unwrap_or_default();
                     let status = match t.state {
                         State::Running => Some(("Running".to_string(), pal.run, Tag::Pill)),
-                        State::Waiting => Some(("Waiting".to_string(), pal.wait, Tag::Dot)),
+                        State::Waiting => Some(("Waiting".to_string(), pal.wait, Tag::Pill)),
                         State::Idle => None, // nothing to say: less text
                     };
                     (kind, self.tab_title(t), format!("{}{branch}", cs::tilde(&cwd)), info.map(|s| s.ctx).filter(|c| *c > 0), status,
@@ -1518,9 +1528,20 @@ impl eframe::App for App {
     /// Times from the wall clock: egui's input time stands still while the window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = self.clock.elapsed().as_secs_f64();
-        if now - self.last_scan > 3.0 {
+        if let Some(rx) = &self.scanning {
+            match rx.try_recv() {
+                Ok((sessions, running)) => {
+                    self.scanning = None;
+                    self.apply_scan(sessions, running);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scanning = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // one at a time; a rescan asked for meanwhile (last_scan reset) starts when this one is in
+        if self.scanning.is_none() && now - self.last_scan > 3.0 {
             self.last_scan = now;
-            self.rescan();
+            self.rescan_in_background(ctx);
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         // every tab's terminal events (a background tab's exit or the replies its shell waits for), and only
@@ -1531,6 +1552,16 @@ impl eframe::App for App {
             t.term.set_shown(window_shown && self.sel == Some(i));
         }
         self.hook_events(ctx);
+        // a click on a tab's notification: that tab, in front
+        for id in crate::notify::take_clicked() {
+            if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                self.sel = Some(i);
+                self.tabs[i].attention = false;
+                self.refocus_terminal();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         self.close_untrusted(ctx);
         // tabs whose shell exited (`exit`, or the terminal died) go away
         let before = self.tabs.len();
@@ -1538,6 +1569,11 @@ impl eframe::App for App {
         if self.tabs.len() != before {
             self.sel = if self.tabs.is_empty() { None } else { Some(self.sel.unwrap_or(0).min(self.tabs.len() - 1)) };
             self.save_tabs();
+        }
+        let badge = if self.demo { 0 } else { self.tabs.iter().filter(|t| t.attention).count() };
+        if badge != self.badge {
+            self.badge = badge;
+            crate::notify::set_badge(badge);
         }
         // quitting while Claude works in a tab stops it mid-turn: ask first. A window close (close button, Alt+F4)
         // is cancelled here; ⌘Q, the Dock's Quit and logout by quit_guard (macOS). The dialog is drawn in ui().

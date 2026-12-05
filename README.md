@@ -30,7 +30,10 @@ Same app, with these differences (Rust 1.85+, `brew install librsvg` for the ico
   ⌘←/→ line start/end, ⌘⌫ delete to line start. Ctrl+Shift shortcuts keep working.
 - ⌥ as Meta (ESC + key: ⌥B/⌥F by word, ⌥D, ⌥.): the ⌥ named by Ghostty's `macos-option-as-alt` (left, right, true =
   both, false = none), the left one when it isn't set; the other ⌥ still types ∫ ƒ é….
-- Native traffic lights over the tree header (no title bar); notifications through `osascript`; "Folder" / "Show in Finder" opens Finder.
+- Native traffic lights over the tree header (no title bar); "Folder" / "Show in Finder" opens Finder.
+- Notifications are the app's own (macOS asks once to allow them): a click brings you to that tab. The Dock icon
+  bounces once and carries the number of tabs waiting for you. Run outside the .app (no bundle), they go through
+  `osascript` and a click doesn't reach the app.
 - Hook events in ~/Library/Caches/claude-sessions/events.jsonl; claude processes found through libproc (no /proc).
 - `cs` opens sessions in a new Ghostty window (its own instance, `open -na`), or Terminal.app without Ghostty or with
   `CS_TERMINAL=terminal`.
@@ -46,7 +49,7 @@ Claude Code sessions as vertical tabs, each tab a terminal. egui/eframe 0.37 wit
 (~/Desktop/DE/file-manager: palette, style), Google Sans Medium for the UI, the Konsole profile's RobotoMono Nerd
 Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for the terminal itself.
 
-- Tree: OPEN (open terminals: status Running as a green pill / ● Waiting / nothing when idle, ctx, Alt+N) and RECENT (every other session,
+- Tree: OPEN (open terminals: status Running as a green pill / Waiting as a yellow one / nothing when idle, ctx, Alt+N) and RECENT (every other session,
   from the `cs` index; ● = open in a claude outside the app). Flutter-style connector lines. The selected tab shows its
   details inline: model, prompts, start, size, ctx bar, id/pid, buttons /compact · New session · Folder · Close.
 - A tab runs `fish -C "cl --resume ID"` in the session's dir (`cl` = claude --dangerously-skip-permissions);
@@ -54,7 +57,10 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
 - Status from Claude Code hooks: `claude-sessions install-hooks` registers `claude-sessions hook` for UserPromptSubmit,
   Stop, Notification, SessionStart, SessionEnd. The hook only acts in this app's tabs (env CLAUDE_SESSIONS_TAB), writes a
   line to $XDG_RUNTIME_DIR/claude-sessions/events.jsonl, prints nothing. Desktop notification (notify-send) once per
-  turn when a tab you can't see finishes or needs permission; the tab's stub blinks.
+  turn when a tab you can't see finishes or needs permission; the tab's stub blinks. Clicking the notification brings
+  you to that tab; the taskbar entry asks for attention and shows how many tabs wait for you (the Unity launcher count,
+  which KDE's task manager and Dash to Dock read).
+- The session list is rescanned every 3 s on a thread of its own; the `cs` index is written only when a file changed.
 - Open tabs are saved to ~/.local/state/claude-sessions/tabs.json and reopened on start.
 - Files dropped on the terminal are pasted as quoted paths; "Folder" / right-click opens the dir in `file-manager`.
 - Keys: Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Shift+K search · Ctrl+Shift+J next waiting tab · Alt+1–9 tab ·

@@ -8,6 +8,7 @@
 mod app;
 mod hooks;
 mod icons;
+mod notify;
 mod term;
 mod theme;
 
