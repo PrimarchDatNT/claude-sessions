@@ -108,6 +108,12 @@ pub struct App {
     kinds: HashMap<String, Kind>,
     new_dlg: Option<NewDlg>,
     confirm: Option<String>,
+    /// "Quit?" asked: the window was closed (or ⌘Q) while Claude was working in a tab
+    quit_ask: bool,
+    /// the user said quit: the next close goes through
+    allow_quit: bool,
+    /// "Close this terminal?" asked for this tab id: Claude is working in it
+    close_ask: Option<u64>,
     toast: Option<(String, f64)>,
     shot: Option<Shot>,
     demo: bool,
@@ -243,6 +249,9 @@ impl App {
             kinds: HashMap::new(),
             new_dlg: None,
             confirm: None,
+            quit_ask: false,
+            allow_quit: false,
+            close_ask: None,
             toast: None,
             shot: shot.map(|path| Shot { path, frame: 0, requested: false }),
             demo,
@@ -260,11 +269,19 @@ impl App {
         if demo {
             app.ui = UiState { tree_hidden: std::env::var("CSA_TREE").as_deref() == Ok("hidden"), ..Default::default() };
         }
+        #[cfg(target_os = "macos")]
+        quit_guard::install(&cc.egui_ctx);
         if demo {
             app.demo_tabs(&cc.egui_ctx);
             if let (Ok(q), Some(t)) = (std::env::var("CSA_PICK"), app.tabs.first()) {
                 let title = app.tab_title(t);
                 app.icon_pick = Some(IconPick { key: "demo".into(), title, cwd: t.cwd.clone(), query: q });
+            }
+            // screenshots of the confirmations: CSA_ASK=quit or close (the first tab)
+            match std::env::var("CSA_ASK").as_deref() {
+                Ok("quit") => app.quit_ask = true,
+                Ok("close") => app.close_ask = app.tabs.first().map(|t| t.id),
+                _ => {}
             }
         } else if let Some((dir, id)) = std::env::var("CSA_OPEN").ok().as_deref().and_then(|v| v.split_once('|')) {
             // testing aid: open just this session (DIR|ID; empty ID = new session), tabs.json untouched
@@ -361,6 +378,16 @@ impl App {
                 self.save_tabs();
             }
             Err(e) => self.toast(format!("couldn't open a terminal: {e}"), ctx),
+        }
+    }
+
+    /// Close a tab, asking first when Claude is working in it (closing stops it mid-turn)
+    fn request_close(&mut self, i: usize) {
+        let Some(t) = self.tabs.get(i) else { return };
+        if t.state == State::Running && !self.demo {
+            self.close_ask = Some(t.id);
+        } else {
+            self.close(i);
         }
     }
 
@@ -574,7 +601,7 @@ impl App {
                         self.tabs[i].term.focus_next = true;
                     }
                 }
-                Act::Close(i) => self.close(i),
+                Act::Close(i) => self.request_close(i),
                 Act::Compact(i) => {
                     if let Some(t) = self.tabs.get_mut(i) {
                         t.term.paste("/compact");
@@ -642,6 +669,85 @@ fn elided(ui: &egui::Ui, text: &str, font: FontId, color: Color32, max_w: f32) -
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');
     ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// A confirmation: title, body, a muted hint, then Cancel and the action (focused, so Enter confirms).
+/// Some(true) = confirmed, Some(false) = cancelled (Cancel, Esc, a click outside), None = still open.
+fn confirm(ctx: &egui::Context, pal: &Palette, id: &str, title: &str, body: &str, hint: &str, action: &str) -> Option<bool> {
+    let mut answer = None;
+    let resp = egui::Modal::new(egui::Id::unique(("confirm", id))).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.label(egui::RichText::new(title).size(15.0).color(pal.fg_strong));
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(body).color(pal.fg));
+        ui.label(egui::RichText::new(hint).size(12.0).color(pal.fg_muted));
+        ui.add_space(10.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let go = ui.add(egui::Button::new(egui::RichText::new(action).color(pal.fg_strong)).fill(alpha(pal.danger, 0.22)).min_size(vec2(72.0, 26.0)));
+            // the action holds the keyboard focus: Enter confirms, and the terminal under the dialog gets no keys
+            go.request_focus();
+            if go.clicked() {
+                answer = Some(true);
+            }
+            if ui.add(egui::Button::new("Cancel").min_size(vec2(72.0, 26.0))).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if answer.is_none() && resp.should_close() {
+        answer = Some(false);
+    }
+    answer
+}
+
+/// macOS: ⌘Q, the Dock's Quit and logout end the app through NSApplication's terminate:, past the window's close
+/// request. An applicationShouldTerminate: added to winit's app delegate cancels it while Claude works in a tab
+/// and has the app ask instead (App::logic shows the dialog); once the user says quit, it lets it through.
+#[cfg(target_os = "macos")]
+mod quit_guard {
+    use std::ffi::{c_char, c_void};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// tabs where Claude is working, from App::logic
+    pub static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    /// the user confirmed quitting
+    pub static ALLOW: AtomicBool = AtomicBool::new(false);
+    /// a quit was cancelled: App::logic shows the dialog
+    pub static ASKED: AtomicBool = AtomicBool::new(false);
+    static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn class_addMethod(cls: *mut c_void, sel: *mut c_void, imp: *const c_void, types: *const c_char) -> bool;
+    }
+
+    /// -applicationShouldTerminate: → NSTerminateCancel (0) or NSTerminateNow (1)
+    extern "C" fn should_terminate(_this: *mut c_void, _cmd: *mut c_void, _app: *mut c_void) -> usize {
+        if ALLOW.load(Ordering::Relaxed) || RUNNING.load(Ordering::Relaxed) == 0 {
+            return 1;
+        }
+        ASKED.store(true, Ordering::Relaxed);
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
+        }
+        0
+    }
+
+    pub fn install(ctx: &eframe::egui::Context) {
+        let _ = CTX.set(ctx.clone());
+        // winit's delegate class exists once the event loop does (before the app is created); it has no
+        // applicationShouldTerminate: of its own, so adding one doesn't replace anything
+        unsafe {
+            let cls = objc_getClass(c"WinitApplicationDelegate".as_ptr());
+            if !cls.is_null() {
+                let imp = should_terminate as extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> usize;
+                class_addMethod(cls, sel_registerName(c"applicationShouldTerminate:".as_ptr()), imp as *const c_void, c"Q@:@".as_ptr());
+            }
+        }
+    }
 }
 
 /// "claude-opus-5-5" → "Opus 5.5", "claude-sonnet-5-20261101" → "Sonnet 5"
@@ -1074,7 +1180,7 @@ impl App {
                         let small = |t: String, c: Color32| egui::Label::new(egui::RichText::new(t).size(11.5).color(c)).truncate();
                         if let Some(s) = info {
                             let model = model_name(s.model.as_deref().unwrap_or("?"));
-                            ui.add(small(format!("{model} · {} prompt · {:.1} MB", s.prompts, s.size as f64 / 1e6), pal.fg_muted));
+                            ui.add(small(format!("{model} · {} prompts · {:.1} MB", s.prompts, s.size as f64 / 1e6), pal.fg_muted));
                             // context bar; id, pid and the hint live in its tooltip
                             let (bar, bar_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
                             let col = pal.ctx_color(s.ctx);
@@ -1340,6 +1446,67 @@ impl App {
     }
 }
 
+impl App {
+    /// Show the "Quit?" dialog, bringing the window back if it is minimized or behind others
+    fn ask_quit(&mut self, ctx: &egui::Context) {
+        self.quit_ask = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// "Quit?" and "Close this terminal?" while Claude is working: Enter confirms, Esc or Cancel keeps it running
+    fn confirm_dialogs(&mut self, ctx: &egui::Context) {
+        let pal = self.pal;
+        if self.quit_ask {
+            let busy: Vec<String> = self.tabs.iter().filter(|t| t.state == State::Running).map(|t| self.tab_title(t)).collect();
+            let (body, hint) = match busy.len() {
+                0 => ("Claude has finished in every tab.".to_string(), "Nothing will be interrupted."),
+                1 => (format!("Claude is still working in “{}”.", busy[0]), "Quitting stops it mid-turn; the session can be resumed later."),
+                n => (format!("Claude is still working in {n} tabs: {}.", busy.join(", ")), "Quitting stops them mid-turn; the sessions can be resumed later."),
+            };
+            match confirm(ctx, &pal, "quit", "Quit Claude Sessions?", &body, hint, "Quit") {
+                Some(true) => {
+                    self.quit_ask = false;
+                    self.allow_quit = true;
+                    #[cfg(target_os = "macos")]
+                    quit_guard::ALLOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(false) => {
+                    self.quit_ask = false;
+                    self.refocus_terminal();
+                }
+                None => {}
+            }
+        } else if let Some(id) = self.close_ask {
+            let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+                self.close_ask = None;
+                return;
+            };
+            let body = format!("Claude is still working in “{}”.", self.tab_title(&self.tabs[i]));
+            match confirm(ctx, &pal, "close", "Close this terminal?", &body, "Closing stops it mid-turn; the session can be resumed later.", "Close") {
+                Some(true) => {
+                    self.close_ask = None;
+                    self.close(i);
+                    self.refocus_terminal();
+                }
+                Some(false) => {
+                    self.close_ask = None;
+                    self.refocus_terminal();
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn refocus_terminal(&mut self) {
+        if let Some(t) = self.sel.and_then(|s| self.tabs.get_mut(s)) {
+            t.term.focus_next = true;
+        }
+    }
+}
+
 impl eframe::App for App {
     /// egui's memory (the tree's width) is saved with the window; demo and test runs keep the user's untouched
     fn persist_egui_memory(&self) -> bool {
@@ -1371,6 +1538,20 @@ impl eframe::App for App {
         if self.tabs.len() != before {
             self.sel = if self.tabs.is_empty() { None } else { Some(self.sel.unwrap_or(0).min(self.tabs.len() - 1)) };
             self.save_tabs();
+        }
+        // quitting while Claude works in a tab stops it mid-turn: ask first. A window close (close button, Alt+F4)
+        // is cancelled here; ⌘Q, the Dock's Quit and logout by quit_guard (macOS). The dialog is drawn in ui().
+        let running = if self.demo { 0 } else { self.tabs.iter().filter(|t| t.state == State::Running).count() };
+        #[cfg(target_os = "macos")]
+        {
+            quit_guard::RUNNING.store(running, std::sync::atomic::Ordering::Relaxed);
+            if quit_guard::ASKED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                self.ask_quit(ctx);
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit && running > 0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.ask_quit(ctx);
         }
     }
 
@@ -1445,6 +1626,7 @@ impl eframe::App for App {
         });
         self.new_dialog(&ctx, &mut acts);
         self.icon_picker(&ctx);
+        self.confirm_dialogs(&ctx);
         if let Some((msg, t)) = &self.toast {
             if now - t < 4.0 {
                 egui::Area::new(egui::Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -40.0)).show(&ctx, |ui| {

@@ -61,6 +61,8 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   Ctrl+PgUp/PgDn prev/next · Shift+PgUp/PgDn scrollback · Ctrl+Shift+C/V copy/paste · Ctrl+V with an image → ^V for Claude.
   In the terminal Shift+Enter sends ESC CR (newline in Claude's prompt), Shift+Tab ESC[Z.
 - No title bar: drag the window by the tree header. Ctrl+Shift+B (or « / ») folds the tree into a 56 px icon rail.
+- Asks before stopping Claude mid-turn: closing the window (or ⌘Q, the Dock's Quit, logout on macOS) while a tab is
+  Running, or closing such a tab (Close, Ctrl+Shift+W). Enter confirms, Esc cancels; Waiting and idle tabs close at once.
 - Window size, position (where the system allows it: not on Wayland) and the tree's width come back on the next start
   (~/.local/state/claude-sessions/window.ron); screenshot and test runs (CSA_SCREENSHOT/SIZE/DEMO/OPEN) leave it alone.
 - Icons: Papirus, loaded from the installed theme. Order: icon pinned to the session (right-click → Change icon…, saved in
@@ -69,4 +71,5 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   defaults on first run; saved edits are picked up within ~2 s; a file that doesn't parse keeps the old rules).
 
 Build: `cargo build --release` (~/.local/bin/claude-sessions is a symlink). Tests: `cargo test --release`.
-Screenshot check without touching real sessions: `CSA_SCREENSHOT=out.png CSA_SIZE=1440x900 claude-sessions` (demo tabs).
+Screenshot check without touching real sessions: `CSA_SCREENSHOT=out.png CSA_SIZE=1440x900 claude-sessions` (demo tabs;
+`CSA_ASK=quit` or `close` draws the confirmation).
