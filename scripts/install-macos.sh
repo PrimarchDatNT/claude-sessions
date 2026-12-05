@@ -11,8 +11,11 @@ APPS=/Applications
 [ -w "$APPS" ] || APPS="$HOME/Applications"
 APP="$APPS/Claude Sessions.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-# a copy, not a symlink: the bundle's signature and macOS privacy permissions belong to its own executable
-cp -f target/release/claude-sessions "$APP/Contents/MacOS/claude-sessions"
+# a copy, not a symlink: the bundle's signature and macOS privacy permissions belong to its own executable.
+# A new file rather than one written over: an app still running keeps its old one (macOS kills a process whose
+# signed code changes under it)
+rm -f "$APP/Contents/MacOS/claude-sessions"
+cp target/release/claude-sessions "$APP/Contents/MacOS/claude-sessions"
 
 if command -v rsvg-convert >/dev/null 2>&1; then
   SET="$(mktemp -d)/AppIcon.iconset"
