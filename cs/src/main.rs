@@ -119,7 +119,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     let head_line = Line::from(vec![
         Span::styled(format!(" Claude sessions · {}/{} ", app.view.len(), app.all.len()), Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(q, Style::default().fg(Color::Cyan)),
-        Span::styled(if app.group { "  [gom theo thư mục]" } else { "" }, Style::default().fg(Color::Magenta)),
+        Span::styled(if app.group { "  [grouped by folder]" } else { "" }, Style::default().fg(Color::Magenta)),
         Span::styled("   ctx: <200k · ", Style::default().fg(Color::DarkGray)),
         Span::styled("<400k", Style::default().fg(Color::Yellow)),
         Span::styled(" · ", Style::default().fg(Color::DarkGray)),
@@ -162,22 +162,22 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     if let Some(s) = app.selected() {
         let w = prev.width as usize;
         let last = s.last_prompt.clone().or_else(|| s.first_prompt.clone()).unwrap_or_default();
-        lines.push(Line::from(vec![Span::styled(" prompt cuối: ", Style::default().fg(Color::DarkGray)),
+        lines.push(Line::from(vec![Span::styled(" last prompt: ", Style::default().fg(Color::DarkGray)),
                                    Span::raw(right_trunc(&last, w.saturating_sub(16)))]));
-        let run = app.running.get(&s.path).map(|p| format!(" · ĐANG MỞ (pid {p})")).unwrap_or_default();
+        let run = app.running.get(&s.path).map(|p| format!(" · OPEN (pid {p})")).unwrap_or_default();
         let model = s.model.as_deref().unwrap_or("?").trim_start_matches("claude-");
         lines.push(Line::from(Span::styled(
-            format!(" {} · {} prompt · từ {} · {} · ctx {} · {:.1} MB · {}{}", tilde(s.cwd.as_deref().unwrap_or("?")), s.prompts,
+            format!(" {} · {} prompts · since {} · {} · ctx {} · {:.1} MB · {}{}", tilde(s.cwd.as_deref().unwrap_or("?")), s.prompts,
                     local(&s.first_ts), model, kfmt(s.ctx), s.size as f64 / 1e6, &s.id[..8.min(s.id.len())], run),
             Style::default().fg(Color::DarkGray),
         )));
         let hint = if !app.msg.is_empty() {
             Span::styled(format!(" {}", app.msg), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
         } else if s.ctx >= 400_000 {
-            Span::styled(" phiên nặng: mỗi lượt gửi lại cả context — cân nhắc n (phiên mới) hoặc /compact ngay sau khi resume",
+            Span::styled(" heavy session: every turn resends the whole context — consider n (new session) or /compact right after resuming",
                          Style::default().fg(Color::Red))
         } else if s.cwd.as_deref().map(encode).as_deref() != Some(s.folder.as_str()) {
-            Span::styled(format!(" ⚠ thư mục lưu ({}) không khớp cwd: resume có thể không thấy phiên", s.folder), Style::default().fg(Color::Yellow))
+            Span::styled(format!(" ⚠ stored folder ({}) doesn't match cwd: resume may not find the session", s.folder), Style::default().fg(Color::Yellow))
         } else {
             Span::raw("")
         };
@@ -186,14 +186,15 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     f.render_widget(Paragraph::new(lines), prev);
 
     let keys = if app.searching {
-        " gõ để lọc · ↑↓ chọn · Enter mở · Esc thôi lọc · Tab giữ lọc"
+        " type to filter · ↑↓ select · Enter open · Esc clear filter · Tab keep filter"
     } else {
-        " Enter mở cửa sổ mới · n phiên mới ở thư mục này · / tìm · g gom thư mục · r làm mới · q thoát"
+        " Enter open in a new window · n new session in this folder · / search · g group by folder · r reload · q quit"
     };
     f.render_widget(Paragraph::new(Span::styled(keys, Style::default().fg(Color::DarkGray))), foot);
 }
 
-/// claude command run inside the new window's fish: $CS_CLAUDE, else the user's `cl` function if it exists.
+/// The claude command the new window runs: $CS_CLAUDE, else the user's `cl` (a fish function, or an alias or function
+/// in ~/.zshrc / ~/.bashrc, run from an interactive shell) if there is one, else `claude`.
 /// macOS: the window's first shell is a login shell that doesn't read .zshrc, so `cl` means what the alias says.
 fn claude_cmd() -> String {
     if let Ok(c) = std::env::var("CS_CLAUDE") {
@@ -224,7 +225,7 @@ fn claude_cmd() -> String {
 fn spawn_window(s: &Info, action: Action) -> Result<String, String> {
     let dir = s.cwd.clone().unwrap_or_default();
     if !Path::new(&dir).is_dir() {
-        return Err(format!("thư mục không còn: {dir}"));
+        return Err(format!("folder no longer exists: {dir}"));
     }
     let run = match action {
         Action::Resume => format!("{} --resume {}", claude_cmd(), s.id),
@@ -258,9 +259,9 @@ fn spawn_window(s: &Info, action: Action) -> Result<String, String> {
     }
     cmd.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     match cmd.status() {
-        Ok(st) if st.success() => Ok(format!("đã mở cửa sổ mới: {} ({})", right_trunc(&title(s), 60), tilde(&dir))),
-        Ok(st) => Err(format!("{name} thoát với mã {st}")),
-        Err(e) => Err(format!("không mở được {name}: {e}")),
+        Ok(st) if st.success() => Ok(format!("opened a new window: {} ({})", right_trunc(&title(s), 60), tilde(&dir))),
+        Ok(st) => Err(format!("{name} failed: {st}")),
+        Err(e) => Err(format!("couldn't open {name}: {e}")),
     }
 }
 
@@ -285,7 +286,7 @@ fn terminal_cmd() -> Vec<String> {
 fn spawn_window(s: &Info, action: Action) -> Result<String, String> {
     let dir = s.cwd.clone().unwrap_or_default();
     if !Path::new(&dir).is_dir() {
-        return Err(format!("thư mục không còn: {dir}"));
+        return Err(format!("folder no longer exists: {dir}"));
     }
     let run = match action {
         Action::Resume => format!("{} --resume {}", claude_cmd(), s.id),
@@ -297,9 +298,9 @@ fn spawn_window(s: &Info, action: Action) -> Result<String, String> {
     cmd.arg("-f").args(&term).args(["--workdir", &dir, "-e", &sh]).args(&args);
     cmd.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     match cmd.status() {
-        Ok(st) if st.success() => Ok(format!("đã mở cửa sổ mới: {} ({})", right_trunc(&title(s), 60), tilde(&dir))),
-        Ok(st) => Err(format!("{} thoát với mã {st}", term.join(" "))),
-        Err(e) => Err(format!("không chạy được setsid/{}: {e}", term.first().map(String::as_str).unwrap_or("?"))),
+        Ok(st) if st.success() => Ok(format!("opened a new window: {} ({})", right_trunc(&title(s), 60), tilde(&dir))),
+        Ok(st) => Err(format!("{} failed: {st}", term.join(" "))),
+        Err(e) => Err(format!("couldn't run setsid/{}: {e}", term.first().map(String::as_str).unwrap_or("?"))),
     }
 }
 
@@ -330,7 +331,7 @@ fn run_ui(all: Vec<Info>) -> std::io::Result<Option<String>> {
                 if let Some(pid) = app.running.get(&s.path) {
                     if app.confirm != Some(i) {
                         app.confirm = Some(i);
-                        app.msg = format!("phiên này đang mở ở cửa sổ khác (pid {pid}): Enter lần nữa để vẫn mở (2 nơi cùng ghi một phiên)");
+                        app.msg = format!("this session is open in another window (pid {pid}): Enter again to open it anyway (two places writing one session)");
                         continue;
                     }
                 }
@@ -370,7 +371,7 @@ fn run_ui(all: Vec<Info>) -> std::io::Result<Option<String>> {
                 app.query = q;
                 app.group = group;
                 app.refilter();
-                app.msg = "đã làm mới".into();
+                app.msg = "reloaded".into();
             }
             KeyCode::Char('n') => {
                 if let Some(s) = app.selected().cloned() {
@@ -413,7 +414,9 @@ fn main() {
     drop_parent_claude_env();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("cs: chọn phiên Claude Code ở mọi thư mục, mở nó trong một cửa sổ terminal mới.\n\n  cs          mở danh sách\n  cs --list   in danh sách (không TUI)\n\nPhím: Enter mở cửa sổ mới (resume) · n phiên mới ở thư mục đó · / tìm (không dấu cũng được) · g gom thư mục · r làm mới · q thoát\nTerminal: $CS_TERMINAL, không có thì dòng `terminal =` trong ~/.config/tre/config, không có nữa thì konsole.\nLệnh claude: $CS_CLAUDE, không có thì `cl` (hàm fish) nếu có, không thì `claude`.");
+        println!(
+            "cs: pick a Claude Code session from any folder and open it in a new terminal window.\n\n  cs          open the list\n  cs --list   print the list (no TUI)\n\nKeys: Enter open in a new window (resume) · n new session in that folder · / search (diacritics optional) · g group by folder · r reload · q quit\nTerminal: $CS_TERMINAL, else the `terminal =` line in ~/.config/tre/config, else konsole (macOS: Ghostty, else Terminal.app).\nClaude command: $CS_CLAUDE, else `cl` (a fish function, or an alias/function in ~/.zshrc or ~/.bashrc) if there is one, else `claude`."
+        );
         return;
     }
     let all = load_sessions();
