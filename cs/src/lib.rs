@@ -50,6 +50,10 @@ pub struct Info {
     pub ctx: u64,
     pub prompts: u32,
     pub sdk: Option<bool>,
+    /// Claude Code's auto-compact window for this session's model, in tokens: where its context tops out.
+    /// Filled by load_sessions from the settings, never cached (see compact_window).
+    #[serde(skip)]
+    pub window: u64,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -319,8 +323,218 @@ pub fn load_sessions() -> Vec<Info> {
             s.branch = None; // not a git repo (or detached): nothing useful to show
         }
     }
+    let mut windows = Windows::load();
+    for s in out.iter_mut() {
+        s.window = windows.of(s.model.as_deref(), s.cwd.as_deref());
+    }
     out.sort_by(|a, b| b.last_ts.cmp(&a.last_ts));
     out
+}
+
+// ---------------------------------------------------------------- context window
+
+/// A model's full context when nothing lowers it (Claude 5 models have 1M).
+pub const FULL_CONTEXT: u64 = 1_000_000;
+
+/// Claude Code's auto-compact window, resolved as Claude Code does:
+/// - CLAUDE_CODE_AUTO_COMPACT_WINDOW (the environment, or the `env` of a settings file);
+/// - else `autoCompactWindow` for the model (`modelSettings`), then for all models, from the first settings file that
+///   has one: managed, the project's local and shared settings, the user's;
+/// - unset = the full context, unless the user took the lower window Claude Code offered (`lowerAutoWindowToldTo`
+///   in ~/.claude.json); "auto" or that = the window Claude Code tuned for the model (cached there too).
+struct Windows {
+    managed: Option<serde_json::Value>,
+    user: Option<serde_json::Value>,
+    project: HashMap<String, [Option<serde_json::Value>; 2]>,
+    tuned: HashMap<String, u64>,
+    lowered: bool,
+    env: Option<u64>,
+}
+
+enum Win {
+    Tokens(u64),
+    Auto,
+}
+
+fn read_json(p: &Path) -> Option<serde_json::Value> {
+    serde_json::from_slice(&fs::read(p).ok()?).ok()
+}
+
+/// "400000", 400000, "400k", "0.4m"; a bare number under 10000 counts in thousands ("400")
+fn parse_tokens(v: &serde_json::Value) -> Option<Win> {
+    if let Some(n) = v.as_u64() {
+        return (n > 0).then_some(Win::Tokens(n));
+    }
+    let t = v.as_str()?.trim().to_ascii_lowercase().replace('_', "");
+    if t == "auto" {
+        return Some(Win::Auto);
+    }
+    let (num, mul) = match t.chars().last()? {
+        'k' => (&t[..t.len() - 1], 1e3),
+        'm' => (&t[..t.len() - 1], 1e6),
+        _ => (t.as_str(), 0.0),
+    };
+    let n: f64 = num.trim().parse().ok()?;
+    let tokens = if mul > 0.0 { n * mul } else if n < 10_000.0 { n * 1e3 } else { n };
+    (tokens >= 1.0).then_some(Win::Tokens(tokens as u64))
+}
+
+/// the name settings key models by: dated, [1m], Bedrock and Vertex spellings all become claude-opus-5-5
+pub fn canonical_model(m: &str) -> String {
+    let m = m.to_ascii_lowercase().replace("[1m]", "");
+    let m = m.find("claude-").map_or(m.as_str(), |i| &m[i..]).to_string();
+    let m = m.split(['@', ':']).next().unwrap_or("").trim_end_matches("-v1").to_string();
+    // a trailing date: -20251001
+    match m.rsplit_once('-') {
+        Some((head, tail)) if tail.len() == 8 && tail.chars().all(|c| c.is_ascii_digit()) => head.to_string(),
+        _ => m,
+    }
+}
+
+fn window_in(settings: &serde_json::Value, model: &str) -> Option<Win> {
+    if let Some(per) = settings.get("modelSettings").and_then(|m| m.as_object()) {
+        for (k, v) in per {
+            if canonical_model(k) == model {
+                if let Some(w) = v.get("autoCompactWindow").and_then(parse_tokens) {
+                    return Some(w);
+                }
+            }
+        }
+    }
+    settings.get("autoCompactWindow").and_then(parse_tokens)
+}
+
+fn env_window(settings: &serde_json::Value) -> Option<u64> {
+    match settings.get("env")?.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").and_then(parse_tokens)? {
+        Win::Tokens(n) => Some(n),
+        Win::Auto => None,
+    }
+}
+
+impl Windows {
+    fn load() -> Self {
+        let managed_path = if cfg!(target_os = "macos") {
+            "/Library/Application Support/ClaudeCode/managed-settings.json"
+        } else {
+            "/etc/claude-code/managed-settings.json"
+        };
+        let config = read_json(&home().join(".claude.json"));
+        let blanket = config.as_ref().and_then(|c| {
+            ["cachedGrowthBookFeatures", "cachedFeatureFlags"].iter().find_map(|k| c.get(*k)?.get("tengu_glimmering_blanket")?.get("windows")?.as_object().cloned())
+        });
+        let tuned = blanket.into_iter().flatten().filter_map(|(k, v)| Some((canonical_model(&k), v.as_u64()?))).collect();
+        let lowered = config.as_ref().and_then(|c| c.get("lowerAutoWindowToldTo")?.as_array().map(|a| !a.is_empty())).unwrap_or(false);
+        let env = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").ok().and_then(|v| match parse_tokens(&serde_json::Value::String(v))? {
+            Win::Tokens(n) => Some(n),
+            Win::Auto => None,
+        });
+        Windows {
+            managed: read_json(Path::new(managed_path)),
+            user: read_json(&home().join(".claude/settings.json")),
+            project: HashMap::new(),
+            tuned,
+            lowered,
+            env,
+        }
+    }
+
+    fn of(&mut self, model: Option<&str>, cwd: Option<&str>) -> u64 {
+        let model = canonical_model(model.unwrap_or(""));
+        let project = match cwd {
+            Some(dir) => self.project.entry(dir.to_string()).or_insert_with(|| {
+                let d = Path::new(dir).join(".claude");
+                [read_json(&d.join("settings.local.json")), read_json(&d.join("settings.json"))]
+            }),
+            None => &[None, None],
+        };
+        let files: Vec<&serde_json::Value> = [self.managed.as_ref()].into_iter().chain(project.iter().map(|p| p.as_ref())).chain([self.user.as_ref()]).flatten().collect();
+        if let Some(n) = self.env.or_else(|| files.iter().find_map(|f| env_window(f))) {
+            return n;
+        }
+        let tuned = self.tuned.get(&model).copied().unwrap_or(FULL_CONTEXT);
+        match files.iter().find_map(|f| window_in(f, &model)) {
+            Some(Win::Tokens(n)) => n,
+            Some(Win::Auto) => tuned,
+            None if self.lowered => tuned,
+            None => FULL_CONTEXT,
+        }
+    }
+}
+
+/// how full a context is, for its color: 0 fine, 1 heavy (from 200k, or half the window), 2 near the auto-compact
+/// window or very heavy (from 400k, or 80% of the window)
+pub fn ctx_level(ctx: u64, window: u64) -> u8 {
+    let window = if window == 0 { FULL_CONTEXT } else { window };
+    if ctx >= 400_000.min(window * 8 / 10) {
+        2
+    } else if ctx >= 200_000.min(window / 2) {
+        1
+    } else {
+        0
+    }
+}
+
+/// 400k, 1M, 1.5M
+pub fn tokens_short(n: u64) -> String {
+    if n >= 1_000_000 && n % 100_000 == 0 {
+        let m = n as f64 / 1e6;
+        if m.fract() == 0.0 { format!("{m:.0}M") } else { format!("{m:.1}M") }
+    } else {
+        format!("{}k", (n + 500) / 1000)
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn model_names() {
+        assert_eq!(canonical_model("claude-opus-5-5"), "claude-opus-5-5");
+        assert_eq!(canonical_model("claude-opus-5-5[1m]"), "claude-opus-5-5");
+        assert_eq!(canonical_model("claude-haiku-4-5-20251001"), "claude-haiku-4-5");
+        assert_eq!(canonical_model("us.anthropic.claude-sonnet-5-5-20260101-v1:0"), "claude-sonnet-5-5");
+        assert_eq!(canonical_model("claude-opus-5-5@20260101"), "claude-opus-5-5");
+    }
+
+    #[test]
+    fn settings_values() {
+        let t = |v: serde_json::Value| match parse_tokens(&v) {
+            Some(Win::Tokens(n)) => Some(n),
+            Some(Win::Auto) => Some(0),
+            None => None,
+        };
+        assert_eq!(t(json!(400000)), Some(400_000));
+        assert_eq!(t(json!("400k")), Some(400_000));
+        assert_eq!(t(json!("0.4M")), Some(400_000));
+        assert_eq!(t(json!("400")), Some(400_000));
+        assert_eq!(t(json!("auto")), Some(0));
+        assert_eq!(t(json!("lots")), None);
+        let s = json!({"autoCompactWindow": 600000, "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": "300k"}}});
+        assert!(matches!(window_in(&s, "claude-opus-5-5"), Some(Win::Tokens(300_000))));
+        assert!(matches!(window_in(&s, "claude-sonnet-5-5"), Some(Win::Tokens(600_000))));
+    }
+
+    #[test]
+    fn resolution() {
+        let mut w = Windows { managed: None, user: None, project: HashMap::new(), tuned: HashMap::from([("claude-opus-5-5".into(), 400_000)]), lowered: true, env: None };
+        assert_eq!(w.of(Some("claude-opus-5-5[1m]"), None), 400_000, "took the lower window: the tuned one");
+        assert_eq!(w.of(Some("claude-fable-9"), None), FULL_CONTEXT, "no tuned window for it");
+        w.lowered = false;
+        assert_eq!(w.of(Some("claude-opus-5-5"), None), FULL_CONTEXT);
+        w.user = Some(json!({"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": "auto"}}}));
+        assert_eq!(w.of(Some("claude-opus-5-5"), None), 400_000);
+        w.user = Some(json!({"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 1000000}}, "env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "250k"}}));
+        assert_eq!(w.of(Some("claude-opus-5-5"), None), 250_000, "env beats the setting");
+    }
+
+    #[test]
+    fn levels_and_labels() {
+        assert_eq!((ctx_level(150_000, 400_000), ctx_level(210_000, 400_000), ctx_level(330_000, 400_000)), (0, 1, 2));
+        assert_eq!((ctx_level(250_000, 1_000_000), ctx_level(450_000, 1_000_000)), (1, 2));
+        assert_eq!((tokens_short(400_000), tokens_short(1_000_000), tokens_short(1_500_000), tokens_short(226_400)), ("400k".into(), "1M".into(), "1.5M".into(), "226k".into()));
+    }
 }
 
 // ---------------------------------------------------------------- running sessions
@@ -483,6 +697,21 @@ pub mod macos {
 /// The session a running claude has open now, from Claude Code's own registry ~/.claude/sessions/<pid>.json
 /// (written by every interactive claude, kept current across /clear and /resume). Ignored when it is older than
 /// the process (a file left by an earlier process with the same pid).
+/// Whether a running claude is mid-turn, from its own registry (~/.claude/sessions/<pid>.json: status busy/idle),
+/// with the time that status was set (ms). Claude Code keeps it current even for turns no prompt started: a
+/// background task finishing or a scheduled wakeup.
+pub fn claude_busy(pid: u32) -> Option<(bool, u64)> {
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        status: String,
+        #[serde(rename = "statusUpdatedAt", default)]
+        status_updated_at: u64,
+    }
+    let e: Entry = serde_json::from_slice(&fs::read(home().join(format!(".claude/sessions/{pid}.json"))).ok()?).ok()?;
+    (!e.status.is_empty()).then(|| (e.status == "busy", e.status_updated_at))
+}
+
 fn registered_session(pid: u32, start: Option<u64>) -> Option<String> {
     parse_registry(&fs::read(home().join(format!(".claude/sessions/{pid}.json"))).ok()?, start)
 }

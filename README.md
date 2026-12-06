@@ -49,9 +49,37 @@ Claude Code sessions as vertical tabs, each tab a terminal. egui/eframe 0.37 wit
 (~/Desktop/DE/file-manager: palette, style), Google Sans Medium for the UI, the Konsole profile's RobotoMono Nerd
 Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for the terminal itself.
 
-- Tree: OPEN (open terminals: status Running as a green pill / Waiting as a yellow one / nothing when idle, ctx, Alt+N) and RECENT (every other session,
+- Tree: OPEN (open terminals: status Running as a green pill / Waiting as a yellow one / nothing when idle, ctx, Alt+N)
+  Background work after a turn, from the Stop hook's `background_tasks`: Claude waiting for its own subagents or
+  workflows (or a scheduled wakeup) is a blue "Background · N" (no notification: it carries on by itself); jobs that
+  outlive the turn, like a dev server or a training run (shells, monitors), add a blue "1 job" chip to "Waiting", and
+  the notification says what still runs. A turn no prompt started (a task finished, a wakeup fired) shows as
+  Running from Claude Code's own busy status (~/.claude/sessions/<pid>.json). Hover a tab for its background list;
+  the selected tab's details show it too. and RECENT (every other session,
   from the `cs` index; ● = open in a claude outside the app). Flutter-style connector lines. The selected tab shows its
   details inline: model, prompts, start, size, ctx bar, id/pid, buttons /compact · New session · Folder · Close.
+  The ctx bar and the ctx colors (here and in `cs`) measure against the session's auto-compact window, as Claude
+  Code resolves it: CLAUDE_CODE_AUTO_COMPACT_WINDOW, else `autoCompactWindow` (per model in `modelSettings`, or
+  for all) in the managed, project and user settings, else the window Claude Code tuned for the model when you took
+  its lower window (or "auto"), else the full 1M.
+- MACHINE, above OPEN: CPU (load, temperature), RAM and swap (used/total GB, counted as Activity Monitor / `free`
+  count them), GPU (load; temperature or video memory where the GPU has its own), a bar each going yellow at 60 %
+  and red at 85 % (temperatures at 80 / 90 °C). Folded, it's one line: "CPU 23% · RAM 78%". Sampled by sysinfo on a
+  thread of its own every 2 s (sensors every 6 s) and only while the tree is on screen. CPU temperature: Intel's
+  package, AMD's Tctl, the hottest SoC die sensor on Apple silicon. An Intel GPU's load (i915/xe, which sysinfo lacks)
+  is the busiest engine's time from the DRM fdinfo of your processes, as intel_gpu_top reads it.
+  `CSA_MACHINE=folded` folds it in a screenshot run.
+  Clicking CPU or RAM lists the 8 processes using the most of it (CPU as % of one core, as top counts it), each with
+  whose it is: "this app", a tab's shell, "Claude · tab “X”", "from tab “X”" (something started in that tab, like a
+  dev server), "Claude · “session”" / "from Claude · …" for claudes outside the app. Its arguments follow; the
+  tooltip has the rest. Kill (on hover, or right-click: Kill…, Force kill…, Go to its tab, Copy command / pid) asks
+  first, then sends SIGTERM; if it's still running 3 s later the app offers a force kill (SIGKILL). Only your own
+  processes, never this app, and only if the pid still is the process listed (same start time). The processes are
+  read only while the list is open (~5 ms a time on the Mac, ~17 ms with 2000 processes on Linux, every 2 s).
+  Screenshots: `CSA_PROCS=cpu|mem`, `CSA_ASK=kill|force`.
+- While a tab's claude starts (a long session takes seconds), the terminal shows a spinner line, as a Node CLI
+  does: what it resumes, the folder, the session's tokens and the seconds so far; it goes at claude's first output.
+  Screenshot of it: `CSA_LOADING=1 CSA_SCREENSHOT=out.png claude-sessions`.
 - A tab runs `fish -C "cl --resume ID"` in the session's dir (`cl` = claude --dangerously-skip-permissions);
   `exit` in the shell closes the tab. Closing the app sends SIGHUP to every tab (claude exits; sessions stay resumable).
 - Status from Claude Code hooks: `claude-sessions install-hooks` registers `claude-sessions hook` for UserPromptSubmit,
@@ -67,8 +95,9 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   Ctrl+PgUp/PgDn prev/next · Shift+PgUp/PgDn scrollback · Ctrl+Shift+C/V copy/paste · Ctrl+V with an image → ^V for Claude.
   In the terminal Shift+Enter sends ESC CR (newline in Claude's prompt), Shift+Tab ESC[Z.
 - No title bar: drag the window by the tree header. Ctrl+Shift+B (or « / ») folds the tree into a 56 px icon rail.
-- Asks before stopping Claude mid-turn: closing the window (or ⌘Q, the Dock's Quit, logout on macOS) while a tab is
-  Running, or closing such a tab (Close, Ctrl+Shift+W). Enter confirms, Esc cancels; Waiting and idle tabs close at once.
+- Asks before stopping Claude mid-turn or background work: closing the window (or ⌘Q, the Dock's Quit, logout on
+  macOS) while a tab is Running or has background work left, or closing such a tab (Close, Ctrl+Shift+W). The dialog
+  lists what would stop. Enter confirms, Esc cancels; Waiting and idle tabs close at once.
 - Window size, position (where the system allows it: not on Wayland) and the tree's width come back on the next start
   (~/.local/state/claude-sessions/window.ron); screenshot and test runs (CSA_SCREENSHOT/SIZE/DEMO/OPEN) leave it alone.
 - Icons: Papirus, loaded from the installed theme. Order: icon pinned to the session (right-click → Change icon…, saved in

@@ -9,6 +9,7 @@ mod app;
 mod hooks;
 mod icons;
 mod notify;
+mod sysmon;
 mod term;
 mod theme;
 

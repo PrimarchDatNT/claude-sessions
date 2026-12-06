@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-const PAD: f32 = 10.0;
+pub const PAD: f32 = 10.0;
 
 /// Runs on the PTY thread, often while it holds the terminal lock. It must never wait on egui's lock
 /// (the UI thread locks the terminal while drawing), so it only queues the event and pokes a waker thread
@@ -907,6 +907,12 @@ impl Terminal {
     }
 
     /// The visible screen as text, one line per row.
+    /// the program has drawn something: a visible character on screen (escape sequences, spaces and the
+    /// cursor alone don't count). Until then the app shows its loading line in place of an empty terminal.
+    pub fn has_text(&self) -> bool {
+        grid_has_text(&self.term.lock())
+    }
+
     pub fn screen_text(&self) -> String {
         let term = self.term.lock();
         let grid = term.grid();
@@ -937,6 +943,14 @@ impl Terminal {
 
 /// Wheel steps (n > 0 = up) for an app that asked for mouse reports (SGR or X10), or arrow keys for a
 /// full-screen app with alternate scroll; None = scroll our own scrollback.
+fn grid_has_text(term: &Term<Listener>) -> bool {
+    let grid = term.grid();
+    (0..grid.screen_lines()).any(|l| {
+        let row = &grid[Line(l as i32)];
+        (0..grid.columns()).any(|c| !row[Column(c)].c.is_whitespace() && row[Column(c)].c != '\0')
+    })
+}
+
 pub struct Link {
     pub url: String,
     /// grid points of its characters (line as in the grid: negative = scrollback)
@@ -1215,6 +1229,26 @@ mod link_tests {
         assert_eq!(at(0, 1), None);
         assert_eq!(at(2, 2), Some(("https://a.dev/doc".to_string(), 8)));
         assert_eq!(at(2, 12), None);
+    }
+
+    #[test]
+    fn text_on_screen() {
+        use super::{Listener, Size, grid_has_text};
+        use alacritty_terminal::term::{Config, Term};
+        use alacritty_terminal::vte::ansi::Processor;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, mpsc::channel};
+        let (tx, _rx) = channel();
+        let (wake, _wrx) = channel();
+        let listener = Listener { tx, wake, shown: Arc::new(AtomicBool::new(false)) };
+        let mut term = Term::new(Config::default(), &Size { cols: 20, lines: 6 }, listener);
+        let mut vt: Processor = Processor::new();
+        assert!(!grid_has_text(&term));
+        // what a program sends before its first frame: title, hidden cursor, clear, blank lines, colored spaces
+        vt.advance(&mut term, b"\x1b]0;claude\x07\x1b[?25l\x1b[2J\x1b[H\r\n\r\n\x1b[41m   \x1b[0m");
+        assert!(!grid_has_text(&term));
+        vt.advance(&mut term, b"\x1b[1m\xe2\x95\xad\xe2\x94\x80 Welcome");
+        assert!(grid_has_text(&term));
     }
 
     #[test]

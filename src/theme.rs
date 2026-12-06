@@ -32,6 +32,8 @@ pub struct Palette {
     pub accent: Color32,
     pub run: Color32,
     pub wait: Color32,
+    /// background work: Claude's agents, a server or a training run going on without it
+    pub bg_work: Color32,
     pub term_bg: Color32,
 }
 
@@ -56,16 +58,18 @@ impl Default for Palette {
             accent: hex(0x41c77c),
             run: hex(0x41c77c), // green, as the accent: a running Claude
             wait: hex(0xe8b33c),
+            bg_work: hex(0x6aaef0), // blue
             term_bg: hex(0x161617),
         }
     }
 }
 
 impl Palette {
-    pub fn ctx_color(&self, ctx: u64) -> Color32 {
-        match ctx {
-            0..=199_999 => self.fg_muted,
-            200_000..=399_999 => self.wait,
+    /// by how full the context is against the session's auto-compact window (cs::ctx_level)
+    pub fn ctx_color(&self, ctx: u64, window: u64) -> Color32 {
+        match cs::ctx_level(ctx, window) {
+            0 => self.fg_muted,
+            1 => self.wait,
             _ => self.danger,
         }
     }

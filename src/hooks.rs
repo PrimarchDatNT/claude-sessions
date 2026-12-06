@@ -22,6 +22,48 @@ pub struct HookEvent {
     pub msg: String,
     #[serde(default)]
     pub ts: u64,
+    /// the same moment in milliseconds (to compare with Claude Code's own status times)
+    #[serde(default)]
+    pub ms: u64,
+    /// Stop: background work still in flight (Claude Code's `background_tasks`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bg: Vec<BgTask>,
+    /// Stop: scheduled wakeups of this session (`session_crons`: /loop, ScheduleWakeup, CronCreate)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub crons: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// One piece of background work a Stop left running.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct BgTask {
+    /// Claude Code's type label: shell, subagent, workflow, monitor, …
+    pub kind: String,
+    /// the command line of a shell, else its description (or agent type, workflow name)
+    pub what: String,
+}
+
+impl BgTask {
+    /// subagents and workflows finish by themselves and wake Claude: until then it isn't waiting for you.
+    /// Shells (a server, a training run), monitors and the rest may run for hours or forever.
+    pub fn wakes_claude(&self) -> bool {
+        matches!(self.kind.as_str(), "subagent" | "workflow")
+    }
+}
+
+/// `background_tasks` of a Stop hook's input
+fn bg_tasks(v: &serde_json::Value) -> Vec<BgTask> {
+    let Some(list) = v.get("background_tasks").and_then(|b| b.as_array()) else { return vec![] };
+    list.iter()
+        .map(|t| {
+            let f = |k: &str| t.get(k).and_then(|x| x.as_str()).map(str::trim).filter(|x| !x.is_empty());
+            let what = f("command").or(f("description")).or(f("agent_type")).or(f("name")).or(f("tool")).unwrap_or("?");
+            BgTask { kind: f("type").unwrap_or("task").to_string(), what: what.chars().take(200).collect() }
+        })
+        .collect()
 }
 
 pub fn events_path() -> PathBuf {
@@ -39,12 +81,16 @@ pub fn run_hook() {
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
     let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let ev = HookEvent {
         tab,
         event: s("hook_event_name"),
         session: s("session_id"),
         msg: s("message"),
-        ts: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        ts: now.as_secs(),
+        ms: now.as_millis() as u64,
+        bg: bg_tasks(&v),
+        crons: v.get("session_crons").and_then(|c| c.as_array()).map_or(0, |c| c.len()),
     };
     let path = events_path();
     let _ = fs::create_dir_all(path.parent().unwrap());
@@ -121,4 +167,25 @@ pub fn install() -> Result<String, String> {
 
 fn dirs_home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+}
+
+#[cfg(test)]
+mod bg_tests {
+    use super::*;
+
+    #[test]
+    fn background_tasks_of_a_stop() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"hook_event_name":"Stop","background_tasks":[
+                {"id":"b1","type":"shell","status":"running","description":"Dev server","command":"npm run dev"},
+                {"id":"a1","type":"subagent","status":"running","description":"Review the diff","agent_type":"Explore"},
+                {"id":"w1","type":"workflow","status":"pending","description":"","name":"review-changes"}],
+               "session_crons":[{"id":"c1","schedule":"*/20 * * * *","recurring":true,"prompt":"check CI"}]}"#,
+        )
+        .unwrap();
+        let bg = bg_tasks(&v);
+        assert_eq!(bg.iter().map(|t| (t.kind.as_str(), t.what.as_str())).collect::<Vec<_>>(), [("shell", "npm run dev"), ("subagent", "Review the diff"), ("workflow", "review-changes")]);
+        assert_eq!(bg.iter().map(BgTask::wakes_claude).collect::<Vec<_>>(), [false, true, true]);
+        assert!(bg_tasks(&serde_json::json!({"hook_event_name": "Stop"})).is_empty());
+    }
 }

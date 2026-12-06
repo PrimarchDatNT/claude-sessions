@@ -19,10 +19,11 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 use cs::*;
 
-fn ctx_style(ctx: u64) -> Style {
-    match ctx {
-        0..=199_999 => Style::default().fg(Color::DarkGray),
-        200_000..=399_999 => Style::default().fg(Color::Yellow),
+/// by how full the context is against the session's auto-compact window
+fn ctx_style(ctx: u64, window: u64) -> Style {
+    match ctx_level(ctx, window) {
+        0 => Style::default().fg(Color::DarkGray),
+        1 => Style::default().fg(Color::Yellow),
         _ => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
     }
 }
@@ -120,10 +121,11 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         Span::styled(format!(" Claude sessions · {}/{} ", app.view.len(), app.all.len()), Style::default().add_modifier(Modifier::BOLD)),
         Span::styled(q, Style::default().fg(Color::Cyan)),
         Span::styled(if app.group { "  [grouped by folder]" } else { "" }, Style::default().fg(Color::Magenta)),
-        Span::styled("   ctx: <200k · ", Style::default().fg(Color::DarkGray)),
-        Span::styled("<400k", Style::default().fg(Color::Yellow)),
+        // against each session's auto-compact window (ctx_level): half of it / 80% of it, at most 200k / 400k
+        Span::styled("   ctx: ", Style::default().fg(Color::DarkGray)),
+        Span::styled("heavy", Style::default().fg(Color::Yellow)),
         Span::styled(" · ", Style::default().fg(Color::DarkGray)),
-        Span::styled("≥400k", Style::default().fg(Color::Red)),
+        Span::styled("near auto-compact", Style::default().fg(Color::Red)),
     ]);
     f.render_widget(Paragraph::new(head_line), head);
 
@@ -144,7 +146,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
                 Cell::from(shown_dir).style(Style::default().fg(Color::Blue)),
                 Cell::from(format!("{warn}{}", title(s))),
                 Cell::from(s.branch.clone().unwrap_or_default()).style(Style::default().fg(Color::Green)),
-                Cell::from(Line::from(kfmt(s.ctx)).right_aligned()).style(ctx_style(s.ctx)),
+                Cell::from(Line::from(kfmt(s.ctx)).right_aligned()).style(ctx_style(s.ctx, s.window)),
                 Cell::from(run).style(Style::default().fg(Color::LightGreen)),
             ])
         })
@@ -168,12 +170,12 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         let model = s.model.as_deref().unwrap_or("?").trim_start_matches("claude-");
         lines.push(Line::from(Span::styled(
             format!(" {} · {} prompts · since {} · {} · ctx {} · {:.1} MB · {}{}", tilde(s.cwd.as_deref().unwrap_or("?")), s.prompts,
-                    local(&s.first_ts), model, kfmt(s.ctx), s.size as f64 / 1e6, &s.id[..8.min(s.id.len())], run),
+                    local(&s.first_ts), model, format!("{} / {}", kfmt(s.ctx), tokens_short(s.window.max(1))), s.size as f64 / 1e6, &s.id[..8.min(s.id.len())], run),
             Style::default().fg(Color::DarkGray),
         )));
         let hint = if !app.msg.is_empty() {
             Span::styled(format!(" {}", app.msg), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-        } else if s.ctx >= 400_000 {
+        } else if ctx_level(s.ctx, s.window) == 2 {
             Span::styled(" heavy session: every turn resends the whole context — consider n (new session) or /compact right after resuming",
                          Style::default().fg(Color::Red))
         } else if s.cwd.as_deref().map(encode).as_deref() != Some(s.folder.as_str()) {

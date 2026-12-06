@@ -23,7 +23,10 @@ const ICON: f32 = 34.0;
 enum State {
     Idle,
     Running,
+    /// Claude finished its turn and waits for you (background jobs may still run: see Tab::bg)
     Waiting,
+    /// Claude stopped but carries on by itself: its subagents or workflows are working, or a wakeup is scheduled
+    Background,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -48,6 +51,33 @@ struct Tab {
     /// exiting because the folder isn't trusted, to close the tab.
     started: bool,
     claude_seen: bool,
+    /// when the tab was opened (egui time), for the loading line's seconds
+    opened: f64,
+    /// its program has drawn something; until then the terminal shows a loading line
+    loaded: bool,
+    /// background work the last Stop left running (a server, a training run, subagents…)
+    bg: Vec<crate::hooks::BgTask>,
+    /// wakeups the last Stop left scheduled
+    crons: usize,
+    /// when Claude last stopped or asked for you (ms): a "busy" status from before is stale
+    stopped_ms: u64,
+}
+
+impl Tab {
+    /// background jobs that don't wake Claude soon: shells (servers, training), monitors
+    fn jobs(&self) -> usize {
+        self.bg.iter().filter(|t| !t.wakes_claude()).count()
+    }
+    /// what closing this tab would stop, for the confirmations; None when nothing
+    fn at_stake(&self) -> Option<String> {
+        let work = self.bg.iter().map(|t| t.what.clone()).collect::<Vec<_>>().join(", ");
+        match (self.state == State::Running, self.bg.is_empty()) {
+            (true, true) => Some("Claude is working".into()),
+            (true, false) => Some(format!("Claude is working; background: {work}")),
+            (false, false) => Some(format!("background: {work}")),
+            (false, true) => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +91,32 @@ struct Saved {
 struct UiState {
     folded: [bool; 2],
     tree_hidden: bool,
+    /// the MACHINE section (above OPEN) folded to its one-line summary
+    machine_folded: bool,
+}
+
+/// the MACHINE section's process list, by what it's sorted
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    Cpu,
+    Mem,
+}
+
+/// "Kill this process?" asked; force: it didn't quit when asked, SIGKILL
+struct KillAsk {
+    p: crate::sysmon::Proc,
+    force: bool,
+}
+
+/// whose a listed process is, as far as the app can tell
+struct Whose {
+    /// "Claude · tab “Lume”", "from tab “Lume”"
+    label: String,
+    /// what killing it means, for the dialog
+    note: String,
+    tab: Option<usize>,
+    /// this app itself: never killed from here
+    this_app: bool,
 }
 
 struct IconPick {
@@ -101,7 +157,7 @@ pub struct App {
     last_scan: f64,
     /// a rescan running on its own thread (reading every session file and the process table can take a
     /// while, e.g. after a cold start): its sessions and the claudes running them
-    scanning: Option<std::sync::mpsc::Receiver<(Vec<Info>, HashMap<String, u32>)>>,
+    scanning: Option<std::sync::mpsc::Receiver<Scan>>,
     /// the count on the app's icon: tabs that finished or need you while you weren't looking
     badge: usize,
     tabs: Vec<Tab>,
@@ -131,6 +187,31 @@ pub struct App {
     last_icon_check: f64,
     last_launch_check: f64,
     clock: std::time::Instant,
+    /// the computer's load for the MACHINE section, sampled while the tree is on screen
+    mon: crate::sysmon::Monitor,
+    /// the top processes listed under MACHINE (clicking CPU or RAM), sorted by that
+    procs: Option<Sort>,
+    kill_ask: Option<KillAsk>,
+    /// processes asked to quit, and when (wall s): those still running after 3 s get a force-kill question
+    stopping: Vec<(crate::sysmon::Proc, f64)>,
+    stop_check: f64,
+    /// running claudes: pid → session file, to name them and what they started in the process list
+    claudes: HashMap<u32, String>,
+}
+
+/// what a rescan finds: the sessions, the claudes running them (session path → pid) and whether each of those is
+/// mid-turn (path → busy, since when in ms)
+struct Scan {
+    sessions: Vec<Info>,
+    running: HashMap<String, u32>,
+    busy: HashMap<String, (bool, u64)>,
+}
+
+fn scan() -> Scan {
+    let sessions = cs::load_sessions();
+    let running = cs::running(&sessions);
+    let busy = running.iter().filter_map(|(path, pid)| Some((path.clone(), cs::claude_busy(*pid)?))).collect();
+    Scan { sessions, running, busy }
 }
 
 fn home() -> String {
@@ -270,11 +351,27 @@ impl App {
             last_icon_check: 0.0,
             last_launch_check: 0.0,
             clock: std::time::Instant::now(),
+            mon: crate::sysmon::Monitor::start(),
+            procs: None,
+            kill_ask: None,
+            stopping: vec![],
+            stop_check: 0.0,
+            claudes: HashMap::new(),
             ui: std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
         };
         app.rescan();
         if demo {
-            app.ui = UiState { tree_hidden: std::env::var("CSA_TREE").as_deref() == Ok("hidden"), ..Default::default() };
+            app.ui = UiState {
+                tree_hidden: std::env::var("CSA_TREE").as_deref() == Ok("hidden"),
+                machine_folded: std::env::var("CSA_MACHINE").as_deref() == Ok("folded"),
+                ..Default::default()
+            };
+            // CSA_PROCS=cpu or mem opens the process list
+            app.procs = match std::env::var("CSA_PROCS").as_deref() {
+                Ok("cpu") => Some(Sort::Cpu),
+                Ok("mem" | "ram") => Some(Sort::Mem),
+                _ => None,
+            };
         }
         #[cfg(target_os = "macos")]
         quit_guard::install(&cc.egui_ctx);
@@ -287,10 +384,23 @@ impl App {
                 let title = app.tab_title(t);
                 app.icon_pick = Some(IconPick { key: "demo".into(), title, cwd: t.cwd.clone(), query: q });
             }
-            // screenshots of the confirmations: CSA_ASK=quit or close (the first tab)
-            match std::env::var("CSA_ASK").as_deref() {
+            // screenshots of the confirmations: CSA_ASK=quit, close (the first tab), kill or force (a made-up
+            // process of the second tab; nothing is sent without a click)
+            let ask = std::env::var("CSA_ASK");
+            match ask.as_deref() {
                 Ok("quit") => app.quit_ask = true,
                 Ok("close") => app.close_ask = app.tabs.first().map(|t| t.id),
+                Ok("kill" | "force") => {
+                    let p = crate::sysmon::Proc {
+                        pid: 48213,
+                        name: "python3".into(),
+                        args: "train.py --epochs 40".into(),
+                        mine: true,
+                        ancestors: app.tabs.get(1).map(|t| vec![t.term.pid]).unwrap_or_default(),
+                        ..Default::default()
+                    };
+                    app.kill_ask = Some(KillAsk { p, force: ask.as_deref() == Ok("force") });
+                }
                 _ => {}
             }
         } else if let Some((dir, id)) = std::env::var("CSA_OPEN").ok().as_deref().and_then(|v| v.split_once('|')) {
@@ -312,9 +422,7 @@ impl App {
 
     /// at startup, so the first frame already has the list
     fn rescan(&mut self) {
-        let sessions = cs::load_sessions();
-        let running = cs::running(&sessions);
-        self.apply_scan(sessions, running);
+        self.apply_scan(scan());
     }
 
     /// later rescans run off the UI thread; the result arrives in logic()
@@ -322,18 +430,28 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let sessions = cs::load_sessions();
-            let running = cs::running(&sessions);
-            let _ = tx.send((sessions, running));
+            let _ = tx.send(scan());
             ctx.request_repaint();
         });
         self.scanning = Some(rx);
     }
 
-    fn apply_scan(&mut self, sessions: Vec<Info>, running: HashMap<String, u32>) {
+    fn apply_scan(&mut self, scan: Scan) {
+        let Scan { sessions, running, busy } = scan;
         self.sessions = sessions;
+        self.claudes = running.iter().map(|(path, pid)| (*pid, path.clone())).collect();
         let open: Vec<&str> = self.tabs.iter().filter_map(|t| t.session.as_deref()).collect();
         self.elsewhere = running.into_iter().filter(|(path, _)| !open.iter().any(|id| path.contains(id))).collect();
+        // a turn no prompt started (a background task finished, a wakeup fired): Claude's own status says busy,
+        // set after it last stopped. Its Stop hook ends it as usual.
+        if !self.demo {
+            for t in self.tabs.iter_mut().filter(|t| t.started && t.state != State::Running) {
+                let Some(id) = t.session.as_deref() else { continue };
+                if busy.iter().any(|(path, &(b, at))| b && at > t.stopped_ms && path.contains(id)) {
+                    t.state = State::Running;
+                }
+            }
+        }
     }
 
     fn info(&self, session: &Option<String>) -> Option<&Info> {
@@ -398,7 +516,8 @@ impl App {
         let (shell, args) = shell_for(&cmd);
         match Terminal::spawn(ctx, &shell, &args, &cwd, env) {
             Ok(term) => {
-                self.tabs.push(Tab { id, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false });
+                let opened = ctx.input(|i| i.time);
+                self.tabs.push(Tab { id, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, stopped_ms: 0 });
                 if select || self.sel.is_none() {
                     self.sel = Some(self.tabs.len() - 1);
                 }
@@ -411,7 +530,8 @@ impl App {
     /// Close a tab, asking first when Claude is working in it (closing stops it mid-turn)
     fn request_close(&mut self, i: usize) {
         let Some(t) = self.tabs.get(i) else { return };
-        if t.state == State::Running && !self.demo {
+        // Claude mid-turn, or background work (a server, a training run, agents) the tab's processes carry
+        if t.at_stake().is_some() && !self.demo {
             self.close_ask = Some(t.id);
         } else {
             self.close(i);
@@ -506,22 +626,42 @@ impl App {
                         t.notified = false;
                     }
                     "Stop" => {
-                        t.state = State::Waiting;
-                        if !visible {
-                            t.attention = true;
-                            alert = Some("Claude is done and waiting for you".to_string());
+                        t.bg = ev.bg.clone();
+                        t.crons = ev.crons;
+                        t.stopped_ms = ev.ms;
+                        let jobs = t.jobs();
+                        if t.bg.iter().any(|b| b.wakes_claude()) || (t.bg.is_empty() && t.crons > 0) {
+                            // its agents or a wakeup bring it back by itself: nothing for you yet
+                            t.state = State::Background;
+                        } else {
+                            t.state = State::Waiting;
+                            if !visible {
+                                t.attention = true;
+                                alert = Some(match jobs {
+                                    0 => "Claude is done and waiting for you".to_string(),
+                                    1 => format!("Claude stopped · still running: {}", t.bg[0].what),
+                                    n => format!("Claude stopped · {n} background jobs still running"),
+                                });
+                            }
                         }
                     }
+                    // Claude's "waiting for your input" a minute after a Stop means nothing while its agents work
+                    "Notification" if t.state == State::Background && ev.msg.contains("waiting for your input") => {}
                     "Notification" => {
                         // a permission prompt, or Claude's "waiting for your input" a minute after Stop
                         t.state = State::Waiting;
+                        t.stopped_ms = t.stopped_ms.max(ev.ms);
                         if !visible {
                             t.attention = true;
                         }
                         alert = Some(if ev.msg.is_empty() { "Claude needs you".into() } else { ev.msg.clone() });
                     }
                     "SessionStart" => t.started = true,
-                    "SessionEnd" => t.state = State::Idle,
+                    "SessionEnd" => {
+                        t.state = State::Idle;
+                        t.bg.clear();
+                        t.crons = 0;
+                    }
                     _ => {}
                 }
             }
@@ -655,22 +795,61 @@ impl App {
         let picks: Vec<(String, String, Option<String>)> = self
             .sessions
             .iter()
-            .take(3)
+            .take(4)
             .map(|s| (s.cwd.clone().unwrap_or_else(home), cs::title(s), Some(s.id.clone())))
             .collect();
         for (k, (cwd, title, sid)) in picks.into_iter().enumerate() {
             let id = self.next_id;
             self.next_id += 1;
+            // screenshots of the loading line: CSA_LOADING=1 keeps the first tab silent
+            let script = if k == 0 && std::env::var_os("CSA_LOADING").is_some() { "sleep 3600" } else { script };
             if let Ok(term) = Terminal::spawn(ctx, "sh", &["-c".into(), script.into()], &cwd, HashMap::new()) {
-                let state = [State::Running, State::Waiting, State::Idle][k % 3];
-                self.tabs.push(Tab { id, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false });
+                // every look: working, waiting with a job left running, Claude waiting for its agents, idle
+                let state = [State::Running, State::Waiting, State::Background, State::Idle][k % 4];
+                let state = if script == "sleep 3600" { State::Idle } else { state };
+                let task = |kind: &str, what: &str| crate::hooks::BgTask { kind: kind.into(), what: what.into() };
+                let bg = match k {
+                    1 => vec![task("shell", "python train.py --epochs 40")],
+                    2 => vec![task("subagent", "Review the diff"), task("subagent", "Check the docs"), task("workflow", "review-changes")],
+                    _ => vec![],
+                };
+                self.tabs.push(Tab { id, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, stopped_ms: 0 });
             }
         }
-        self.sel = if self.tabs.is_empty() { None } else { Some(0) };
+        // screenshots of another tab's details: CSA_SEL=N (from 0)
+        let pick = std::env::var("CSA_SEL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        self.sel = if self.tabs.is_empty() { None } else { Some(pick.min(self.tabs.len() - 1)) };
     }
 }
 
 // ---------------------------------------------------------------- drawing helpers
+
+/// used of total, %
+fn share(used: u64, total: u64) -> f32 {
+    if total == 0 { 0.0 } else { (used as f64 / total as f64 * 100.0) as f32 }
+}
+
+/// a load's color: calm, getting busy (60%), near the limit (85%)
+fn load_color(pal: &Palette, pct: f32) -> Color32 {
+    if pct >= 85.0 {
+        pal.danger
+    } else if pct >= 60.0 {
+        pal.wait
+    } else {
+        pal.accent
+    }
+}
+
+/// a temperature's color: normal, warm (80°C), hot (90°C)
+fn temp_color(pal: &Palette, c: f32) -> Color32 {
+    if c >= 90.0 {
+        pal.danger
+    } else if c >= 80.0 {
+        pal.wait
+    } else {
+        pal.fg_muted
+    }
+}
 
 fn elided(ui: &egui::Ui, text: &str, font: FontId, color: Color32, max_w: f32) -> Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(font, color));
@@ -846,8 +1025,11 @@ struct RowData<'a> {
     sub: String,
     /// line 1, right: status ("Running" pill, "Waiting" with a dot) or the time for recent sessions
     top_right: Option<(String, Color32, Tag)>,
+    /// line 1, left of the status: background jobs still running ("1 job")
+    jobs: Option<String>,
     /// line 2, right: context size when worth showing
-    ctx: Option<u64>,
+    /// context tokens and the session's auto-compact window
+    ctx: Option<(u64, u64)>,
     /// shown on hover only (Alt+N)
     chip: Option<String>,
     selected: bool,
@@ -901,6 +1083,14 @@ impl App {
                 rx -= 10.0;
             }
         }
+        if let Some(jobs) = &d.jobs {
+            let col = pal.bg_work;
+            let g = elided(ui, jobs, FontId::proportional(11.0), col, 70.0);
+            let r = Rect::from_center_size(pos2(rx - g.size().x / 2.0 - 6.0, y1 + 9.0), vec2(g.size().x + 12.0, 17.0)).round_to_pixels(ui.pixels_per_point());
+            p.rect_stroke(r, 8.5, Stroke::new(1.0, alpha(col, 0.55)), egui::StrokeKind::Inside);
+            p.galley(pos2(r.left() + 6.0, r.center().y - g.size().y / 2.0), g, col);
+            rx = r.left() - 6.0;
+        }
         if let (Some(chip), true) = (&d.chip, resp.hovered()) {
             let g = elided(ui, chip, FontId::proportional(10.5), pal.fg_dim, 60.0);
             let r = Rect::from_min_size(pos2(rx - g.size().x - 8.0, y1 + 1.0), vec2(g.size().x + 8.0, 16.0));
@@ -913,8 +1103,8 @@ impl App {
         p.galley(pos2(x, y1), tg, tcol);
         // line 2: dir · branch … ctx
         let mut rx2 = right_edge;
-        if let Some(c) = d.ctx {
-            let col = pal.ctx_color(c);
+        if let Some((c, window)) = d.ctx {
+            let col = pal.ctx_color(c, window);
             let g = elided(ui, &format!("{}k", (c + 500) / 1000), FontId::proportional(12.0), col, 60.0);
             p.galley(pos2(rx2 - g.size().x, y2 + 1.0), g.clone(), col);
             rx2 -= g.size().x + 10.0;
@@ -947,6 +1137,264 @@ impl App {
         }
         ui.add_space(2.0);
         (rect.bottom() - 6.0, resp.clicked())
+    }
+
+    /// MACHINE: the computer's CPU, memory, swap and GPU load and temperatures; folded, a one-line summary
+    fn machine(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let pal = self.pal;
+        let st = self.mon.latest();
+        let folded = self.ui.machine_folded;
+        let badge = st.as_ref().filter(|_| folded).map(|s| {
+            let mem = share(s.mem_used, s.mem_total);
+            let worst = s.cpu.max(mem).max(s.gpu.unwrap_or(0.0));
+            // in color only near a limit: the yellow of "waiting" stays the tabs'
+            (format!("CPU {:.0}% · RAM {:.0}%", s.cpu, mem), if worst < 85.0 { pal.fg_muted } else { pal.danger })
+        });
+        let (_, click) = self.section(ui, "MACHINE", badge, folded);
+        if click {
+            self.ui.machine_folded = !folded;
+            self.save_ui();
+        }
+        if folded {
+            return;
+        }
+        let Some(s) = st else {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+            ui.painter().text(pos2(r.left() + LINE_X + 12.0, r.center().y), Align2::LEFT_CENTER, "Reading…", FontId::proportional(11.5), pal.fg_dim);
+            ui.add_space(8.0);
+            return;
+        };
+        let temp = |t: Option<f32>| t.map(|t| (format!("{t:.0}°C"), temp_color(&pal, t)));
+        let temp_line = |t: Option<f32>| t.map(|t| format!("\nTemperature {t:.0}°C")).unwrap_or_default();
+        let gb = crate::sysmon::gb;
+        let list = |on: bool, what: &str| if on { "\nClick to hide the process list".to_string() } else { format!("\nClick for the processes using the most {what}") };
+        let cpu_tip = format!("{}\n{} cores · load {:.0}%{}{}", s.cpu_name, s.cores, s.cpu, temp_line(s.cpu_temp), list(self.procs == Some(Sort::Cpu), "CPU"));
+        if self.meter(ui, "CPU", Some(s.cpu), temp(s.cpu_temp), &cpu_tip, Some(self.procs == Some(Sort::Cpu))).clicked() {
+            self.toggle_procs(Sort::Cpu);
+        }
+        let mem = share(s.mem_used, s.mem_total);
+        let used = (crate::sysmon::used_of(s.mem_used, s.mem_total), pal.fg_muted);
+        let mem_tip = format!("Memory: {} GB of {} GB in use ({mem:.0}%){}", gb(s.mem_used), gb(s.mem_total), list(self.procs == Some(Sort::Mem), "memory"));
+        if self.meter(ui, "RAM", Some(mem), Some(used), &mem_tip, Some(self.procs == Some(Sort::Mem))).clicked() {
+            self.toggle_procs(Sort::Mem);
+        }
+        if s.swap_total > 0 {
+            let sw = share(s.swap_used, s.swap_total);
+            let used = (crate::sysmon::used_of(s.swap_used, s.swap_total), pal.fg_muted);
+            self.meter(ui, "SWAP", Some(sw), Some(used), &format!("Swap: {} GB of {} GB in use", gb(s.swap_used), gb(s.swap_total)), None);
+        }
+        if s.gpu.is_some() || s.gpu_name.is_some() {
+            let vram = s.vram.map(|(u, t)| (crate::sysmon::used_of(u, t), pal.fg_muted));
+            let mut tip = s.gpu_name.clone().unwrap_or_else(|| "GPU".into());
+            tip += &s.gpu.map(|g| format!("\nLoad {g:.0}%")).unwrap_or_else(|| "\nLoad: not reported".into());
+            if let Some((u, t)) = s.vram {
+                tip += &format!("\nVideo memory {} GB of {} GB", gb(u), gb(t));
+            }
+            tip += &temp_line(s.gpu_temp);
+            self.meter(ui, "GPU", s.gpu, temp(s.gpu_temp).or(vram), &tip, None);
+        }
+        if let Some(sort) = self.procs {
+            self.processes(ui, &s, sort, acts);
+        }
+        ui.add_space(8.0);
+    }
+
+    fn toggle_procs(&mut self, sort: Sort) {
+        self.procs = if self.procs == Some(sort) { None } else { Some(sort) };
+    }
+
+    /// TOP PROCESSES under the meters: name, CPU, memory, whose it is (a tab, a Claude) and its arguments; Kill on hover
+    fn processes(&mut self, ui: &mut egui::Ui, s: &crate::sysmon::Stats, sort: Sort, acts: &mut Vec<Act>) {
+        let pal = self.pal;
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let right = r.right() - 16.0;
+        let y = r.center().y + 2.0;
+        ui.painter().text(pos2(r.left() + LINE_X + 12.0, y), Align2::LEFT_CENTER, "TOP PROCESSES", FontId::proportional(10.5), pal.header);
+        // the sort, over the list's own columns: CPU under the %, RAM under the GB
+        for (label, key, x) in [("CPU", Sort::Cpu, right - 66.0), ("RAM", Sort::Mem, right)] {
+            let on = sort == key;
+            let g = ui.painter().layout_no_wrap(label.into(), FontId::proportional(10.5), if on { pal.fg_strong } else { pal.fg_muted });
+            let hit = Rect::from_min_max(pos2(x - g.size().x - 6.0, r.top() + 2.0), pos2(x + 6.0, r.bottom()));
+            let resp = ui.interact(hit, egui::Id::unique(("proc-sort", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let at = pos2(x - g.size().x, y - g.size().y / 2.0);
+            if on {
+                ui.painter().line_segment([pos2(at.x, y + 8.0), pos2(x, y + 8.0)], Stroke::new(1.5, pal.accent));
+            }
+            ui.painter().galley(at, g, pal.fg_muted);
+            if resp.clicked() {
+                self.procs = Some(key);
+            }
+        }
+        let list = if sort == Sort::Cpu { &s.top_cpu } else { &s.top_mem };
+        if list.is_empty() {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+            ui.painter().text(pos2(r.left() + LINE_X + 12.0, r.center().y), Align2::LEFT_CENTER, "Reading…", FontId::proportional(11.5), pal.fg_dim);
+            return;
+        }
+        for p in list {
+            self.proc_row(ui, p, sort, acts);
+        }
+    }
+
+    fn proc_row(&mut self, ui: &mut egui::Ui, p: &crate::sysmon::Proc, sort: Sort, acts: &mut Vec<Act>) {
+        let pal = self.pal;
+        let whose = self.whose(p);
+        let this_app = whose.as_ref().is_some_and(|w| w.this_app);
+        let can_kill = p.mine && p.pid > 1 && !this_app;
+        // a second line for whose it is and its arguments, when there's any; Kill goes on it, or before the CPU
+        let two = whose.is_some() || !p.args.is_empty();
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if two { 36.0 } else { 24.0 }), Sense::click());
+        // the row's own hover would end over its Kill button: the pointer's position decides
+        let over = ui.rect_contains_pointer(rect);
+        let painter = ui.painter().clone();
+        if over {
+            painter.rect_filled(rect.shrink2(vec2(6.0, 1.0)), 6.0, Color32::from_white_alpha(8));
+        }
+        let x = rect.left() + LINE_X + 12.0;
+        let right = rect.right() - 16.0;
+        let pct_right = right - 66.0;
+        let (y1, y2) = (rect.top() + 11.0, rect.top() + 26.0);
+        let y1 = if two { y1 } else { rect.center().y };
+        let font = FontId::proportional(11.5);
+        let cpu = if p.cpu >= 10.0 { format!("{:.0}%", p.cpu) } else { format!("{:.1}%", p.cpu) };
+        let (cpu_col, mem_col) = if sort == Sort::Cpu { (pal.fg, pal.fg_muted) } else { (pal.fg_muted, pal.fg) };
+        painter.text(pos2(pct_right, y1), Align2::RIGHT_CENTER, cpu, font.clone(), cpu_col);
+        painter.text(pos2(right, y1), Align2::RIGHT_CENTER, crate::sysmon::mem_short(p.mem), font, mem_col);
+        let kill_w = 40.0;
+        let kill_at = if two { pos2(right - kill_w, y2 - 9.0) } else { pos2(pct_right - 46.0 - kill_w, y1 - 9.0) };
+        let name_end = if over && can_kill && !two { kill_at.x - 8.0 } else { pct_right - 46.0 };
+        let g = elided(ui, &p.name, FontId::proportional(12.5), pal.fg, name_end - x);
+        painter.galley(pos2(x, y1 - g.size().y / 2.0), g, pal.fg);
+        // line 2: whose it is, then its arguments
+        let end = if over && can_kill { right - kill_w - 8.0 } else { right };
+        let small = FontId::proportional(11.0);
+        let mut x2 = x;
+        if let Some(w) = &whose {
+            let g = elided(ui, &w.label, small.clone(), pal.bg_work, end - x2);
+            let gw = g.size().x;
+            painter.galley(pos2(x2, y2 - g.size().y / 2.0), g, pal.bg_work);
+            x2 += gw + 8.0;
+        }
+        if end - x2 > 30.0 && !p.args.is_empty() {
+            let g = elided(ui, &p.args, small.clone(), pal.fg_dim, end - x2);
+            painter.galley(pos2(x2, y2 - g.size().y / 2.0), g, pal.fg_dim);
+        }
+        let mut kill = None;
+        if over && can_kill {
+            let kr = Rect::from_min_size(kill_at, vec2(kill_w, 18.0));
+            let k = ui.interact(kr, egui::Id::unique(("proc-kill", p.pid)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            painter.rect_filled(kr, 9.0, alpha(pal.danger, if k.hovered() { 0.32 } else { 0.16 }));
+            painter.text(kr.center(), Align2::CENTER_CENTER, "Kill", small, pal.danger);
+            if k.clicked() {
+                kill = Some(false);
+            }
+        }
+        let mut tip = format!("{} · pid {}", p.name, p.pid);
+        if !p.args.is_empty() {
+            tip += &format!("\n{}", p.args);
+        }
+        tip += &format!("\nCPU {:.1}% (of one core) · memory {}", p.cpu, crate::sysmon::mem_short(p.mem));
+        if let Some(w) = whose.as_ref().filter(|w| !w.note.is_empty()) {
+            tip += &format!("\n{}", w.note);
+        }
+        if this_app {
+            tip += "\nThis app: it isn't killed from here.";
+        } else if !can_kill {
+            tip += "\nIt belongs to another user (root?): this app can't kill it.";
+        }
+        let resp = resp.on_hover_text(tip);
+        let line = format!("{} {}", p.name, p.args).trim().to_string();
+        resp.context_menu(|ui| {
+            if ui.add_enabled(can_kill, egui::Button::new("Kill…")).clicked() {
+                kill = Some(false);
+            }
+            if ui.add_enabled(can_kill, egui::Button::new("Force kill…")).clicked() {
+                kill = Some(true);
+            }
+            ui.separator();
+            if let Some(i) = whose.as_ref().and_then(|w| w.tab) {
+                if ui.button("Go to its tab").clicked() {
+                    acts.push(Act::Select(i));
+                }
+            }
+            if ui.button("Copy command").clicked() {
+                ui.ctx().copy_text(line.clone());
+            }
+            if ui.button("Copy pid").clicked() {
+                ui.ctx().copy_text(p.pid.to_string());
+            }
+        });
+        if let Some(force) = kill {
+            self.kill_ask = Some(KillAsk { p: p.clone(), force });
+        }
+    }
+
+    /// whose a process is: this app, a tab's shell, Claude (in a tab or outside), or something one of them started
+    fn whose(&self, p: &crate::sysmon::Proc) -> Option<Whose> {
+        if p.pid == std::process::id() {
+            return Some(Whose { label: "this app".into(), note: String::new(), tab: None, this_app: true });
+        }
+        let short = |t: String| if t.chars().count() > 32 { t.chars().take(31).collect::<String>() + "…" } else { t };
+        let tab_of = |pid: u32| self.tabs.iter().position(|t| t.term.pid == pid);
+        let tab_name = |i: usize| short(self.tab_title(&self.tabs[i]));
+        let session = |path: &String| self.sessions.iter().find(|s| &s.path == path).map(cs::title).filter(|t| !t.is_empty()).map(short).unwrap_or_else(|| "a session".into());
+        let w = |label: String, note: String, tab: Option<usize>| Some(Whose { label, note, tab, this_app: false });
+        if let Some(i) = tab_of(p.pid) {
+            let t = tab_name(i);
+            return w(format!("shell · tab “{t}”"), format!("It is the shell of the tab “{t}”: the tab closes."), Some(i));
+        }
+        let in_tab = p.ancestors.iter().find_map(|&a| tab_of(a));
+        if let Some(path) = self.claudes.get(&p.pid) {
+            return match in_tab {
+                Some(i) => {
+                    let t = tab_name(i);
+                    w(format!("Claude · tab “{t}”"), format!("It is Claude in the tab “{t}”: Claude stops there; the session can be resumed."), Some(i))
+                }
+                None => {
+                    let t = session(path);
+                    w(format!("Claude · “{t}”"), format!("It is Claude Code running “{t}” outside this app; the session can be resumed."), None)
+                }
+            };
+        }
+        if let Some(i) = in_tab {
+            let t = tab_name(i);
+            return w(format!("from tab “{t}”"), format!("It was started in the tab “{t}”."), Some(i));
+        }
+        let path = p.ancestors.iter().find_map(|a| self.claudes.get(a))?;
+        let t = session(path);
+        w(format!("from Claude · “{t}”"), format!("Claude Code started it in “{t}”, outside this app."), None)
+    }
+
+    /// One MACHINE row: name, a bar, the percentage and an extra (temperature or used/total). list: the row opens
+    /// a process list (Some(open)), clickable then.
+    fn meter(&self, ui: &mut egui::Ui, name: &str, value: Option<f32>, extra: Option<(String, Color32)>, tip: &str, list: Option<bool>) -> egui::Response {
+        let pal = self.pal;
+        let sense = if list.is_some() { Sense::click() } else { Sense::hover() };
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), sense);
+        let p = ui.painter();
+        if list == Some(true) || list.is_some() && resp.hovered() {
+            p.rect_filled(rect.shrink2(vec2(6.0, 0.5)), 6.0, Color32::from_white_alpha(if list == Some(true) { 12 } else { 8 }));
+        }
+        let (y, right) = (rect.center().y, rect.right() - 16.0);
+        let font = FontId::proportional(11.5);
+        p.text(pos2(rect.left() + LINE_X + 12.0, y), Align2::LEFT_CENTER, name, FontId::proportional(11.0), pal.fg_muted);
+        if let Some((t, col)) = extra {
+            p.text(pos2(right, y), Align2::RIGHT_CENTER, t, font.clone(), col);
+        }
+        let pct_right = right - 66.0;
+        let pct = value.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "–".into());
+        p.text(pos2(pct_right, y), Align2::RIGHT_CENTER, pct, font, pal.fg);
+        let (x0, x1) = (rect.left() + LINE_X + 54.0, pct_right - 40.0);
+        if x1 - x0 >= 24.0 {
+            let track = Rect::from_min_max(pos2(x0, y - 2.5), pos2(x1, y + 2.5));
+            p.rect_filled(track, 2.5, Color32::from_white_alpha(14));
+            if let Some(v) = value.filter(|v| *v > 0.0) {
+                let w = (track.width() * v.min(100.0) / 100.0).max(3.0);
+                p.rect_filled(Rect::from_min_size(track.min, vec2(w, track.height())), 2.5, load_color(&pal, v));
+            }
+        }
+        let resp = resp.on_hover_text(tip);
+        if list.is_some() { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
     }
 
     fn connectors(&self, ui: &egui::Ui, top: f32, mids: &[(f32, Color32)]) {
@@ -1020,6 +1468,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(ui.available_width()); // nothing may widen the tree past the panel
             ui.spacing_mut().item_spacing.y = 0.0;
+            self.machine(ui, acts);
             let waiting = self.tabs.iter().filter(|t| t.state == State::Waiting).count();
             let badge = (waiting > 0).then(|| (format!("{waiting} waiting"), pal.wait));
             let (top, click) = self.section(ui, &format!("OPEN · {}", self.tabs.len()), badge, self.ui.folded[0]);
@@ -1038,15 +1487,22 @@ impl App {
                     let status = match t.state {
                         State::Running => Some(("Running".to_string(), pal.run, Tag::Pill)),
                         State::Waiting => Some(("Waiting".to_string(), pal.wait, Tag::Pill)),
+                        State::Background if t.bg.is_empty() => Some(("Scheduled".to_string(), pal.bg_work, Tag::Pill)),
+                        State::Background => Some((format!("Background · {}", t.bg.len()), pal.bg_work, Tag::Pill)),
                         State::Idle => None, // nothing to say: less text
                     };
-                    (kind, self.tab_title(t), format!("{}{branch}", cs::tilde(&cwd)), info.map(|s| s.ctx).filter(|c| *c > 0), status,
+                    (kind, self.tab_title(t), format!("{}{branch}", cs::tilde(&cwd)), info.filter(|s| s.ctx > 0).map(|s| (s.ctx, s.window)), status,
                      self.sel == Some(i), t.session.clone(), t.term.pid, cwd)
+                };
+                let jobs = match self.tabs[i].jobs() {
+                    0 => None,
+                    1 => Some("1 job".to_string()),
+                    n => Some(format!("{n} jobs")),
                 };
                 let chip = (i < 9).then(|| k(&format!("Alt {}", i + 1)));
                 let key = sid.clone().unwrap_or_else(|| format!("tab-{}", self.tabs[i].id));
                 let icon = self.icons.for_session(&key, &cwd, &title);
-                let d = RowData { kind, icon, title: &title, sub, top_right: status, ctx, chip, selected, dim: false };
+                let d = RowData { kind, icon, title: &title, sub, top_right: status, jobs, ctx, chip, selected, dim: false };
                 // the selected tab's card goes under its row and details, painted once their height is known
                 let card = ui.painter().add(egui::Shape::Noop);
                 let (resp, mid) = self.row(ui, &d);
@@ -1057,6 +1513,12 @@ impl App {
                 if resp.clicked() {
                     acts.push(Act::Select(i));
                 }
+                let resp = if self.tabs[i].bg.is_empty() {
+                    resp
+                } else {
+                    let lines: Vec<String> = self.tabs[i].bg.iter().map(|b| format!("{}: {}", b.kind, b.what)).collect();
+                    resp.on_hover_text(format!("Running in the background:\n{}", lines.join("\n")))
+                };
                 let pinned = self.icons.pinned(&key).is_some();
                 resp.context_menu(|ui| {
                     if ui.button("Change icon…").clicked() {
@@ -1130,9 +1592,9 @@ impl App {
                 };
                 let title = cs::title(s);
                 // context only when it matters (≥200k): less text in the list
-                let ctx = Some(s.ctx).filter(|c| *c >= 200_000);
+                let ctx = (cs::ctx_level(s.ctx, s.window) > 0).then_some((s.ctx, s.window));
                 let icon = self.icons.for_session(&s.id, &cwd, &title);
-                let d = RowData { kind, icon, title: &title, sub: format!("{}{branch}", cs::tilde(&cwd)), top_right, ctx, chip: None, selected: false, dim: true };
+                let d = RowData { kind, icon, title: &title, sub: format!("{}{branch}", cs::tilde(&cwd)), top_right, jobs: None, ctx, chip: None, selected: false, dim: true };
                 let (resp, mid) = self.row(ui, &d);
                 mids.push((mid, pal.guide));
                 let resp = resp.on_hover_text(s.last_prompt.clone().unwrap_or_default());
@@ -1193,20 +1655,35 @@ impl App {
                             ui.add(small(format!("{model} · {} prompts · {:.1} MB", s.prompts, s.size as f64 / 1e6), pal.fg_muted));
                             // context bar; id, pid and the hint live in its tooltip
                             let (bar, bar_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
-                            let col = pal.ctx_color(s.ctx);
+                            let window = if s.window == 0 { cs::FULL_CONTEXT } else { s.window };
+                            let col = pal.ctx_color(s.ctx, window);
                             let track = Rect::from_min_size(pos2(bar.left(), bar.center().y - 3.0), vec2(bar.width() - 74.0, 6.0));
                             ui.painter().rect_filled(track, 3.0, pal.border);
-                            let frac = (s.ctx as f32 / 1_000_000.0).clamp(0.0, 1.0);
+                            let frac = (s.ctx as f32 / window as f32).clamp(0.0, 1.0);
                             ui.painter().rect_filled(Rect::from_min_size(track.min, vec2(track.width() * frac, 6.0)), 3.0, col);
-                            ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, format!("{}k / 1M", (s.ctx + 500) / 1000), FontId::proportional(12.0), col);
+                            ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, format!("{}k / {}", (s.ctx + 500) / 1000, cs::tokens_short(window)), FontId::proportional(12.0), col);
                             let now = chrono::Utc::now().timestamp();
-                            let mut tip = format!("Last turn's context: {}k tokens\nSession {} · pid {pid}\nStarted {} · active {} ago", (s.ctx + 500) / 1000, s.id, cs::local(&s.first_ts), cs::ago(&s.last_ts, now));
-                            if s.ctx >= 400_000 {
+                            let mut tip = format!(
+                                "Last turn's context: {}k tokens\nAuto-compact window: {} (Claude Code settings)\nSession {} · pid {pid}\nStarted {} · active {} ago",
+                                (s.ctx + 500) / 1000,
+                                cs::tokens_short(window),
+                                s.id,
+                                cs::local(&s.first_ts),
+                                cs::ago(&s.last_ts, now)
+                            );
+                            if cs::ctx_level(s.ctx, window) == 2 {
                                 tip.push_str("\nEvery turn resends the whole context: /compact or a new session costs less");
                             }
                             bar_resp.on_hover_text(tip);
                         } else {
                             ui.add(small(format!("new session · {}", cs::tilde(cwd)), pal.fg_muted));
+                        }
+                        let t = &self.tabs[i];
+                        if !t.bg.is_empty() {
+                            let what: Vec<&str> = t.bg.iter().map(|b| b.what.as_str()).collect();
+                            ui.add(small(format!("Background: {}", what.join(" · ")), pal.bg_work));
+                        } else if t.crons > 0 {
+                            ui.add(small(format!("{} scheduled wakeup{}", t.crons, if t.crons == 1 { "" } else { "s" }), pal.bg_work));
                         }
                         ui.add_space(2.0);
                         // wraps instead of clipping when the tree is narrow
@@ -1278,6 +1755,7 @@ impl App {
             let dot = match self.tabs[i].state {
                 State::Running => Some(pal.run),
                 State::Waiting => Some(pal.wait),
+                State::Background => Some(pal.bg_work),
                 State::Idle => None,
             };
             if let Some(c) = dot {
@@ -1309,6 +1787,50 @@ impl App {
         if r.on_hover_text(&k("New session (Ctrl+Shift+T)")).clicked() {
             acts.push(Act::NewDlg(None));
         }
+    }
+
+    /// While a tab's claude starts (seconds for a long session), a spinner line where its output will begin,
+    /// as a Node CLI shows while it works, instead of an empty black terminal. Keys typed meanwhile still go
+    /// to the terminal; the line goes as soon as anything is drawn.
+    fn loading(&self, ui: &egui::Ui, rect: Rect, t: &Tab, font: &FontId) {
+        const DOTS: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let now = ui.input(|i| i.time);
+        let p = ui.painter_at(rect);
+        // over the whole terminal: the cursor block isn't drawn at the line's start
+        p.rect_filled(rect, 0.0, self.tpal.bg);
+        let what = match &t.session {
+            Some(_) => format!("Resuming {}", self.tab_title(t)),
+            None => "Starting Claude Code".to_string(),
+        };
+        let mut details = vec![cs::tilde(&t.cwd)];
+        if let Some(i) = self.info(&t.session).filter(|i| i.ctx > 0) {
+            details.push(format!("{}k tokens", (i.ctx + 500) / 1000));
+        }
+        let secs = (now - t.opened).max(0.0);
+        if secs >= 1.0 {
+            details.push(format!("{}s", secs as u64));
+        }
+        let (cw, lh) = ui.fonts_mut(|f| (f.glyph_width(font, 'M'), f.row_height(font)));
+        let origin = (rect.min + vec2(term::PAD, term::PAD)).round_to_pixels(ui.pixels_per_point());
+        // the spinner: the "dots" frames of Node's cli-spinners, drawn as dots on whole pixels (fonts draw braille
+        // small and high). Braille bits 0–2 are the left column top to bottom, 3–5 the right one.
+        let bits = DOTS[(now * 12.5) as usize % DOTS.len()] as u32 - 0x2800;
+        let ppp = ui.pixels_per_point();
+        let px = |v: f32| (v * ppp).floor() / ppp + 0.5 / ppp;
+        let step = ((lh * 0.27 * ppp).round() / ppp).max(4.0 / ppp);
+        let center = pos2(px(origin.x + cw * 0.5), px(origin.y + lh * 0.5));
+        for bit in (0..6).filter(|b| bits & (1 << b) != 0) {
+            let (col, row) = ((bit / 3) as f32, (bit % 3) as f32);
+            p.circle_filled(center + vec2((col - 0.5) * step, (row - 1.0) * step), step * 0.36, self.pal.accent);
+        }
+        let fmt = |c: Color32| egui::TextFormat { font_id: font.clone(), color: c, ..Default::default() };
+        let mut job = egui::text::LayoutJob::default();
+        job.append(&what, 0.0, fmt(self.tpal.fg));
+        job.append(&format!("\n{}", details.join(" · ")), 0.0, fmt(self.pal.fg_dim));
+        let left = 2.0 * cw;
+        job.wrap = egui::text::TextWrapping { max_width: rect.width() - 2.0 * term::PAD - left, max_rows: 2, break_anywhere: true, overflow_character: Some('…') };
+        p.galley(origin + vec2(left, 0.0), ui.painter().layout_job(job), self.tpal.fg);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
@@ -1469,11 +1991,13 @@ impl App {
     fn confirm_dialogs(&mut self, ctx: &egui::Context) {
         let pal = self.pal;
         if self.quit_ask {
-            let busy: Vec<String> = self.tabs.iter().filter(|t| t.state == State::Running).map(|t| self.tab_title(t)).collect();
+            let busy: Vec<String> = self.tabs.iter().filter_map(|t| Some(format!("•  “{}”: {}", self.tab_title(t), t.at_stake()?))).collect();
             let (body, hint) = match busy.len() {
                 0 => ("Claude has finished in every tab.".to_string(), "Nothing will be interrupted."),
-                1 => (format!("Claude is still working in “{}”.", busy[0]), "Quitting stops it mid-turn; the session can be resumed later."),
-                n => (format!("Claude is still working in {n} tabs: {}.", busy.join(", ")), "Quitting stops them mid-turn; the sessions can be resumed later."),
+                _ => (
+                    format!("Still going on:\n{}", busy.join("\n")),
+                    "Quitting stops all of it: background jobs end with their tab. The sessions can be resumed later.",
+                ),
             };
             match confirm(ctx, &pal, "quit", "Quit Claude Sessions?", &body, hint, "Quit") {
                 Some(true) => {
@@ -1494,8 +2018,14 @@ impl App {
                 self.close_ask = None;
                 return;
             };
-            let body = format!("Claude is still working in “{}”.", self.tab_title(&self.tabs[i]));
-            match confirm(ctx, &pal, "close", "Close this terminal?", &body, "Closing stops it mid-turn; the session can be resumed later.", "Close") {
+            let t = &self.tabs[i];
+            let body = format!("“{}”: {}.", self.tab_title(t), t.at_stake().unwrap_or_else(|| "nothing running".into()));
+            let hint = if t.bg.is_empty() {
+                "Closing stops Claude mid-turn; the session can be resumed later."
+            } else {
+                "Closing stops it all: background jobs end with the tab. The session can be resumed later."
+            };
+            match confirm(ctx, &pal, "close", "Close this terminal?", &body, hint, "Close") {
                 Some(true) => {
                     self.close_ask = None;
                     self.close(i);
@@ -1506,6 +2036,34 @@ impl App {
                     self.refocus_terminal();
                 }
                 None => {}
+            }
+        } else if let Some(k) = self.kill_ask.take() {
+            let name = &k.p.name;
+            let title = if k.force { format!("Force kill “{name}”?") } else { format!("Kill “{name}”?") };
+            let mut body = format!("pid {}", k.p.pid);
+            if !k.p.args.is_empty() {
+                let args: String = k.p.args.chars().take(160).collect();
+                body += &format!(" · {args}{}", if args.len() < k.p.args.len() { "…" } else { "" });
+            }
+            if let Some(w) = self.whose(&k.p).filter(|w| !w.note.is_empty()) {
+                body += &format!("\n{}", w.note);
+            }
+            let hint = if k.force {
+                "It didn't quit when asked. Force kill (SIGKILL) ends it at once: it can't save or clean up."
+            } else {
+                "Asks it to quit (SIGTERM). If it's still running 3 s later, you can force kill it."
+            };
+            match confirm(ctx, &pal, "kill", &title, &body, hint, if k.force { "Force kill" } else { "Kill" }) {
+                Some(true) => {
+                    match crate::sysmon::stop(k.p.pid, k.p.start, k.force) {
+                        Ok(()) if k.force => self.toast(format!("Killed “{name}”"), ctx),
+                        Ok(()) => self.stopping.push((k.p.clone(), self.clock.elapsed().as_secs_f64())),
+                        Err(e) => self.toast(format!("Couldn't kill “{name}”: {e}"), ctx),
+                    }
+                    self.refocus_terminal();
+                }
+                Some(false) => self.refocus_terminal(),
+                None => self.kill_ask = Some(k),
             }
         }
     }
@@ -1530,9 +2088,9 @@ impl eframe::App for App {
         let now = self.clock.elapsed().as_secs_f64();
         if let Some(rx) = &self.scanning {
             match rx.try_recv() {
-                Ok((sessions, running)) => {
+                Ok(scan) => {
                     self.scanning = None;
-                    self.apply_scan(sessions, running);
+                    self.apply_scan(scan);
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scanning = None,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -1546,7 +2104,25 @@ impl eframe::App for App {
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         // every tab's terminal events (a background tab's exit or the replies its shell waits for), and only
         // the tab on screen draws frames for its output
-        let window_shown = ctx.input(|i| i.viewport().visible() != Some(false));
+        let window_shown = ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
+        self.mon.want(window_shown && !self.ui.tree_hidden);
+        self.mon.want_procs(window_shown && !self.ui.tree_hidden && !self.ui.machine_folded && self.procs.is_some());
+        // a process asked to quit: say when it has, or offer to force it after 3 s
+        if !self.stopping.is_empty() {
+            if now - self.stop_check >= 0.25 {
+                self.stop_check = now;
+                for (p, at) in std::mem::take(&mut self.stopping) {
+                    if !crate::sysmon::alive(p.pid, p.start) {
+                        self.toast(format!("“{}” has quit", p.name), ctx);
+                    } else if now - at >= 3.0 && self.kill_ask.is_none() {
+                        self.kill_ask = Some(KillAsk { p, force: true });
+                    } else {
+                        self.stopping.push((p, at));
+                    }
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         for (i, t) in self.tabs.iter_mut().enumerate() {
             t.term.drain_events(ctx, &self.tpal);
             t.term.set_shown(window_shown && self.sel == Some(i));
@@ -1575,9 +2151,10 @@ impl eframe::App for App {
             self.badge = badge;
             crate::notify::set_badge(badge);
         }
-        // quitting while Claude works in a tab stops it mid-turn: ask first. A window close (close button, Alt+F4)
+        // quitting stops Claude mid-turn and every tab's background jobs (a server, a training run): ask first while
+        // any of that goes on. A window close (close button, Alt+F4)
         // is cancelled here; ⌘Q, the Dock's Quit and logout by quit_guard (macOS). The dialog is drawn in ui().
-        let running = if self.demo { 0 } else { self.tabs.iter().filter(|t| t.state == State::Running).count() };
+        let running = if self.demo { 0 } else { self.tabs.iter().filter(|t| t.at_stake().is_some()).count() };
         #[cfg(target_os = "macos")]
         {
             quit_guard::RUNNING.store(running, std::sync::atomic::Ordering::Relaxed);
@@ -1636,7 +2213,14 @@ impl eframe::App for App {
             match self.sel {
                 Some(s) if s < self.tabs.len() => {
                     let tpal = &self.tpal;
-                    self.tabs[s].term.ui(ui, &font, &bold, tpal, self.term_thicken);
+                    let rect = self.tabs[s].term.ui(ui, &font, &bold, tpal, self.term_thicken).rect;
+                    if !self.tabs[s].loaded {
+                        if self.tabs[s].term.has_text() {
+                            self.tabs[s].loaded = true;
+                        } else {
+                            self.loading(ui, rect, &self.tabs[s], &font);
+                        }
+                    }
                 }
                 _ => {
                     let r = ui.max_rect();
