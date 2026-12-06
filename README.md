@@ -69,7 +69,9 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   package, AMD's Tctl, the hottest SoC die sensor on Apple silicon. An Intel GPU's load (i915/xe, which sysinfo lacks)
   is the busiest engine's time from the DRM fdinfo of your processes, as intel_gpu_top reads it.
   `CSA_MACHINE=folded` folds it in a screenshot run.
-  Clicking CPU or RAM lists the 8 processes using the most of it (CPU as % of one core, as top counts it), each with
+  Clicking CPU or RAM lists the 6 processes using the most of it (CPU as % of one core as top counts it, smoothed
+  over two readings so the order doesn't flip on every spike) in a list of fixed height, each in a card of its own,
+  held still ("paused") while the pointer is over it or its menu is open. Each shows
   whose it is: "this app", a tab's shell, "Claude · tab “X”", "from tab “X”" (something started in that tab, like a
   dev server), "Claude · “session”" / "from Claude · …" for claudes outside the app. Its arguments follow; the
   tooltip has the rest. Kill (on hover, or right-click: Kill…, Force kill…, Go to its tab, Copy command / pid) asks

@@ -191,6 +191,13 @@ pub struct App {
     mon: crate::sysmon::Monitor,
     /// the top processes listed under MACHINE (clicking CPU or RAM), sorted by that
     procs: Option<Sort>,
+    /// the processes on screen and their sort: kept while the pointer is over the list (or its menu is open), so
+    /// nothing moves under a click
+    proc_view: Vec<crate::sysmon::Proc>,
+    proc_view_sort: Option<Sort>,
+    /// where the list was last frame, and whether it was held then
+    proc_rect: Rect,
+    proc_held: bool,
     kill_ask: Option<KillAsk>,
     /// processes asked to quit, and when (wall s): those still running after 3 s get a force-kill question
     stopping: Vec<(crate::sysmon::Proc, f64)>,
@@ -353,6 +360,10 @@ impl App {
             clock: std::time::Instant::now(),
             mon: crate::sysmon::Monitor::start(),
             procs: None,
+            proc_view: vec![],
+            proc_view_sort: None,
+            proc_rect: Rect::NOTHING,
+            proc_held: false,
             kill_ask: None,
             stopping: vec![],
             stop_check: 0.0,
@@ -1159,8 +1170,9 @@ impl App {
             return;
         }
         let Some(s) = st else {
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-            ui.painter().text(pos2(r.left() + LINE_X + 12.0, r.center().y), Align2::LEFT_CENTER, "Reading…", FontId::proportional(11.5), pal.fg_dim);
+            // the meters' height already, so OPEN doesn't move when they come
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0 * 21.0), Sense::hover());
+            ui.painter().text(pos2(r.left() + LINE_X + 12.0, r.top() + 10.5), Align2::LEFT_CENTER, "Reading…", FontId::proportional(11.5), pal.fg_dim);
             ui.add_space(8.0);
             return;
         };
@@ -1193,8 +1205,9 @@ impl App {
             tip += &temp_line(s.gpu_temp);
             self.meter(ui, "GPU", s.gpu, temp(s.gpu_temp).or(vram), &tip, None);
         }
-        if let Some(sort) = self.procs {
-            self.processes(ui, &s, sort, acts);
+        match self.procs {
+            Some(sort) => self.processes(ui, &s, sort, acts),
+            None => self.proc_view.clear(),
         }
         ui.add_space(8.0);
     }
@@ -1206,10 +1219,21 @@ impl App {
     /// TOP PROCESSES under the meters: name, CPU, memory, whose it is (a tab, a Claude) and its arguments; Kill on hover
     fn processes(&mut self, ui: &mut egui::Ui, s: &crate::sysmon::Stats, sort: Sort, acts: &mut Vec<Act>) {
         let pal = self.pal;
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        // held while the pointer is over the list or a menu opened from it is up
+        let held = ui.rect_contains_pointer(self.proc_rect) || self.proc_held && egui::Popup::is_any_open(ui.ctx());
+        let fresh = if sort == Sort::Cpu { &s.top_cpu } else { &s.top_mem };
+        if !held || self.proc_view_sort != Some(sort) || self.proc_view.is_empty() {
+            self.proc_view = fresh.iter().take(crate::sysmon::TOP).cloned().collect();
+            self.proc_view_sort = Some(sort);
+        }
+        self.proc_held = held;
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
         let right = r.right() - 16.0;
-        let y = r.center().y + 2.0;
-        ui.painter().text(pos2(r.left() + LINE_X + 12.0, y), Align2::LEFT_CENTER, "TOP PROCESSES", FontId::proportional(10.5), pal.header);
+        let y = r.center().y + 1.0;
+        let head = ui.painter().text(pos2(r.left() + LINE_X + 12.0, y), Align2::LEFT_CENTER, "TOP PROCESSES", FontId::proportional(10.5), pal.header);
+        if held && !self.proc_view.is_empty() {
+            ui.painter().text(pos2(head.right() + 6.0, y), Align2::LEFT_CENTER, "· paused", FontId::proportional(10.5), pal.fg_dim);
+        }
         // the sort, over the list's own columns: CPU under the %, RAM under the GB
         for (label, key, x) in [("CPU", Sort::Cpu, right - 66.0), ("RAM", Sort::Mem, right)] {
             let on = sort == key;
@@ -1218,52 +1242,51 @@ impl App {
             let resp = ui.interact(hit, egui::Id::unique(("proc-sort", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let at = pos2(x - g.size().x, y - g.size().y / 2.0);
             if on {
-                ui.painter().line_segment([pos2(at.x, y + 8.0), pos2(x, y + 8.0)], Stroke::new(1.5, pal.accent));
+                ui.painter().line_segment([pos2(at.x, y + 8.0), pos2(x, y + 8.0)], Stroke::new(1.0, alpha(pal.accent, 0.55)));
             }
             ui.painter().galley(at, g, pal.fg_muted);
             if resp.clicked() {
                 self.procs = Some(key);
             }
         }
-        let list = if sort == Sort::Cpu { &s.top_cpu } else { &s.top_mem };
-        if list.is_empty() {
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-            ui.painter().text(pos2(r.left() + LINE_X + 12.0, r.center().y), Align2::LEFT_CENTER, "Reading…", FontId::proportional(11.5), pal.fg_dim);
+        // a fixed height, whatever is in it: the tabs below stay put
+        let (row_h, gap) = (38.0, 4.0);
+        let n = crate::sysmon::TOP as f32;
+        let (block, _) = ui.allocate_exact_size(vec2(ui.available_width(), n * row_h + (n - 1.0) * gap), Sense::hover());
+        self.proc_rect = block;
+        if self.proc_view.is_empty() {
+            ui.painter().text(pos2(block.left() + LINE_X + 12.0, block.top() + row_h / 2.0), Align2::LEFT_CENTER, "Reading…", FontId::proportional(11.5), pal.fg_dim);
             return;
         }
-        for p in list {
-            self.proc_row(ui, p, sort, acts);
+        for (k, p) in self.proc_view.clone().iter().enumerate() {
+            let rect = Rect::from_min_size(pos2(block.left(), block.top() + k as f32 * (row_h + gap)), vec2(block.width(), row_h));
+            self.proc_row(ui, rect, p, sort, acts);
         }
     }
 
-    fn proc_row(&mut self, ui: &mut egui::Ui, p: &crate::sysmon::Proc, sort: Sort, acts: &mut Vec<Act>) {
+    /// one process in its own card: name, CPU, memory; whose it is and its arguments (or its pid); Kill on hover
+    fn proc_row(&mut self, ui: &mut egui::Ui, rect: Rect, p: &crate::sysmon::Proc, sort: Sort, acts: &mut Vec<Act>) {
         let pal = self.pal;
         let whose = self.whose(p);
         let this_app = whose.as_ref().is_some_and(|w| w.this_app);
         let can_kill = p.mine && p.pid > 1 && !this_app;
-        // a second line for whose it is and its arguments, when there's any; Kill goes on it, or before the CPU
-        let two = whose.is_some() || !p.args.is_empty();
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if two { 36.0 } else { 24.0 }), Sense::click());
+        let resp = ui.interact(rect, egui::Id::unique(("proc-row", p.pid)), Sense::click());
         // the row's own hover would end over its Kill button: the pointer's position decides
         let over = ui.rect_contains_pointer(rect);
         let painter = ui.painter().clone();
-        if over {
-            painter.rect_filled(rect.shrink2(vec2(6.0, 1.0)), 6.0, Color32::from_white_alpha(8));
-        }
+        painter.rect_filled(rect.shrink2(vec2(8.0, 0.0)), 6.0, Color32::from_white_alpha(if over { 10 } else { 4 }));
         let x = rect.left() + LINE_X + 12.0;
         let right = rect.right() - 16.0;
         let pct_right = right - 66.0;
-        let (y1, y2) = (rect.top() + 11.0, rect.top() + 26.0);
-        let y1 = if two { y1 } else { rect.center().y };
+        let (y1, y2) = (rect.top() + 12.0, rect.top() + 27.0);
         let font = FontId::proportional(11.5);
         let cpu = if p.cpu >= 10.0 { format!("{:.0}%", p.cpu) } else { format!("{:.1}%", p.cpu) };
         let (cpu_col, mem_col) = if sort == Sort::Cpu { (pal.fg, pal.fg_muted) } else { (pal.fg_muted, pal.fg) };
         painter.text(pos2(pct_right, y1), Align2::RIGHT_CENTER, cpu, font.clone(), cpu_col);
         painter.text(pos2(right, y1), Align2::RIGHT_CENTER, crate::sysmon::mem_short(p.mem), font, mem_col);
         let kill_w = 40.0;
-        let kill_at = if two { pos2(right - kill_w, y2 - 9.0) } else { pos2(pct_right - 46.0 - kill_w, y1 - 9.0) };
-        let name_end = if over && can_kill && !two { kill_at.x - 8.0 } else { pct_right - 46.0 };
-        let g = elided(ui, &p.name, FontId::proportional(12.5), pal.fg, name_end - x);
+        let kill_at = pos2(right - kill_w, y2 - 9.0);
+        let g = elided(ui, &p.name, FontId::proportional(12.5), pal.fg, pct_right - 46.0 - x);
         painter.galley(pos2(x, y1 - g.size().y / 2.0), g, pal.fg);
         // line 2: whose it is, then its arguments
         let end = if over && can_kill { right - kill_w - 8.0 } else { right };
@@ -1275,8 +1298,9 @@ impl App {
             painter.galley(pos2(x2, y2 - g.size().y / 2.0), g, pal.bg_work);
             x2 += gw + 8.0;
         }
-        if end - x2 > 30.0 && !p.args.is_empty() {
-            let g = elided(ui, &p.args, small.clone(), pal.fg_dim, end - x2);
+        let rest = if p.args.is_empty() && whose.is_none() { format!("pid {}", p.pid) } else { p.args.clone() };
+        if end - x2 > 30.0 && !rest.is_empty() {
+            let g = elided(ui, &rest, small.clone(), pal.fg_dim, end - x2);
             painter.galley(pos2(x2, y2 - g.size().y / 2.0), g, pal.fg_dim);
         }
         let mut kill = None;
@@ -1386,11 +1410,12 @@ impl App {
         p.text(pos2(pct_right, y), Align2::RIGHT_CENTER, pct, font, pal.fg);
         let (x0, x1) = (rect.left() + LINE_X + 54.0, pct_right - 40.0);
         if x1 - x0 >= 24.0 {
-            let track = Rect::from_min_max(pos2(x0, y - 2.5), pos2(x1, y + 2.5));
-            p.rect_filled(track, 2.5, Color32::from_white_alpha(14));
+            // thin and quiet: the numbers say it, the bar only hints
+            let track = Rect::from_min_max(pos2(x0, y - 1.5), pos2(x1, y + 1.5));
+            p.rect_filled(track, 1.5, Color32::from_white_alpha(9));
             if let Some(v) = value.filter(|v| *v > 0.0) {
-                let w = (track.width() * v.min(100.0) / 100.0).max(3.0);
-                p.rect_filled(Rect::from_min_size(track.min, vec2(w, track.height())), 2.5, load_color(&pal, v));
+                let w = (track.width() * v.min(100.0) / 100.0).max(2.0);
+                p.rect_filled(Rect::from_min_size(track.min, vec2(w, track.height())), 1.5, alpha(load_color(&pal, v), 0.55));
             }
         }
         let resp = resp.on_hover_text(tip);

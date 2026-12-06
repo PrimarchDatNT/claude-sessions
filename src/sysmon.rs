@@ -52,7 +52,7 @@ pub struct Proc {
 }
 
 /// how many processes the list shows
-pub const TOP: usize = 8;
+pub const TOP: usize = 6;
 
 pub struct Monitor {
     latest: Arc<Mutex<Option<Stats>>>,
@@ -98,16 +98,20 @@ fn sample_loop(out: &Mutex<Option<Stats>>, wanted: &AtomicBool, procs_wanted: &A
     let mut primed = false;
     // the processes, only while their list is open (dropped when it closes: 2000 processes are a few MB)
     let mut procs: Option<System> = None;
+    // each process's CPU, smoothed over the last readings: the list's order doesn't flip on every spike
+    let mut smooth: HashMap<u32, f32> = HashMap::new();
     loop {
         if !wanted.load(Ordering::Relaxed) {
             primed = false;
             procs = None;
+            smooth.clear();
             std::thread::sleep(Duration::from_millis(400));
             continue;
         }
         let list = procs_wanted.load(Ordering::Relaxed);
         if !list {
             procs = None;
+            smooth.clear();
         }
         // loads are measured between two readings: take the first one now rather than show a 0 % (or the
         // average since the tree was last on screen) for the first 2 s
@@ -143,7 +147,7 @@ fn sample_loop(out: &Mutex<Option<Stats>>, wanted: &AtomicBool, procs_wanted: &A
         let (top_cpu, top_mem) = match procs.as_mut() {
             Some(p) => {
                 refresh_procs(p);
-                top(p)
+                top(p, &mut smooth)
             }
             None => Default::default(),
         };
@@ -189,20 +193,28 @@ fn refresh_procs(sys: &mut System) {
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, proc_kind());
 }
 
-/// the TOP processes by CPU and by memory
-fn top(sys: &System) -> (Vec<Proc>, Vec<Proc>) {
+/// the TOP processes by CPU (smoothed: half the last reading, half what came before) and by memory
+fn top(sys: &System, smooth: &mut HashMap<u32, f32>) -> (Vec<Proc>, Vec<Proc>) {
     let me = unsafe { libc::getuid() };
     let parents: HashMap<u32, u32> = sys.processes().iter().filter_map(|(pid, p)| Some((pid.as_u32(), p.parent()?.as_u32()))).collect();
     let all: Vec<&Process> = sys.processes().values().filter(|p| p.thread_kind().is_none()).collect();
+    *smooth = all
+        .iter()
+        .map(|p| {
+            let pid = p.pid().as_u32();
+            (pid, smooth.get(&pid).map_or(p.cpu_usage(), |before| (before + p.cpu_usage()) / 2.0))
+        })
+        .collect();
+    let cpu = |p: &Process| smooth.get(&p.pid().as_u32()).copied().unwrap_or(0.0);
     let pick = |key: &dyn Fn(&Process) -> f64| -> Vec<Proc> {
         let mut v = all.clone();
         v.sort_by(|a, b| key(b).total_cmp(&key(a)));
-        v.into_iter().take(TOP).map(|p| proc_of(p, me, &parents)).collect()
+        v.into_iter().take(TOP).map(|p| proc_of(p, cpu(p), me, &parents)).collect()
     };
-    (pick(&|p| p.cpu_usage() as f64), pick(&|p| p.memory() as f64))
+    (pick(&|p| cpu(p) as f64), pick(&|p| p.memory() as f64))
 }
 
-fn proc_of(p: &Process, me: u32, parents: &HashMap<u32, u32>) -> Proc {
+fn proc_of(p: &Process, cpu: f32, me: u32, parents: &HashMap<u32, u32>) -> Proc {
     let pid = p.pid().as_u32();
     let mut ancestors = vec![];
     let mut at = pid;
@@ -218,7 +230,7 @@ fn proc_of(p: &Process, me: u32, parents: &HashMap<u32, u32>) -> Proc {
         pid,
         name: proc_name(&p.name().to_string_lossy(), cmd.first().map(String::as_str)),
         args: args_line(&cmd, &std::env::var("HOME").unwrap_or_default()),
-        cpu: p.cpu_usage(),
+        cpu,
         mem: p.memory(),
         mine: p.user_id().is_some_and(|u| **u == me),
         start: p.start_time(),
