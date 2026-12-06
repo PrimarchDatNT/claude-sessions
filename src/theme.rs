@@ -112,14 +112,27 @@ pub fn install_fonts(ctx: &egui::Context, mono_pattern: Option<&str>) {
         mono_fallbacks.insert(0, "mono".into());
         fonts.families.insert(FontFamily::Monospace, mono_fallbacks.clone());
     }
-    // macOS: Apple Symbols last, for the symbols Claude Code draws (⏺ ⎿ ✻ …) that the mono font lacks
+    // macOS: the symbols Claude Code draws that the mono font lacks come from the fonts a mac terminal takes them
+    // from (Menlo ✻, Apple Symbols ⎿, STIX Two Math ⏺ ⏵), right after it: ahead of egui's own fonts and of its
+    // system-font discovery, which picks Apple Color Emoji for ⏺ (a blue emoji box that ignores the text color)
+    // and drew nothing for ✻.
     if cfg!(target_os = "macos") {
-        if let Ok(b) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
-            fonts.font_data.insert("symbols".into(), Arc::new(FontData::from_owned(b)));
-            mono_fallbacks.push("symbols".into());
-            fonts.families.insert(FontFamily::Monospace, mono_fallbacks.clone());
-            fonts.families.entry(FontFamily::Proportional).or_default().push("symbols".into());
+        let mut at = mono_fallbacks.iter().position(|f| f == "mono").map_or(0, |i| i + 1);
+        let symbol_fonts = [
+            ("menlo", "/System/Library/Fonts/Menlo.ttc"),
+            ("symbols", "/System/Library/Fonts/Apple Symbols.ttf"),
+            ("stix", "/System/Library/Fonts/Supplemental/STIXTwoMath.otf"),
+        ];
+        for (name, path) in symbol_fonts {
+            if let Ok(b) = std::fs::read(path) {
+                // Menlo.ttc: face 0 is Regular
+                fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(b)));
+                mono_fallbacks.insert(at, name.into());
+                at += 1;
+                fonts.families.entry(FontFamily::Proportional).or_default().push(name.into());
+            }
         }
+        fonts.families.insert(FontFamily::Monospace, mono_fallbacks.clone());
     }
     let mut bold = mono_fallbacks.clone();
     if let Some(b) = mono_bold {

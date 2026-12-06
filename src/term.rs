@@ -906,13 +906,18 @@ impl Terminal {
         }
     }
 
-    /// The visible screen as text, one line per row.
-    /// the program has drawn something: a visible character on screen (escape sequences, spaces and the
+    /// An IME composition is showing (its preedit text).
+    pub fn composing(&self) -> bool {
+        !self.preedit.is_empty()
+    }
+
+    /// The program has drawn something: a visible character on screen (escape sequences, spaces and the
     /// cursor alone don't count). Until then the app shows its loading line in place of an empty terminal.
     pub fn has_text(&self) -> bool {
         grid_has_text(&self.term.lock())
     }
 
+    /// The visible screen as text, one line per row.
     pub fn screen_text(&self) -> String {
         let term = self.term.lock();
         let grid = term.grid();

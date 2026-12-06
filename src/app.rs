@@ -2106,6 +2106,16 @@ impl eframe::App for App {
         !self.demo
     }
 
+    /// Wayland (KWin's text-input-v3): egui-winit sets the IME cursor area again on every frame that had any input
+    /// event, KWin answers each with an empty preedit, and that event asks for the next frame: an endless 60 fps
+    /// loop (~15 % of a core with nothing on screen changing). An empty preedit means nothing while no tab is
+    /// composing, so it's dropped before egui sees it; one that ends a composition still goes through.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if !self.tabs.iter().any(|t| t.term.composing()) {
+            raw_input.events.retain(|e| !matches!(e, egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) if text.is_empty()));
+        }
+    }
+
     /// Runs before every ui() and also while the window is hidden (covered, minimized, another Space on macOS),
     /// when eframe skips ui(): hook events, notifications and tab cleanup must not wait for the window to show.
     /// Times from the wall clock: egui's input time stands still while the window is hidden.
