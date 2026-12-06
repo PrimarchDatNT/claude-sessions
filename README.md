@@ -25,6 +25,8 @@ Same app, with these differences (Rust 1.85+, `brew install librsvg` for the ico
   `alias cl=` in ~/.zshrc (or .bashrc) stands for, else `claude`.
 - Terminal look and font from the Ghostty config (~/.config/ghostty/config: background, foreground, palette, font-family,
   font-style, font-size) when there is no Konsole profile; fonts found through Homebrew's fc-match.
+- The terminal's own colors, over that look (Ghostty and Konsole stay as they are): ~/.config/claude-sessions/terminal.toml
+  with `foreground = "#A9B7C6"` and/or `background = "#080808"` (`#RRGGBBAA` works too, alpha ignored); read at start.
 - Keys: ⌘ in place of Ctrl+Shift (⌘T new · ⌘W close · ⌘K search · ⌘J next waiting · ⌘B tree) and of Alt (⌘1–9);
   ⌘⇧[ / ⌘⇧] prev/next tab. ⌘C copies the selection (Ctrl+C is the interrupt), ⌘V pastes (an image → ^V for Claude),
   ⌘←/→ line start/end, ⌘⌫ delete to line start. Ctrl+Shift shortcuts keep working.

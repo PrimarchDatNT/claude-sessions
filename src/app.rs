@@ -326,9 +326,13 @@ impl App {
         let claude = default_claude();
         let mut app = Self {
             pal,
-            tpal: match &konsole {
-                Some(k) => term::Palette { selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..k.palette.clone() },
-                None => term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
+            tpal: {
+                let mut t = match &konsole {
+                    Some(k) => term::Palette { selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..k.palette.clone() },
+                    None => term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
+                };
+                term::apply_own_colors(&mut t);
+                t
             },
             sessions: vec![],
             elsewhere: HashMap::new(),
