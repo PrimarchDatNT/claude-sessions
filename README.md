@@ -82,6 +82,10 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
 - While a tab's claude starts (a long session takes seconds), the terminal shows a spinner line, as a Node CLI
   does: what it resumes, the folder, the session's tokens and the seconds so far; it goes at claude's first output.
   Screenshot of it: `CSA_LOADING=1 CSA_SCREENSHOT=out.png claude-sessions`.
+- Drawing the terminal: each screen row's shapes are kept, keyed by the row's cells, so a frame lays out only the rows
+  that changed (rows that only scrolled up are reused). Backgrounds go first and text over them, so a glyph reaching
+  into the next cell isn't cut off. Cost per frame, without a window:
+  `cargo test --release paint_bench -- --ignored --nocapture` (`BENCH_SIZE=1900x1300`, `BENCH_FRAMES=3000`).
 - A tab runs `fish -C "cl --resume ID"` in the session's dir (`cl` = claude --dangerously-skip-permissions);
   `exit` in the shell closes the tab. Closing the app sends SIGHUP to every tab (claude exits; sessions stay resumable).
 - Status from Claude Code hooks: `claude-sessions install-hooks` registers `claude-sessions hook` for UserPromptSubmit,

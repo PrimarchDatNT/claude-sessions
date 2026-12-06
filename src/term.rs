@@ -87,6 +87,56 @@ pub struct Terminal {
     hover_link: Vec<Point>,
     pub focus_next: bool,
     shown: Arc<AtomicBool>,
+    rows: RowCache,
+}
+
+/// One cell as the row cache sees it: everything that decides its pixels. Blank cells on the default
+/// background are left out.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CellLook {
+    col: u16,
+    c: char,
+    /// combining characters drawn on it
+    zw: Option<Box<[char]>>,
+    fg: Color32,
+    bg: Color32,
+    bold: bool,
+    underline: bool,
+    wide: bool,
+}
+
+/// What turns a row's cells into shapes besides the cells: when any of it changes, every cached row goes.
+#[derive(Clone, PartialEq)]
+struct RowParams {
+    cell: Vec2,
+    advance: (f32, f32),
+    font: FontId,
+    bold: FontId,
+    /// the second, half-opacity pass of font-thicken, this far right (0: none)
+    thick: f32,
+    bg: Color32,
+    ppp: f32,
+}
+
+/// The shapes of the rows on screen, keyed by their cells. A row that didn't change, or only moved (output
+/// scrolling up), is drawn from here: only new rows are laid out. While Claude works that is the spinner
+/// line and the few lines below it, not the whole screen every frame.
+#[derive(Default)]
+struct RowCache {
+    params: Option<RowParams>,
+    rows: HashMap<u64, CachedRow, rustc_hash::FxBuildHasher>,
+    /// the pass that last drew this terminal, and egui's glyph atlas fill after it
+    pass: u64,
+    fill: f32,
+    /// cells per screen row, reused every frame
+    grid: Vec<Vec<CellLook>>,
+}
+
+struct CachedRow {
+    cells: Vec<CellLook>,
+    /// relative to the row's top-left corner
+    shapes: Vec<egui::Shape>,
+    pass: u64,
 }
 
 /// Children are listed per thread (/proc/PID/task/TID/children) and fish is multi-threaded: read them all.
@@ -435,6 +485,7 @@ impl Terminal {
             hover_link: Vec::new(),
             focus_next: true,
             shown,
+            rows: RowCache::default(),
         })
     }
 
@@ -753,112 +804,97 @@ impl Terminal {
         });
     }
 
-    fn paint(&self, ui: &egui::Ui, rect: Rect, font: &FontId, bold: &FontId, pal: &Palette, focused: bool, thicken: bool) {
+    fn paint(&mut self, ui: &egui::Ui, rect: Rect, font: &FontId, bold: &FontId, pal: &Palette, focused: bool, thicken: bool) {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, pal.bg);
-        let term = self.term.lock();
-        let content = term.renderable_content();
-        let offset = content.display_offset as i32;
-        let colors = content.colors;
-        let sel = content.selection;
-        let origin = (rect.min + vec2(PAD, PAD)).round_to_pixels(ui.ctx().pixels_per_point());
+        let ctx = ui.ctx();
+        let ppp = ctx.pixels_per_point();
+        let origin = (rect.min + vec2(PAD, PAD)).round_to_pixels(ppp);
+        let cell = self.cell;
+
+        // the cells, copied out under the lock (the PTY thread waits on it); laid out after it is released
+        let mut grid = std::mem::take(&mut self.rows.grid);
+        let (cursor, mode, offset) = {
+            let term = self.term.lock();
+            let lines = term.screen_lines();
+            grid.resize_with(lines, Vec::new);
+            grid.iter_mut().for_each(Vec::clear);
+            let content = term.renderable_content();
+            let offset = content.display_offset as i32;
+            let colors = content.colors;
+            let sel = content.selection;
+            for item in content.display_iter {
+                let p = item.point;
+                let Some(row) = usize::try_from(p.line.0 + offset).ok().filter(|&r| r < lines) else { continue };
+                let flags = item.cell.flags;
+                if flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let bold = flags.contains(Flags::BOLD);
+                let mut fg = pal.resolve(item.cell.fg, colors, bold);
+                let mut bg = pal.resolve(item.cell.bg, colors, false);
+                if flags.contains(Flags::INVERSE) {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if flags.contains(Flags::DIM) {
+                    fg = pal.resolve_faint(item.cell.fg, colors).unwrap_or_else(|| fg.gamma_multiply(0.66));
+                }
+                if sel.is_some_and(|s| s.contains(p)) {
+                    bg = pal.selection;
+                }
+                let underline = flags.intersects(Flags::ALL_UNDERLINES);
+                let mut c = item.cell.c;
+                if flags.contains(Flags::HIDDEN) || c == '\0' {
+                    c = ' ';
+                }
+                if c == ' ' && bg == pal.bg && !underline {
+                    continue;
+                }
+                let zw = if c == ' ' { None } else { item.cell.zerowidth().map(Into::into) };
+                let wide = flags.contains(Flags::WIDE_CHAR);
+                grid[row].push(CellLook { col: p.column.0 as u16, c, zw, fg, bg, bold, underline, wide });
+            }
+            (content.cursor, content.mode, offset)
+        };
+
         // second pass half a device pixel right at half opacity: against Ghostty with font-thicken (same text,
         // 1x screen) the same ink and contrast per glyph; at full opacity it looked too heavy
-        let thick = if thicken { 0.5 / ui.ctx().pixels_per_point() } else { 0.0 };
-        let cell = self.cell;
-        // draws `text` with its first glyph's left edge at x (or centered in `center_w` when given); every glyph
-        // advanced by one cell. With `thick`, drawn a second time `thick` points to the right at half opacity
-        // (sub-pixel, as the galley's leading space: galley positions are rounded to pixels) to widen stems,
-        // like Ghostty's font-thicken.
-        let draw = |text: &str, x: f32, y: f32, center_w: Option<f32>, b: bool, c: Color32| {
-            let (font_id, adv) = if b { (bold.clone(), self.advance.1) } else { (font.clone(), self.advance.0) };
-            let job = |lead: f32, c: Color32| {
-                let format = egui::TextFormat { font_id: font_id.clone(), color: c, extra_letter_spacing: cell.x - adv, ..Default::default() };
-                let mut j = egui::text::LayoutJob::default();
-                j.append(text, lead, format);
-                painter.layout_job(j)
-            };
-            let g = job(0.0, c);
-            let x = match center_w {
-                Some(w) => x + (w - (g.size().x - (cell.x - adv))) / 2.0,
-                None => x,
-            };
-            if thick > 0.0 {
-                painter.galley(pos2(x, y), job(thick, c.gamma_multiply(0.5)), c);
-            }
-            painter.galley(pos2(x, y), g, c);
-        };
-        let mut run = String::new();
-        let mut run_start: Option<(f32, f32, Color32, bool)> = None;
-        let flush = |run: &mut String, start: &mut Option<(f32, f32, Color32, bool)>| {
-            if let Some((x, y, c, b)) = start.take() {
-                if !run.trim().is_empty() {
-                    draw(run.as_str(), x, y, None, b, c);
-                }
-            }
-            run.clear();
-        };
-        let mut last_line = i32::MIN;
-        for item in content.display_iter {
-            let p = item.point;
-            let row = p.line.0 + offset;
-            if row != last_line {
-                flush(&mut run, &mut run_start);
-                last_line = row;
-            }
-            let flags = item.cell.flags;
-            if flags.contains(Flags::WIDE_CHAR_SPACER) {
+        let thick = if thicken { 0.5 / ppp } else { 0.0 };
+        let params = RowParams { cell, advance: self.advance, font: font.clone(), bold: bold.clone(), thick, bg: pal.bg, ppp };
+        let pass = ctx.cumulative_pass_nr();
+        let fill = ctx.fonts(|f| f.font_atlas_fill_ratio());
+        let cache = &mut self.rows;
+        // Galleys point into egui's glyph atlas, which egui empties when it gets full (the fill drops). It may
+        // also have been emptied during passes that didn't draw this terminal (another tab on screen).
+        if cache.params.as_ref() != Some(&params) || pass != cache.pass + 1 || fill < cache.fill {
+            cache.rows.clear();
+            cache.params = Some(params.clone());
+        }
+        for (i, cells) in grid.iter().enumerate() {
+            if cells.is_empty() {
                 continue;
             }
-            let x = origin.x + p.column.0 as f32 * cell.x;
-            let y = origin.y + row as f32 * cell.y;
-            let is_bold = flags.contains(Flags::BOLD);
-            let mut fg = pal.resolve(item.cell.fg, colors, is_bold);
-            let mut bg = pal.resolve(item.cell.bg, colors, false);
-            if flags.contains(Flags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
+            let key = {
+                use std::hash::{Hash as _, Hasher as _};
+                let mut h = rustc_hash::FxHasher::default();
+                cells.hash(&mut h);
+                h.finish()
+            };
+            if !cache.rows.get(&key).is_some_and(|r| r.cells == *cells) {
+                let shapes = row_shapes(&painter, cells, &params);
+                cache.rows.insert(key, CachedRow { cells: cells.clone(), shapes, pass });
             }
-            if flags.contains(Flags::DIM) {
-                fg = pal.resolve_faint(item.cell.fg, colors).unwrap_or_else(|| fg.gamma_multiply(0.66));
-            }
-            let w = if flags.contains(Flags::WIDE_CHAR) { 2.0 } else { 1.0 };
-            let selected = sel.is_some_and(|s| s.contains(p));
-            if selected {
-                bg = pal.selection;
-            }
-            if bg != pal.bg {
-                flush(&mut run, &mut run_start);
-                painter.rect_filled(Rect::from_min_size(pos2(x, y), vec2(cell.x * w, cell.y)), 0.0, bg);
-            }
-            if flags.intersects(Flags::ALL_UNDERLINES) {
-                painter.hline(x..=x + cell.x * w, y + cell.y - 1.5, egui::Stroke::new(1.0, fg));
-            }
-            let c = item.cell.c;
-            if flags.contains(Flags::HIDDEN) || c == ' ' || c == '\0' {
-                flush(&mut run, &mut run_start);
-                continue;
-            }
-            let mut s = String::from(c);
-            if let Some(z) = item.cell.zerowidth() {
-                s.extend(z);
-            }
-            // ASCII keeps one shape per run; anything else is placed cell by cell so fallback glyphs
-            // (Vietnamese, box drawing, Nerd icons) can't push the rest of the line off the grid.
-            let same = run_start.is_some_and(|(_, ry, rc, rb)| ry == y && rc == fg && rb == is_bold);
-            if c.is_ascii() && w == 1.0 && same {
-                run.push(c);
-            } else {
-                flush(&mut run, &mut run_start);
-                if c.is_ascii() && w == 1.0 {
-                    run_start = Some((x, y, fg, is_bold));
-                    run.push(c);
-                } else {
-                    // centered in its cell(s): glyphs from fallback fonts (box drawing, icons) have other widths
-                    draw(&s, x, y, Some(cell.x * w), is_bold, fg);
-                }
+            let Some(row) = cache.rows.get_mut(&key) else { continue };
+            row.pass = pass;
+            let at = vec2(origin.x, origin.y + i as f32 * cell.y);
+            for s in &row.shapes {
+                painter.add(moved(s, at));
             }
         }
-        flush(&mut run, &mut run_start);
+        cache.rows.retain(|_, r| r.pass == pass);
+        cache.pass = pass;
+        cache.fill = ctx.fonts(|f| f.font_atlas_fill_ratio());
+        cache.grid = grid;
 
         for p in &self.hover_link {
             let row = p.line.0 + offset;
@@ -868,12 +904,12 @@ impl Terminal {
         }
 
         // cursor (Claude Code mostly hides it and draws its own) and IME preedit
-        let cur = content.cursor;
+        let cur = cursor;
         let cpos = origin + vec2(cur.point.column.0 as f32 * cell.x, (cur.point.line.0 + offset) as f32 * cell.y);
         if !self.preedit.is_empty() {
             let g = painter.text(cpos, egui::Align2::LEFT_TOP, &self.preedit, font.clone(), pal.fg);
             painter.hline(g.left()..=g.right(), g.bottom() - 1.0, egui::Stroke::new(1.0, pal.fg));
-        } else if content.mode.contains(TermMode::SHOW_CURSOR) && cur.shape != CursorShape::Hidden {
+        } else if mode.contains(TermMode::SHOW_CURSOR) && cur.shape != CursorShape::Hidden {
             let r = Rect::from_min_size(cpos, cell);
             match (focused, cur.shape) {
                 (true, CursorShape::Beam) => {
@@ -948,6 +984,107 @@ impl Terminal {
 
 /// Wheel steps (n > 0 = up) for an app that asked for mouse reports (SGR or X10), or arrow keys for a
 /// full-screen app with alternate scroll; None = scroll our own scrollback.
+/// A cached row shape at its place on screen. Not Shape::translate: on text that copies the galley and moves
+/// every glyph in it, which cost more than laying the row out again.
+fn moved(s: &egui::Shape, d: Vec2) -> egui::Shape {
+    use egui::Shape;
+    match s {
+        Shape::Text(t) => Shape::Text(egui::epaint::TextShape { pos: t.pos + d, ..t.clone() }),
+        Shape::Rect(r) => Shape::Rect(egui::epaint::RectShape { rect: r.rect.translate(d), ..r.clone() }),
+        Shape::LineSegment { points, stroke } => Shape::LineSegment { points: points.map(|p| p + d), stroke: *stroke },
+        other => {
+            let mut s = other.clone();
+            s.translate(d);
+            s
+        }
+    }
+}
+
+/// One row's shapes, relative to its top-left corner: background spans, underlines, then text.
+/// Text goes in runs of one color and weight, the blanks between words included, every glyph advanced by
+/// exactly one cell (letter spacing makes up the font's advance to the whole-pixel cell). A glyph whose
+/// advance isn't the font's own (a fallback font: ⏺ ✻, icons, wide characters) is drawn alone, centered in
+/// its cell(s), so it can't push the rest of the line off the grid.
+fn row_shapes(painter: &egui::Painter, cells: &[CellLook], p: &RowParams) -> Vec<egui::Shape> {
+    use egui::Shape;
+    let cell = p.cell;
+    let width = |c: &CellLook| if c.wide { 2.0 * cell.x } else { cell.x };
+    let mut out = Vec::new();
+
+    // backgrounds and underlines: one shape per span of one color
+    let mut spans: Vec<(f32, f32, Color32)> = Vec::new();
+    let span = |spans: &mut Vec<(f32, f32, Color32)>, x0: f32, x1: f32, c: Color32| match spans.last_mut() {
+        Some(last) if last.2 == c && (last.1 - x0).abs() < 0.01 => last.1 = x1,
+        _ => spans.push((x0, x1, c)),
+    };
+    for c in cells.iter().filter(|c| c.bg != p.bg) {
+        let x = c.col as f32 * cell.x;
+        span(&mut spans, x, x + width(c), c.bg);
+    }
+    out.extend(spans.drain(..).map(|(x0, x1, c)| Shape::rect_filled(Rect::from_min_max(pos2(x0, 0.0), pos2(x1, cell.y)), 0.0, c)));
+    for c in cells.iter().filter(|c| c.underline) {
+        let x = c.col as f32 * cell.x;
+        span(&mut spans, x, x + width(c), c.fg);
+    }
+    out.extend(spans.drain(..).map(|(x0, x1, c)| Shape::hline(x0..=x1, cell.y - 1.5, egui::Stroke::new(1.0, c))));
+
+    // `text` with its first glyph's left edge at x (or centered in `center_w`); with p.thick, a second time
+    // that far right at half opacity (sub-pixel, as the galley's leading space: galley positions are rounded
+    // to pixels) to widen stems, like Ghostty's font-thicken
+    let mut draw = |text: &str, x: f32, center_w: Option<f32>, bold: bool, c: Color32| {
+        let (font_id, adv) = if bold { (&p.bold, p.advance.1) } else { (&p.font, p.advance.0) };
+        let job = |lead: f32, c: Color32| {
+            let format = egui::TextFormat { font_id: font_id.clone(), color: c, extra_letter_spacing: cell.x - adv, ..Default::default() };
+            let mut j = egui::text::LayoutJob::default();
+            j.append(text, lead, format);
+            painter.layout_job(j)
+        };
+        let g = job(0.0, c);
+        let x = match center_w {
+            Some(w) => x + (w - (g.size().x - (cell.x - adv))) / 2.0,
+            None => x,
+        };
+        if p.thick > 0.0 {
+            out.push(Shape::galley(pos2(x, 0.0), job(p.thick, c.gamma_multiply(0.5)), c));
+        }
+        out.push(Shape::galley(pos2(x, 0.0), g, c));
+    };
+    // the run being gathered: its text, first cell's x, the column after its last cell, color, bold
+    let mut run = String::new();
+    let mut at: Option<(f32, u16, Color32, bool)> = None;
+    let flush = |run: &mut String, at: &mut Option<(f32, u16, Color32, bool)>, draw: &mut dyn FnMut(&str, f32, Option<f32>, bool, Color32)| {
+        if let Some((x, _, c, b)) = at.take() {
+            draw(run.as_str(), x, None, b, c);
+        }
+        run.clear();
+    };
+    for c in cells.iter().filter(|c| c.c != ' ') {
+        let (font_id, adv) = if c.bold { (&p.bold, p.advance.1) } else { (&p.font, p.advance.0) };
+        let fits = !c.wide && (c.c.is_ascii() || (painter.ctx().fonts_mut(|f| f.glyph_width(font_id, c.c)) - adv).abs() < 0.01);
+        if fits {
+            match &mut at {
+                Some((_, next, fg, b)) if *fg == c.fg && *b == c.bold && c.col >= *next => {
+                    run.extend(std::iter::repeat_n(' ', (c.col - *next) as usize));
+                    *next = c.col + 1;
+                }
+                _ => {
+                    flush(&mut run, &mut at, &mut draw);
+                    at = Some((c.col as f32 * cell.x, c.col + 1, c.fg, c.bold));
+                }
+            }
+            run.push(c.c);
+            run.extend(c.zw.iter().flat_map(|z| z.iter()));
+        } else {
+            flush(&mut run, &mut at, &mut draw);
+            let mut s = String::from(c.c);
+            s.extend(c.zw.iter().flat_map(|z| z.iter()));
+            draw(&s, c.col as f32 * cell.x, Some(width(c)), c.bold, c.fg);
+        }
+    }
+    flush(&mut run, &mut at, &mut draw);
+    out
+}
+
 fn grid_has_text(term: &Term<Listener>) -> bool {
     let grid = term.grid();
     (0..grid.screen_lines()).any(|l| {
@@ -1374,5 +1511,142 @@ mod option_tests {
         assert_eq!(option_as_alt_in("font-size = 16\nmacos-option-as-alt = left\n").as_deref(), Some("left"));
         assert_eq!(option_as_alt_in("macos-option-as-alt=true\nmacos-option-as-alt = \"Right\"").as_deref(), Some("right"));
         assert_eq!(option_as_alt_in("# macos-option-as-alt = true\nfont-thicken = true"), None);
+    }
+}
+
+/// Drawing the terminal, without a window. The cost per frame: `cargo test --release paint_bench --
+/// --ignored --nocapture`. A Claude-like screen (colors, Vietnamese, ⏺ ⎿, box-drawing rules, a highlighted
+/// prompt row) in the user's terminal look; then frames with nothing changed, a spinner line, a stream.
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+    use alacritty_terminal::vte::ansi::Processor;
+    use std::time::{Duration, Instant};
+
+    fn screen(cols: usize) -> String {
+        let rule = "─".repeat(cols);
+        let mut s = String::from("\x1b[2J\x1b[H");
+        s += " \x1b[38;2;215;119;87m▐▛███▜▌\x1b[0m   \x1b[1mClaude Code\x1b[0m v2.1.337\r\n";
+        s += "\x1b[38;2;215;119;87m▝▜█████▛▘\x1b[0m  Opus 5.5 · Claude Max\r\n\r\n";
+        for i in 0..6 {
+            s += &format!("\x1b[32m⏺\x1b[0m \x1b[1mRead\x1b[0m(src/term.rs)\r\n  ⎿  \x1b[2mRead {} lines (ctrl+o to expand)\x1b[0m\r\n", 1300 + i);
+            s += "\x1b[37m⏺\x1b[0m Đây là đoạn code vẽ chữ, kiểm tra tiếng Việt có dấu: ả ẳ ẩ ặ ơ ư đ Ậ Ũ\r\n";
+            s += "  \x1b[35mfn\x1b[0m \x1b[34mpaint\x1b[0m(&\x1b[35mself\x1b[0m, ui: &egui::Ui) -> \x1b[33mResult\x1b[0m<(), Error> { \x1b[32m\"Tiếng Việt\"\x1b[0m }\r\n";
+        }
+        s += &format!("\x1b[38;5;244m{rule}\x1b[0m\r\n");
+        s += &format!("\x1b[48;2;55;55;55m > sửa lỗi render chữ tiếng Việt{}\x1b[0m\r\n", " ".repeat(cols.saturating_sub(32)));
+        s += &format!("\x1b[38;5;244m{rule}\x1b[0m\r\n");
+        s += "  \x1b[38;2;255;107;128m⏵⏵ bypass permissions on\x1b[0m \x1b[2m· ctx 279k / 400k\x1b[0m\r\n";
+        s
+    }
+
+    fn frames(name: &str, term: &mut Terminal, ctx: &egui::Context, n: usize, mut step: impl FnMut(usize) -> String) {
+        let look = KonsoleLook::load_ghostty().or_else(KonsoleLook::load);
+        let pal = look.as_ref().map(|k| k.palette.clone()).unwrap_or_default();
+        let px = look.as_ref().and_then(|k| k.font_px).unwrap_or(13.5);
+        let thicken = look.as_ref().is_some_and(|k| k.thicken);
+        let (font, bold) = (crate::theme::mono(px), crate::theme::mono_bold(px));
+        let mut parser: Processor = Processor::new();
+        // BENCH_SIZE=WxH, e.g. 1900x1300 for a terminal filling a 2560x1440 screen
+        let size = std::env::var("BENCH_SIZE").ok().and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some(vec2(w.parse().ok()?, h.parse().ok()?))
+        });
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size.unwrap_or(vec2(1056.0, 662.0)))),
+            ..Default::default()
+        };
+        let (mut ui_t, mut tess_t, mut verts) = (Duration::ZERO, Duration::ZERO, 0);
+        for i in 0..n + 30 {
+            let bytes = step(i);
+            parser.advance(&mut *term.term.lock(), bytes.as_bytes());
+            let t0 = Instant::now();
+            let out = ctx.run_ui(input(), |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                    term.ui(ui, &font, &bold, &pal, thicken);
+                });
+            });
+            let t1 = Instant::now();
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let t2 = Instant::now();
+            if i >= 30 {
+                ui_t += t1 - t0;
+                tess_t += t2 - t1;
+                verts += prims.iter().map(|p| match &p.primitive {
+                    egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+                    _ => 0,
+                }).sum::<usize>();
+            }
+        }
+        let us = |d: Duration| d.as_secs_f64() * 1e6 / n as f64;
+        println!(
+            "{name:8} ui+paint {:7.0} µs  tessellate {:6.0} µs  total {:7.0} µs/frame  {:6} vertices  grid {}x{} thicken {thicken}",
+            us(ui_t), us(tess_t), us(ui_t + tess_t), verts / n, term.size.0, term.size.1
+        );
+    }
+
+    /// What a frame drew, comparable: kind, place, color and text of every shape.
+    fn drawn(out: &egui::FullOutput) -> Vec<String> {
+        out.shapes.iter().map(|c| match &c.shape {
+            egui::Shape::Text(t) => format!("text {:?} {:?} {:?}", t.pos, t.fallback_color, t.galley.job.text),
+            egui::Shape::Rect(r) => format!("rect {:?} {:?}", r.rect, r.fill),
+            other => format!("{other:?}"),
+        }).collect()
+    }
+
+    /// Rows drawn from the cache (unchanged, moved up by scrolling, one rewritten) are the shapes a fresh
+    /// layout of the same screen draws.
+    #[test]
+    fn cached_rows_draw_what_a_fresh_layout_draws() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, None);
+        let mut term = Terminal::spawn(&ctx, "/bin/sleep", &["60".into()], "/", HashMap::new()).unwrap();
+        let (font, bold) = (crate::theme::mono(13.5), crate::theme::mono_bold(13.5));
+        let pal = Palette::default();
+        let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))), ..Default::default() };
+        let frame = |term: &mut Terminal| {
+            ctx.run_ui(input(), |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                    term.ui(ui, &font, &bold, &pal, true);
+                });
+            })
+        };
+        let mut parser: Processor = Processor::new();
+        frame(&mut term);
+        let cols = term.size.0;
+        parser.advance(&mut *term.term.lock(), screen(cols).as_bytes());
+        frame(&mut term);
+        for i in 0..3 {
+            let more = format!("\x1b[3{}m⏺\x1b[0m dòng {i} \x1b[1mđậm\x1b[0m ✻ 中文 e\u{301}\r\n", i + 1);
+            parser.advance(&mut *term.term.lock(), more.as_bytes());
+        }
+        let cached = drawn(&frame(&mut term));
+        term.rows = RowCache::default();
+        let fresh = drawn(&frame(&mut term));
+        assert!(cached.len() > 50, "{}", cached.len());
+        assert_eq!(cached, fresh);
+    }
+
+    #[test]
+    #[ignore]
+    fn paint_bench() {
+        let ctx = egui::Context::default();
+        let look = KonsoleLook::load_ghostty().or_else(KonsoleLook::load);
+        crate::theme::install_fonts(&ctx, look.as_ref().and_then(|k| k.font.as_deref()));
+        let mut term = Terminal::spawn(&ctx, "/bin/sleep", &["600".into()], "/", HashMap::new()).unwrap();
+        // a first frame sizes the grid
+        frames("warmup", &mut term, &ctx, 5, |_| String::new());
+        let cols = term.size.0;
+        let n: usize = std::env::var("BENCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+        frames("empty", &mut Terminal::spawn(&ctx, "/bin/sleep", &["600".into()], "/", HashMap::new()).unwrap(), &ctx, n, |_| String::new());
+        frames("static", &mut term, &ctx, n, |i| if i == 0 { screen(cols) } else { String::new() });
+        frames("spinner", &mut term, &ctx, n, |i| {
+            let s = if i == 0 { screen(cols) + "\r\n" } else { String::new() };
+            s + &format!("\r\x1b[38;2;215;119;87m✻\x1b[0m Thinking… ({}s · ↓ {} tokens · esc to interrupt)\x1b[K", i / 10, i * 7)
+        });
+        frames("stream", &mut term, &ctx, n, |i| {
+            let s = if i == 0 { screen(cols) } else { String::new() };
+            s + &format!("\x1b[3{}m⏺\x1b[0m dòng {i}: Tiếng Việt có dấu, lorem ipsum dolor sit amet \x1b[1mconsectetur\x1b[0m adipiscing ⎿ elit\r\n", i % 7 + 1)
+        });
     }
 }
