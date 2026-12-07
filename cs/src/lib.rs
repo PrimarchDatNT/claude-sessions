@@ -12,6 +12,8 @@ use std::time::UNIX_EPOCH;
 use unicode_normalization::UnicodeNormalization;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+pub mod folders;
+
 pub const CACHE_VERSION: u32 = 1;
 
 /// Claude Code marks every process it starts (CLAUDECODE, CLAUDE_CODE_SESSION_ID, CLAUDE_CODE_CHILD_SESSION,
@@ -48,6 +50,13 @@ pub struct Info {
     pub first_prompt: Option<String>,
     pub model: Option<String>,
     pub ctx: u64,
+    /// what the system prompt and tools add to the conversation, measured at the first reply after a compaction
+    /// (its context minus the compaction's postTokens); 0 = not measured yet, see ctx_after_compact
+    #[serde(default)]
+    pub overhead: u64,
+    /// postTokens of a compaction no reply has followed yet (0 = none)
+    #[serde(default)]
+    pub compacted: u64,
     pub prompts: u32,
     pub sdk: Option<bool>,
     /// Claude Code's auto-compact window for this session's model, in tokens: where its context tops out.
@@ -143,6 +152,14 @@ pub fn handle_line(line: &[u8], info: &mut Info) {
             info.branch = Some(b);
         }
     }
+    // /compact (or auto-compact): the context is now the summary and what was kept, no longer the last reply's
+    // usage, which would show a full context until the next reply (forever after a /compact nobody follows up)
+    if has(b"\"subtype\":\"compact_boundary\"") {
+        let post = json_num_at(line, b"\"postTokens\":");
+        info.ctx = ctx_after_compact(post, info.overhead);
+        info.compacted = post;
+        return;
+    }
     if has(b"\"type\":\"assistant\"") {
         if let Some(u) = memmem::find(line, b"\"usage\":{") {
             let usage = &line[u..(u + 2000).min(line.len())];
@@ -150,6 +167,10 @@ pub fn handle_line(line: &[u8], info: &mut Info) {
                 + json_num_at(usage, b"\"cache_creation_input_tokens\":")
                 + json_num_at(usage, b"\"cache_read_input_tokens\":");
             if ctx > 0 {
+                if info.compacted > 0 {
+                    info.overhead = ctx.saturating_sub(info.compacted);
+                    info.compacted = 0;
+                }
                 info.ctx = ctx;
             }
         }
@@ -165,6 +186,20 @@ pub fn handle_line(line: &[u8], info: &mut Info) {
             info.first_prompt = Some(c);
         }
     }
+}
+
+/// What the system prompt and tools usually add to a compaction's postTokens (the median over 164 compactions
+/// on one machine, December 2026: 56k; 39k to 82k).
+pub const TYPICAL_OVERHEAD: u64 = 55_000;
+
+/// The context right after a compaction, until the next reply tells: its postTokens (the summary and the messages
+/// kept) plus what the system prompt and tools add, as measured after this session's last compaction (else typical).
+/// 0 (unknown: the bar hides) when Claude Code wrote no postTokens.
+pub fn ctx_after_compact(post: u64, overhead: u64) -> u64 {
+    if post == 0 {
+        return 0;
+    }
+    post + if overhead > 0 { overhead } else { TYPICAL_OVERHEAD }
 }
 
 pub fn scan(path: &Path, info: &mut Info) -> std::io::Result<()> {
@@ -229,6 +264,51 @@ pub fn login_shell_running(cmd: &str) -> (String, Vec<String>) {
     let sh = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/bash".into());
     let q = sh_quote(&sh);
     (sh, vec!["-l".into(), "-c".into(), format!("{q} -i -c {}; exec {q} -l -i", sh_quote(cmd))])
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+
+    fn reply(ctx: u64) -> String {
+        format!(r#"{{"type":"assistant","message":{{"model":"claude-opus-5-5","usage":{{"input_tokens":2,"cache_creation_input_tokens":{},"cache_read_input_tokens":0}}}}}}"#, ctx - 2)
+    }
+
+    fn compact(post: Option<u64>) -> String {
+        let post = post.map(|p| format!(r#","postTokens":{p}"#)).unwrap_or_default();
+        format!(r#"{{"isSidechain":false,"type":"system","subtype":"compact_boundary","compactMetadata":{{"trigger":"manual","preTokens":966068{post}}}}}"#)
+    }
+
+    #[test]
+    fn compaction_drops_the_context_until_the_next_reply() {
+        let mut info = Info::default();
+        handle_line(reply(966_068).as_bytes(), &mut info);
+        assert_eq!(info.ctx, 966_068);
+        // the first compaction: what tools add is not measured yet
+        handle_line(compact(Some(23_797)).as_bytes(), &mut info);
+        assert_eq!(info.ctx, 23_797 + TYPICAL_OVERHEAD);
+        handle_line(reply(70_614).as_bytes(), &mut info);
+        assert_eq!((info.ctx, info.overhead, info.compacted), (70_614, 70_614 - 23_797, 0));
+        // the next one uses what this session measured
+        handle_line(reply(969_615).as_bytes(), &mut info);
+        handle_line(compact(Some(43_531)).as_bytes(), &mut info);
+        assert_eq!(info.ctx, 43_531 + 46_817);
+        handle_line(reply(109_626).as_bytes(), &mut info);
+        assert_eq!(info.ctx, 109_626);
+        // no postTokens: unknown, not the old full context
+        handle_line(compact(None).as_bytes(), &mut info);
+        assert_eq!(info.ctx, 0);
+    }
+
+    #[test]
+    fn a_quoted_boundary_is_not_a_compaction() {
+        // the words in a tool result are escaped JSON: \"subtype\":\"compact_boundary\"
+        let mut info = Info::default();
+        handle_line(reply(500_000).as_bytes(), &mut info);
+        let quoted = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"postTokens\":1}"}]}}"#;
+        handle_line(quoted.as_bytes(), &mut info);
+        assert_eq!(info.ctx, 500_000);
+    }
 }
 
 #[cfg(test)]

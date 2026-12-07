@@ -128,7 +128,15 @@ struct IconPick {
 
 struct NewDlg {
     path: String,
+    /// recent session folders, newest first, `~` form
     dirs: Vec<String>,
+    /// rows under the field for `shown_for` (recomputed when the field changes)
+    shown: Vec<cs::folders::Suggestion>,
+    shown_for: Option<String>,
+    /// row picked with ↑↓ (Enter opens it)
+    sel: Option<usize>,
+    /// the field was filled in code: put the cursor at its end
+    cursor_end: bool,
 }
 
 struct Shot {
@@ -398,6 +406,14 @@ impl App {
             if let (Ok(q), Some(t)) = (std::env::var("CSA_PICK"), app.tabs.first()) {
                 let title = app.tab_title(t);
                 app.icon_pick = Some(IconPick { key: "demo".into(), title, cwd: t.cwd.clone(), query: q });
+            }
+            // screenshots of the New session dialog: CSA_NEW="~/Pro" (what is typed in its field),
+            // CSA_NEW_SEL=N (the row picked with ↑↓, from 0)
+            if let Ok(typed) = std::env::var("CSA_NEW") {
+                let dirs: Vec<String> = ["~/android.repo/blood-sugar", "~/Projects/claude-sessions", "~/Desktop/DE/linux_distro"].map(String::from).into();
+                let shown = cs::folders::suggestions(&typed, &dirs, &cs::home());
+                let sel = std::env::var("CSA_NEW_SEL").ok().and_then(|v| v.parse().ok());
+                app.new_dlg = Some(NewDlg { path: typed.clone(), dirs, shown, shown_for: Some(typed), sel, cursor_end: true });
             }
             // screenshots of the confirmations: CSA_ASK=quit, close (the first tab), kill or force (a made-up
             // process of the second tab; nothing is sent without a click)
@@ -797,7 +813,9 @@ impl App {
                             break;
                         }
                     }
-                    self.new_dlg = Some(NewDlg { path: dir.map(|d| cs::tilde(&d)).unwrap_or_default(), dirs });
+                    let dirs = dirs.iter().map(|d| cs::tilde(d)).collect();
+                    let path = dir.map(|d| cs::tilde(&d)).unwrap_or_default();
+                    self.new_dlg = Some(NewDlg { path, dirs, shown: vec![], shown_for: None, sel: None, cursor_end: true });
                 }
             }
         }
@@ -1959,25 +1977,88 @@ impl App {
         }
     }
 
+    /// New session: a folder field with suggestions under it. A path completes from the disk
+    /// (`~/Pro` → `~/Projects`), a word matches recent folders and the folders in home. Tab or a click
+    /// on a disk folder goes inside it, ↑↓ pick a row, Enter opens the picked row or the typed folder.
     fn new_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let Some(dlg) = self.new_dlg.as_mut() else { return };
         let mut close = false;
         let mut pick: Option<String> = None;
+        let field = egui::Id::unique("new-session-folder");
         let resp = egui::Modal::new(egui::Id::unique("new-session")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.label(egui::RichText::new("New Claude session").size(15.0).color(self.pal.fg_strong));
             ui.add_space(4.0);
-            let te = ui.add(egui::TextEdit::singleline(&mut dlg.path).hint_text("Folder, e.g. ~/android.repo/blood-sugar").desired_width(f32::INFINITY));
+            // keys for the list, taken before the field sees them
+            let none = egui::Modifiers::NONE;
+            let (down, up, tab, enter) = ui.input_mut(|i| {
+                (i.consume_key(none, Key::ArrowDown), i.consume_key(none, Key::ArrowUp), i.consume_key(none, Key::Tab), i.consume_key(none, Key::Enter))
+            });
+            let n = dlg.shown.len();
+            if down && n > 0 {
+                dlg.sel = Some(dlg.sel.map_or(0, |i| (i + 1).min(n - 1)));
+            }
+            if up {
+                dlg.sel = dlg.sel.and_then(|i| i.checked_sub(1));
+            }
+            if tab {
+                if let Some(s) = dlg.sel.or((n > 0).then_some(0)).and_then(|i| dlg.shown.get(i)) {
+                    dlg.path = format!("{}/", s.path);
+                    dlg.cursor_end = true;
+                }
+            }
+            if enter {
+                pick = match dlg.sel.and_then(|i| dlg.shown.get(i)) {
+                    Some(s) => Some(s.path.clone()),
+                    None => Some(dlg.path.trim().to_string()).filter(|p| !p.is_empty()),
+                };
+            }
+            if std::mem::take(&mut dlg.cursor_end) {
+                let mut st = egui::text_edit::TextEditState::load(ctx, field).unwrap_or_default();
+                let end = egui::text::CCursor::new(dlg.path.chars().count());
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                st.store(ctx, field);
+            }
+            let te = ui.add(
+                egui::TextEdit::singleline(&mut dlg.path)
+                    .id(field)
+                    .hint_text("Folder: ~/Pro… then Tab, or a word from a recent folder")
+                    .desired_width(f32::INFINITY),
+            );
             te.request_focus();
-            if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !dlg.path.trim().is_empty() {
-                pick = Some(dlg.path.trim().to_string());
+            if dlg.shown_for.as_deref() != Some(dlg.path.as_str()) {
+                dlg.shown = cs::folders::suggestions(&dlg.path, &dlg.dirs, &cs::home());
+                dlg.shown_for = Some(dlg.path.clone());
+                dlg.sel = None;
             }
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("RECENT FOLDERS").size(11.0).color(self.pal.header));
-            for d in &dlg.dirs {
-                if ui.add(egui::Button::new(cs::tilde(d)).frame(false)).clicked() {
-                    pick = Some(d.clone());
+            let header = if dlg.path.trim().is_empty() { "RECENT FOLDERS" } else { "FOLDERS" };
+            ui.label(egui::RichText::new(header).size(11.0).color(self.pal.header));
+            let mut inside: Option<String> = None;
+            egui::ScrollArea::vertical().max_height(280.0).auto_shrink([false, true]).show(ui, |ui| {
+                if dlg.shown.is_empty() {
+                    ui.label(egui::RichText::new("No folder here").color(self.pal.header));
                 }
+                for (i, s) in dlg.shown.iter().enumerate() {
+                    let selected = dlg.sel == Some(i);
+                    // a disk folder ends in "/": a click goes inside; a recent folder opens
+                    let text = if s.recent { s.path.clone() } else { format!("{}/", s.path) };
+                    let r = ui.add(egui::Button::selectable(selected, text));
+                    if selected {
+                        r.scroll_to_me(None);
+                    }
+                    if r.clicked() {
+                        if s.recent {
+                            pick = Some(s.path.clone());
+                        } else {
+                            inside = Some(s.path.clone());
+                        }
+                    }
+                }
+            });
+            if let Some(p) = inside {
+                dlg.path = format!("{p}/");
+                dlg.cursor_end = true;
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1987,13 +2068,16 @@ impl App {
                 if ui.button("Cancel").clicked() {
                     close = true;
                 }
+                ui.label(egui::RichText::new("Tab: go inside · ↑↓: pick · Enter: open").size(11.0).color(self.pal.header));
             });
         });
         if resp.should_close() {
             close = true;
         }
         if let Some(p) = pick {
-            let p = if let Some(rest) = p.strip_prefix("~") { format!("{}{rest}", home()) } else { p };
+            let p = cs::folders::expand(&p, &cs::home());
+            // "~/Projects/" → "~/Projects" (the session's folder, as recent folders keep it)
+            let p = if p.len() > 1 { p.trim_end_matches('/').to_string() } else { p };
             if Path::new(&p).is_dir() {
                 acts.push(Act::Open(p, None));
                 close = true;
