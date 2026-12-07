@@ -19,7 +19,7 @@ fish with a `cl` function (or set `claude` as the command, see `claude_cmd`), Pa
 ./scripts/install-macos.sh   # cargo build --release, "Claude Sessions.app" in /Applications, ~/.local/bin symlinks, hook
 ```
 
-Same app, with these differences (Rust 1.85+, `brew install librsvg` for the icon):
+Same app, with these differences (Rust 1.85+):
 - A tab runs `$SHELL -l -c "CMD; exec $SHELL -l -i"`: a login shell (PATH from .zshenv/.zprofile, also when started
   from Finder) runs claude, then the tab stays an interactive shell in that dir. CMD = $CSA_CLAUDE, else what an
   `alias cl=` in ~/.zshrc (or .bashrc) stands for, else `claude`.

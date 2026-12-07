@@ -2,7 +2,6 @@
 # macOS: builds both binaries and installs them for this user: "Claude Sessions.app" (in /Applications, or
 # ~/Applications when that isn't writable), ~/.local/bin symlinks, and the Claude Code hook
 # (claude-sessions install-hooks: adds to ~/.claude/settings.json, keeps others, backup next to it).
-# Needs rsvg-convert (brew install librsvg) for the icon; without it the app has the generic icon.
 set -e
 cd "$(dirname "$0")/.."
 cargo build --release
@@ -17,16 +16,14 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 rm -f "$APP/Contents/MacOS/claude-sessions"
 cp target/release/claude-sessions "$APP/Contents/MacOS/claude-sessions"
 
-if command -v rsvg-convert >/dev/null 2>&1; then
-  SET="$(mktemp -d)/AppIcon.iconset"
-  mkdir -p "$SET"
-  for s in 16 32 128 256 512; do
-    rsvg-convert -w $s -h $s assets/app-icon.svg -o "$SET/icon_${s}x${s}.png"
-    rsvg-convert -w $((s * 2)) -h $((s * 2)) assets/app-icon.svg -o "$SET/icon_${s}x${s}@2x.png"
-  done
-  iconutil -c icns "$SET" -o "$APP/Contents/Resources/AppIcon.icns"
-  rm -rf "$(dirname "$SET")"
-fi
+SET="$(mktemp -d)/AppIcon.iconset"
+mkdir -p "$SET"
+for s in 16 32 128 256 512; do
+  sips -z $s $s assets/app-icon.png --out "$SET/icon_${s}x${s}.png" >/dev/null
+  sips -z $((s * 2)) $((s * 2)) assets/app-icon.png --out "$SET/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$SET" -o "$APP/Contents/Resources/AppIcon.icns"
+rm -rf "$(dirname "$SET")"
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cat > "$APP/Contents/Info.plist" <<EOF
