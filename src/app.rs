@@ -16,6 +16,8 @@ use std::sync::Arc;
 const ROW_H: f32 = 56.0;
 const ROW_GAP: f32 = 3.0;
 const LINE_X: f32 = 18.0; // vertical connector, under the section caret
+/// height of the gap between two sidebar sections, its hairline in the middle
+const DIVIDER_H: f32 = 13.0;
 const ROW_X: f32 = 32.0; // icon column
 const ICON: f32 = 34.0;
 
@@ -425,6 +427,8 @@ impl App {
             app.ui = UiState {
                 tree_hidden: std::env::var("CSA_TREE").as_deref() == Ok("hidden"),
                 machine_folded: std::env::var("CSA_MACHINE").as_deref() == Ok("folded"),
+                // CSA_FOLD=open,recent folds those sections
+                folded: ["open", "recent"].map(|n| std::env::var("CSA_FOLD").is_ok_and(|v| v.split(',').any(|x| x == n))),
                 ..Default::default()
             };
             // CSA_PROCS=cpu or mem opens the process list
@@ -1210,6 +1214,16 @@ impl App {
         (rect.bottom() - 6.0, resp.clicked())
     }
 
+    /// The hairline between two sections (MACHINE, OPEN, RECENT), across the tree's full width, with the same
+    /// room above and below it: the sections stay evenly apart, folded or not.
+    fn divider(&self, ui: &mut egui::Ui) {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), DIVIDER_H), Sense::hover());
+        let ppp = ui.pixels_per_point();
+        // on a pixel row's center, so the 1 px line stays sharp
+        let y = ((r.center().y * ppp).floor() + 0.5) / ppp;
+        ui.painter().hline(r.x_range(), y, Stroke::new(1.0 / ppp, self.pal.border_input));
+    }
+
     /// MACHINE: the computer's CPU, memory, swap and GPU load and temperatures; folded, a one-line summary
     fn machine(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let pal = self.pal;
@@ -1554,6 +1568,7 @@ impl App {
             ui.set_max_width(ui.available_width()); // nothing may widen the tree past the panel
             ui.spacing_mut().item_spacing.y = 0.0;
             self.machine(ui, acts);
+            self.divider(ui);
             let waiting = self.tabs.iter().filter(|t| t.state == State::Waiting).count();
             let badge = (waiting > 0).then(|| (format!("{waiting} waiting"), pal.wait));
             let (top, click) = self.section(ui, &format!("OPEN · {}", self.tabs.len()), badge, self.ui.folded[0]);
@@ -1634,7 +1649,6 @@ impl App {
             }
 
             // recent sessions not open here
-            ui.add_space(8.0);
             let q: Vec<String> = cs::fold(&self.search).split_whitespace().map(String::from).collect();
             let open_ids: Vec<String> = self.tabs.iter().filter_map(|t| t.session.clone()).collect();
             let list: Vec<Info> = self
@@ -1657,7 +1671,7 @@ impl App {
                 .take(200)
                 .cloned()
                 .collect();
-            ui.add_space(6.0);
+            self.divider(ui);
             let (top, click) = self.section(ui, &format!("RECENT · {}", list.len()), None, self.ui.folded[1]);
             if click {
                 self.toggle_fold(1);
