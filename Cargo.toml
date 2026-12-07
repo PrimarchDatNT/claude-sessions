@@ -11,6 +11,10 @@ eframe = { version = "0.37", features = ["persistence"] }
 egui_extras = { version = "0.37", features = ["svg", "file"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2.191"
+# the PTY keeper (src/ptyd.rs): alacritty's event loop polls our PTY type with these; both already in the tree
+# through alacritty_terminal
+polling = "3"
+rustix-openpty = "0.2"
 # keys of the terminal's row cache; already in the tree through egui-wgpu
 rustc-hash = "2"
 serde = { version = "1.0.229", features = ["derive"] }

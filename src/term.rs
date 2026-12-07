@@ -94,6 +94,8 @@ pub struct Terminal {
     pub focus_next: bool,
     shown: Arc<AtomicBool>,
     rows: RowCache,
+    /// waits for the PTY reader thread to end (after Msg::Shutdown)
+    reader: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// One cell as the row cache sees it: everything that decides its pixels. Blank cells on the default
@@ -168,6 +170,270 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         // The event loop drops the PTY, which sends SIGHUP to the shell (and claude in it).
         let _ = self.sender.send(Msg::Shutdown);
+    }
+}
+
+/// The look of a run of cells, as one SGR sequence.
+#[derive(Clone, PartialEq)]
+struct Sgr {
+    fg: AColor,
+    bg: AColor,
+    flags: Flags,
+    underline: Option<AColor>,
+}
+
+impl Sgr {
+    const FLAGS: [(Flags, &'static str); 11] = [
+        (Flags::BOLD, "1"),
+        (Flags::DIM, "2"),
+        (Flags::ITALIC, "3"),
+        (Flags::UNDERLINE, "4"),
+        (Flags::DOUBLE_UNDERLINE, "4:2"),
+        (Flags::UNDERCURL, "4:3"),
+        (Flags::DOTTED_UNDERLINE, "4:4"),
+        (Flags::DASHED_UNDERLINE, "4:5"),
+        (Flags::INVERSE, "7"),
+        (Flags::HIDDEN, "8"),
+        (Flags::STRIKEOUT, "9"),
+    ];
+
+    fn of(cell: &alacritty_terminal::term::cell::Cell) -> Self {
+        let mask = Self::FLAGS.iter().fold(Flags::empty(), |m, (f, _)| m | *f);
+        Sgr { fg: cell.fg, bg: cell.bg, flags: cell.flags & mask, underline: cell.underline_color() }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        use std::io::Write as _;
+        out.extend_from_slice(b"\x1b[0");
+        for (f, code) in Self::FLAGS {
+            if self.flags.contains(f) {
+                let _ = write!(out, ";{code}");
+            }
+        }
+        let color = |out: &mut Vec<u8>, c: AColor, base: u16, bright: u16, ext: u16| {
+            let _ = match c {
+                AColor::Named(n) => match n as u16 {
+                    i @ 0..=7 => write!(out, ";{}", base + i),
+                    i @ 8..=15 => write!(out, ";{}", bright + i - 8),
+                    i @ 259..=266 => write!(out, ";{}", base + i - 259), // DimBlack…: dim is a flag of its own
+                    _ => Ok(()),                                       // the default color
+                },
+                AColor::Indexed(i) => write!(out, ";{ext};5;{i}"),
+                AColor::Spec(Rgb { r, g, b }) => write!(out, ";{ext};2;{r};{g};{b}"),
+            };
+        };
+        color(out, self.fg, 30, 90, 38);
+        color(out, self.bg, 40, 100, 48);
+        if let Some(c) = self.underline {
+            color(out, c, 58, 58, 58);
+        }
+        out.push(b'm');
+    }
+}
+
+/// The screen and scrollback of `term` as bytes that draw them again in a fresh Term of the same size, as VS
+/// Code revives its terminals: every row with its colors and attributes (wrapped rows written in full, so they
+/// wrap again), then the cursor and the modes the program set (bracketed paste, mouse, focus reports…).
+pub fn ansi_snapshot<L: EventListener>(term: &Term<L>) -> Vec<u8> {
+    use std::io::Write as _;
+    let g = term.grid();
+    let mode = *term.mode();
+    let mut out = Vec::new();
+    if mode.contains(TermMode::ALT_SCREEN) {
+        out.extend_from_slice(b"\x1b[?1049h");
+    }
+    let (top, bottom, cols) = (-(g.history_size() as i32), g.screen_lines() as i32 - 1, g.columns());
+    let blank = |c: &alacritty_terminal::term::cell::Cell| {
+        c.c == ' ' && c.bg == AColor::Named(NamedColor::Background) && c.zerowidth().is_none() && !c.flags.intersects(Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+    };
+    let plain = Sgr { fg: AColor::Named(NamedColor::Foreground), bg: AColor::Named(NamedColor::Background), flags: Flags::empty(), underline: None };
+    let mut cur = plain.clone();
+    for line in top..=bottom {
+        let row = &g[Line(line)];
+        let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        let end = if wrapped { cols } else { (0..cols).rev().find(|&c| !blank(&row[Column(c)])).map_or(0, |c| c + 1) };
+        for col in 0..end {
+            let cell = &row[Column(col)];
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let sgr = Sgr::of(cell);
+            if sgr != cur {
+                sgr.write(&mut out);
+                cur = sgr;
+            }
+            let mut buf = [0u8; 4];
+            out.extend_from_slice((if cell.c == '\0' { ' ' } else { cell.c }).encode_utf8(&mut buf).as_bytes());
+            for z in cell.zerowidth().unwrap_or_default() {
+                out.extend_from_slice(z.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        if line < bottom && !wrapped {
+            // plain first: a line scrolled in takes the background in effect
+            if cur != plain {
+                out.extend_from_slice(b"\x1b[0m");
+                cur = plain.clone();
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    let cursor = g.cursor.point;
+    let _ = write!(out, "\x1b[0m\x1b[{};{}H", cursor.line.0 + 1, cursor.column.0 + 1);
+    let modes = [
+        (TermMode::SHOW_CURSOR, "?25"),
+        (TermMode::APP_CURSOR, "?1"),
+        (TermMode::ORIGIN, "?6"),
+        (TermMode::LINE_WRAP, "?7"),
+        (TermMode::MOUSE_REPORT_CLICK, "?1000"),
+        (TermMode::MOUSE_DRAG, "?1002"),
+        (TermMode::MOUSE_MOTION, "?1003"),
+        (TermMode::FOCUS_IN_OUT, "?1004"),
+        (TermMode::UTF8_MOUSE, "?1005"),
+        (TermMode::SGR_MOUSE, "?1006"),
+        (TermMode::ALTERNATE_SCROLL, "?1007"),
+        (TermMode::URGENCY_HINTS, "?1042"),
+        (TermMode::BRACKETED_PASTE, "?2004"),
+        (TermMode::INSERT, "4"),
+        (TermMode::LINE_FEED_NEW_LINE, "20"),
+    ];
+    for (m, code) in modes {
+        if mode.contains(m) != TermMode::default().contains(m) {
+            let _ = write!(out, "\x1b[{code}{}", if mode.contains(m) { 'h' } else { 'l' });
+        }
+    }
+    if mode.contains(TermMode::APP_KEYPAD) {
+        out.extend_from_slice(b"\x1b=");
+    }
+    let kitty = [TermMode::DISAMBIGUATE_ESC_CODES, TermMode::REPORT_EVENT_TYPES, TermMode::REPORT_ALTERNATE_KEYS, TermMode::REPORT_ALL_KEYS_AS_ESC, TermMode::REPORT_ASSOCIATED_TEXT]
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| mode.contains(**m))
+        .fold(0, |n, (i, _)| n | 1 << i);
+    if kitty != 0 {
+        let _ = write!(out, "\x1b[>{kitty}u");
+    }
+    out
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+    use crate::ptyd::tests::{connect, start_keeper};
+    use std::time::{Duration, Instant};
+
+    /// Every row, scrollback too, without its trailing blanks.
+    fn all_text(t: &Terminal) -> Vec<String> {
+        let term = t.term.lock();
+        let g = term.grid();
+        (-(g.history_size() as i32)..g.screen_lines() as i32)
+            .map(|l| (0..g.columns()).map(|c| g[Line(l)][Column(c)].c).collect::<String>().trim_end().to_string())
+            .collect()
+    }
+
+    fn wait(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The path of "Restart" with a program writing all along: the app stops reading, saves the screen and
+    /// leaves; the next one takes the session back with that screen and reads on. Nothing is lost or doubled.
+    #[test]
+    fn a_restart_keeps_the_screen_and_every_byte() {
+        let (d, mut keeper) = start_keeper("restart");
+        let ctx = egui::Context::default();
+        let first = connect(&d);
+        let script = "i=0; while [ $i -lt 300 ]; do i=$((i+1)); echo n$i; sleep 0.002; done; echo finished; exec sleep 600";
+        let (mut t, sid) = Terminal::spawn_kept(&first, 7, &ctx, "/bin/sh", &["-c".into(), script.into()], "/", HashMap::new()).unwrap();
+        wait("the first lines", || all_text(&t).iter().any(|l| l == "n40"));
+        t.stop_reading();
+        let (cols, lines, screen) = t.snapshot();
+        let shown = all_text(&t);
+        drop(t);
+        drop(first); // as the process ends (finish() says Bye{keep} first; a crash doesn't)
+
+        let second = connect(&d);
+        let mut kept = Vec::new();
+        wait("the session to be orphaned", || {
+            kept = second.adopt().unwrap();
+            !kept.is_empty()
+        });
+        let a = kept.remove(0);
+        assert_eq!((a.sid, a.tab), (sid, 7));
+        let snap = crate::ptyd::Snapshot { cols, lines, ..Default::default() };
+        let t = Terminal::adopt(&ctx, a.pty, Some((&snap, &screen))).unwrap();
+        assert_eq!(all_text(&t), shown, "the screen comes back as it was");
+        wait("the rest of the output", || all_text(&t).iter().any(|l| l == "finished"));
+        let numbers: Vec<String> = all_text(&t).into_iter().filter(|l| l.starts_with('n')).collect();
+        let expected: Vec<String> = (1..=300).map(|i| format!("n{i}")).collect();
+        assert_eq!(numbers, expected);
+
+        second.close(sid);
+        drop(t);
+        let _ = keeper.kill();
+        let _ = keeper.wait();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+
+    fn term(cols: usize, lines: usize, bytes: &[u8]) -> Term<VoidListener> {
+        let mut t = Term::new(Config::default(), &Size { cols, lines }, VoidListener);
+        let mut p: alacritty_terminal::vte::ansi::Processor = alacritty_terminal::vte::ansi::Processor::new();
+        p.advance(&mut t, bytes);
+        t
+    }
+
+    /// Every cell (scrollback too) as "line,column: what it holds".
+    fn cells(t: &Term<VoidListener>) -> Vec<String> {
+        let g = t.grid();
+        (-(g.history_size() as i32)..g.screen_lines() as i32)
+            .flat_map(|l| {
+                (0..g.columns()).map(move |c| {
+                    let cell = &g[Line(l)][Column(c)];
+                    format!("{l},{c}: {:?} {:?} {:?} {:?} {:?} {:?}", cell.c, cell.fg, cell.bg, cell.flags, cell.zerowidth(), cell.underline_color())
+                })
+            })
+            .collect()
+    }
+
+    fn same(a: &Term<VoidListener>, b: &Term<VoidListener>) {
+        let (ca, cb) = (cells(a), cells(b));
+        if let Some(i) = (0..ca.len().max(cb.len())).find(|&i| ca.get(i) != cb.get(i)) {
+            panic!("first difference:\n  before {:?}\n  after  {:?}", ca.get(i), cb.get(i));
+        }
+    }
+
+    /// Snapshot, then draw it in a fresh terminal: the same cells (scrollback too), cursor and modes.
+    #[test]
+    fn a_snapshot_draws_the_same_screen_again() {
+        let mut input = Vec::new();
+        for i in 0..30 {
+            input.extend(format!("line {i} \x1b[1;31mbold red\x1b[0m \x1b[38;5;208m208\x1b[48;2;1;2;3m rgb bg\x1b[0m\r\n").bytes());
+        }
+        input.extend("\x1b[3;4:3;58;5;99mcurly\x1b[0m 中文 e\u{301} \x1b[7minv\x1b[0m\r\n".bytes());
+        input.extend(format!("{}\r\n", "w".repeat(25)).bytes()); // wraps once at 20 columns
+        input.extend(b"\x1b[2mdim\x1b[0m\x1b[?2004h\x1b[?1004h\x1b[?1006h\x1b[?1000h\x1b[?25l\x1b[5;7H");
+        let a = term(20, 8, &input);
+        let b = term(20, 8, &ansi_snapshot(&a));
+        same(&a, &b);
+        assert_eq!(a.grid().cursor.point, b.grid().cursor.point);
+        assert_eq!(*a.mode(), *b.mode());
+        assert!(a.grid().history_size() > 10, "the scrollback is part of it");
+    }
+
+    #[test]
+    fn the_alternate_screen_comes_back_on_the_alternate_screen() {
+        let a = term(20, 5, b"main\r\n\x1b[?1049h\x1b[Hfull screen app");
+        let b = term(20, 5, &ansi_snapshot(&a));
+        assert!(b.mode().contains(TermMode::ALT_SCREEN));
+        same(&a, &b);
     }
 }
 
@@ -474,7 +740,17 @@ impl Palette {
     }
 }
 
+/// What every tab's program gets in its environment besides the app's own.
+fn term_env(mut env: HashMap<String, String>) -> HashMap<String, String> {
+    env.insert("TERM".into(), "xterm-256color".into());
+    env.insert("COLORTERM".into(), "truecolor".into());
+    env.entry("COLORFGBG".into()).or_insert_with(|| "15;0".into());
+    env
+}
+
 impl Terminal {
+    /// A terminal running `program` inside this process: it ends with the app. For tests, the demo tabs, and
+    /// when there is no PTY keeper.
     pub fn spawn(
         ctx: &egui::Context,
         program: &str,
@@ -482,6 +758,62 @@ impl Terminal {
         cwd: &str,
         env: HashMap<String, String>,
     ) -> std::io::Result<Self> {
+        let opts = Options {
+            shell: Some(Shell::new(program.into(), args.to_vec())),
+            working_directory: Some(cwd.into()),
+            drain_on_exit: true,
+            env: term_env(env),
+        };
+        let ws = WindowSize { num_lines: 30, num_cols: 100, cell_width: 8, cell_height: 16 };
+        let pty = tty::new(&opts, ws, 0)?;
+        let pid = pty.child().id();
+        Self::start(ctx, pty, pid, (100, 30), None)
+    }
+
+    /// A terminal whose program the PTY keeper runs (src/ptyd.rs), so it outlives this app. Also returns the
+    /// keeper's id of the session.
+    pub fn spawn_kept(
+        keeper: &crate::ptyd::Client,
+        tab: u64,
+        ctx: &egui::Context,
+        program: &str,
+        args: &[String],
+        cwd: &str,
+        env: HashMap<String, String>,
+    ) -> std::io::Result<(Self, u64)> {
+        let mut all: HashMap<String, String> = std::env::vars().collect();
+        all.extend(term_env(env));
+        let (sid, pty) = keeper.spawn(tab, program, args, cwd, all.into_iter().collect(), (100, 30))?;
+        let pid = pty.pid;
+        Ok((Self::start(ctx, pty, pid, (100, 30), None)?, sid))
+    }
+
+    /// A session an app before this one left with the keeper. Its screen comes back from the snapshot that app
+    /// saved before restarting; after a crash there is none, and the program redraws itself: the PTY is made a
+    /// row shorter now, and the first frame's real size reaches it as a resize.
+    pub fn adopt(ctx: &egui::Context, pty: crate::ptyd::HeldPty, snap: Option<(&crate::ptyd::Snapshot, &[u8])>) -> std::io::Result<Self> {
+        let pid = pty.pid;
+        match snap {
+            Some((s, screen)) if s.cols > 0 && s.lines > 0 => {
+                let mut t = Self::start(ctx, pty, pid, (s.cols, s.lines), Some(screen))?;
+                t.title = s.title.clone();
+                Ok(t)
+            }
+            _ => {
+                let (rows, cols) = pty.size().unwrap_or((30, 100));
+                let rows = rows.saturating_sub(1).max(1);
+                pty.set_size(rows, cols);
+                Self::start(ctx, pty, pid, (cols as usize, rows as usize), None)
+            }
+        }
+    }
+
+    /// The terminal around a running PTY: its screen (drawn from `screen`, a snapshot, when given) and the
+    /// thread that reads the PTY into it.
+    fn start<P>(ctx: &egui::Context, pty: P, pid: u32, size: (usize, usize), screen: Option<&[u8]>) -> std::io::Result<Self>
+    where
+        P: tty::EventedPty + alacritty_terminal::event::OnResize + Send + 'static,
+    {
         let (tx, rx) = channel();
         let (wake, wake_rx) = channel::<()>();
         let c = ctx.clone();
@@ -496,24 +828,17 @@ impl Terminal {
         })?;
         let shown = Arc::new(AtomicBool::new(true));
         let listener = Listener { tx, wake, shown: shown.clone() };
-        let size = Size { cols: 100, lines: 30 };
-        let term = Arc::new(FairMutex::new(Term::new(Config::default(), &size, listener.clone())));
-        let mut env = env;
-        env.insert("TERM".into(), "xterm-256color".into());
-        env.insert("COLORTERM".into(), "truecolor".into());
-        env.entry("COLORFGBG".into()).or_insert_with(|| "15;0".into());
-        let opts = Options {
-            shell: Some(Shell::new(program.into(), args.to_vec())),
-            working_directory: Some(cwd.into()),
-            drain_on_exit: true,
-            env,
-        };
-        let ws = WindowSize { num_lines: 30, num_cols: 100, cell_width: 8, cell_height: 16 };
-        let pty = tty::new(&opts, ws, 0)?;
-        let pid = pty.child().id();
+        let term = Arc::new(FairMutex::new(Term::new(Config::default(), &Size { cols: size.0, lines: size.1 }, listener.clone())));
+        if let Some(screen) = screen {
+            let mut parser: alacritty_terminal::vte::ansi::Processor = alacritty_terminal::vte::ansi::Processor::new();
+            parser.advance(&mut *term.lock(), screen);
+        }
         let ev = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let sender = ev.channel();
-        ev.spawn();
+        let thread = ev.spawn();
+        let reader: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = thread.join();
+        });
         Ok(Self {
             term,
             sender,
@@ -522,7 +847,7 @@ impl Terminal {
             exited: false,
             title: String::new(),
             bell: false,
-            size: (100, 30),
+            size,
             cell: vec2(8.0, 16.0),
             advance: (8.0, 8.0),
             preedit: String::new(),
@@ -533,7 +858,23 @@ impl Terminal {
             focus_next: true,
             shown,
             rows: RowCache::default(),
+            reader: Some(reader),
         })
+    }
+
+    /// Stops reading the PTY and waits until the reader has: what the program writes from now on stays in the
+    /// PTY for whoever reads it next (the app after a restart), and the screen no longer changes.
+    pub fn stop_reading(&mut self) {
+        let _ = self.sender.send(Msg::Shutdown);
+        if let Some(join) = self.reader.take() {
+            join();
+        }
+    }
+
+    /// The screen and scrollback as bytes that draw them again (`ansi_snapshot`), with the size they are for.
+    pub fn snapshot(&self) -> (usize, usize, Vec<u8>) {
+        let t = self.term.lock();
+        (t.grid().columns(), t.grid().screen_lines(), ansi_snapshot(&t))
     }
 
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {

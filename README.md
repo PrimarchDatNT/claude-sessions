@@ -98,6 +98,13 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   `cargo test --release paint_bench -- --ignored --nocapture` (`BENCH_SIZE=1900x1300`, `BENCH_FRAMES=3000`).
 - A tab runs `fish -C "cl --resume ID"` in the session's dir (`cl` = claude --dangerously-skip-permissions);
   `exit` in the shell closes the tab. Closing the app sends SIGHUP to every tab (claude exits; sessions stay resumable).
+- Tabs outlive the app (as in iTerm2): a small keeper process, `claude-sessions ptyd` (src/ptyd.rs), starts each tab's
+  program and holds its PTY; the app gets the PTY's fd over a Unix socket and reads and writes it directly, so no byte
+  goes through the keeper. When a new build replaces the binary, the status bar offers "New build · Restart": every tab
+  keeps running (Claude mid-turn included) and comes back with its screen, scrollback and state. After a crash the next
+  start takes the tabs back too (the program redraws its screen; the scrollback from before is lost); tabs nobody takes
+  back within 15 min are hung up. The keeper leaves when no tab is left. Its log: $XDG_RUNTIME_DIR/claude-sessions/ptyd.log.
+  Design notes: docs/live-update.md.
 - Status from Claude Code hooks: `claude-sessions install-hooks` registers `claude-sessions hook` for UserPromptSubmit,
   Stop, Notification, SessionStart, SessionEnd. The hook only acts in this app's tabs (env CLAUDE_SESSIONS_TAB), writes a
   line to $XDG_RUNTIME_DIR/claude-sessions/events.jsonl, prints nothing. Desktop notification (notify-send) once per
@@ -127,3 +134,5 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
 Build: `cargo build --release` (~/.local/bin/claude-sessions is a symlink). Tests: `cargo test --release`.
 Screenshot check without touching real sessions: `CSA_SCREENSHOT=out.png CSA_SIZE=1440x900 claude-sessions` (demo tabs;
 `CSA_ASK=quit` or `close` draws the confirmation).
+Trying the keeper beside the running app: a separate `XDG_RUNTIME_DIR` (or `CSA_PTYD_DIR`) and `HOME` give a separate
+keeper and tab list; `CSA_CLAUDE=cmd` replaces claude; `CSA_RESTART_FILE=path` restarts (tabs kept) when that file appears.

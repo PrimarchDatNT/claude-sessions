@@ -10,6 +10,7 @@ mod app;
 mod hooks;
 mod icons;
 mod notify;
+mod ptyd;
 mod sysmon;
 mod term;
 mod theme;
@@ -21,6 +22,11 @@ fn main() -> eframe::Result {
     match std::env::args().nth(1).as_deref() {
         Some("hook") => {
             hooks::run_hook();
+            return Ok(());
+        }
+        // the PTY keeper, started by the app (src/ptyd.rs)
+        Some("ptyd") => {
+            ptyd::run_daemon();
             return Ok(());
         }
         Some("install-hooks") => {
@@ -70,5 +76,10 @@ fn main() -> eframe::Result {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state/claude-sessions/window.ron")
     };
     let options = eframe::NativeOptions { viewport, persist_window: !test, persistence_path: Some(state), ..Default::default() };
-    eframe::run_native("claude-sessions", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot)))))
+    ptyd::remember_exe();
+    let result = eframe::run_native("claude-sessions", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot)))));
+    // a quit hangs up the sessions; a restart keeps them and runs the new build (a crash never gets here: the
+    // keeper keeps them for the next start)
+    ptyd::finish();
+    result
 }

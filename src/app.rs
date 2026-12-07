@@ -21,8 +21,9 @@ const DIVIDER_H: f32 = 13.0;
 const ROW_X: f32 = 32.0; // icon column
 const ICON: f32 = 34.0;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 enum State {
+    #[default]
     Idle,
     Running,
     /// Claude finished its turn and waits for you (background jobs may still run: see Tab::bg)
@@ -42,6 +43,9 @@ enum Kind {
 
 struct Tab {
     id: u64,
+    /// the PTY keeper's id of its session (src/ptyd.rs); None: the terminal lives inside the app (demo tabs,
+    /// no keeper) and ends with it
+    sid: Option<u64>,
     cwd: String,
     session: Option<String>,
     term: Terminal,
@@ -86,6 +90,26 @@ impl Tab {
 struct Saved {
     cwd: String,
     session: Option<String>,
+    /// the tab's id and its keeper session: a restarted app takes the session back into this tab
+    #[serde(default)]
+    tab: u64,
+    #[serde(default)]
+    sid: Option<u64>,
+}
+
+/// A tab's own state across a restart (with its screen, in the keeper's snapshot): what the hooks had said.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Kept {
+    cwd: String,
+    session: Option<String>,
+    state: State,
+    attention: bool,
+    started: bool,
+    claude_seen: bool,
+    bg: Vec<crate::hooks::BgTask>,
+    crons: usize,
+    stopped_ms: u64,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -211,6 +235,10 @@ pub struct App {
     tabs: Vec<Tab>,
     sel: Option<usize>,
     next_id: u64,
+    /// the PTY keeper the tabs run in, so they outlive the app (None in demo and test runs, or without one)
+    keeper: Option<&'static crate::ptyd::Client>,
+    /// a new build replaced the binary: the status bar offers to restart into it, sessions kept
+    update_ready: bool,
     search: String,
     focus_search: bool,
     tail: Tail,
@@ -390,6 +418,8 @@ impl App {
             tabs: vec![],
             sel: None,
             next_id: 1,
+            keeper: None,
+            update_ready: false,
             search: String::new(),
             focus_search: false,
             tail: Tail::new(),
@@ -481,13 +511,28 @@ impl App {
             let resume = (!id.is_empty()).then(|| id.to_string());
             app.demo = true; // before open(): it saves tabs.json, which a test must not touch
             app.open(&cc.egui_ctx, dir.to_string(), resume, true);
-        } else if let Ok(b) = std::fs::read(state_file()) {
-            let saved: Vec<Saved> = serde_json::from_slice(&b).unwrap_or_default();
-            for s in saved.into_iter().filter(|s| s.session.is_some() && Path::new(&s.cwd).is_dir()) {
-                app.open(&cc.egui_ctx, s.cwd, s.session, false);
+        } else {
+            app.keeper = crate::ptyd::client();
+            let saved: Vec<Saved> = std::fs::read(state_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            // the sessions the app before left running (a restart for an update, a crash) come back as they were;
+            // the other saved tabs are resumed as before
+            let mut kept = app.keeper.and_then(|k| k.adopt().map_err(|e| eprintln!("claude-sessions: adopting sessions: {e}")).ok()).unwrap_or_default();
+            app.next_id = kept.iter().map(|a| a.tab).chain(saved.iter().map(|s| s.tab)).max().unwrap_or(0) + 1;
+            for s in saved {
+                if let Some(i) = s.sid.and_then(|sid| kept.iter().position(|a| a.sid == sid)) {
+                    let a = kept.remove(i);
+                    app.take_back(&cc.egui_ctx, a, Some(s));
+                } else if s.session.is_some() && Path::new(&s.cwd).is_dir() {
+                    app.open(&cc.egui_ctx, s.cwd, s.session, false);
+                }
             }
+            for a in kept {
+                app.take_back(&cc.egui_ctx, a, None); // opened just before a crash, not saved yet
+            }
+            crate::ptyd::clear_snapshots();
             if !app.tabs.is_empty() {
                 app.sel = Some(0);
+                app.save_tabs();
             }
         }
         app
@@ -556,7 +601,7 @@ impl App {
         if self.demo {
             return;
         }
-        let saved: Vec<Saved> = self.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone() }).collect();
+        let saved: Vec<Saved> = self.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid }).collect();
         let path = state_file();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         if let Ok(b) = serde_json::to_vec_pretty(&saved) {
@@ -587,10 +632,20 @@ impl App {
             }
         }
         let (shell, args) = shell_for(&cmd);
-        match Terminal::spawn(ctx, &shell, &args, &cwd, env) {
-            Ok(term) => {
+        // in the keeper, so the session outlives the app; inside the app when there's none (or it failed)
+        let spawned = match self.keeper.map(|k| Terminal::spawn_kept(k, id, ctx, &shell, &args, &cwd, env.clone())) {
+            Some(Ok((term, sid))) => Ok((term, Some(sid))),
+            other => {
+                if let Some(Err(e)) = other {
+                    eprintln!("claude-sessions: the PTY keeper couldn't start the tab ({e}); running it inside the app");
+                }
+                Terminal::spawn(ctx, &shell, &args, &cwd, env).map(|t| (t, None))
+            }
+        };
+        match spawned {
+            Ok((term, sid)) => {
                 let opened = ctx.input(|i| i.time);
-                self.tabs.push(Tab { id, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, stopped_ms: 0 });
+                self.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, stopped_ms: 0 });
                 if select || self.sel.is_none() {
                     self.sel = Some(self.tabs.len() - 1);
                 }
@@ -615,9 +670,85 @@ impl App {
         if i >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(i); // drop → SIGHUP to the shell and claude
+        self.hang_up(i);
+        self.tabs.remove(i); // a terminal inside the app: dropping it hangs up the shell and claude
         self.sel = if self.tabs.is_empty() { None } else { Some(i.min(self.tabs.len() - 1)) };
         self.save_tabs();
+    }
+
+    /// A tab kept by the keeper ends when the keeper hangs it up: dropping the terminal only lets go of it.
+    fn hang_up(&self, i: usize) {
+        if let (Some(k), Some(sid)) = (self.keeper, self.tabs.get(i).and_then(|t| t.sid)) {
+            k.close(sid);
+        }
+    }
+
+    /// Takes a session the app before left with the keeper back into a tab, with the screen and state it
+    /// saved when it restarted (none after a crash: the program redraws, the hooks tell the state again).
+    fn take_back(&mut self, ctx: &egui::Context, a: crate::ptyd::Adopted, saved: Option<Saved>) {
+        let snap = crate::ptyd::load_snapshot(a.sid);
+        let kept: Kept = snap.as_ref().and_then(|(s, _)| serde_json::from_value(s.tab.clone()).ok()).unwrap_or_default();
+        let term = match Terminal::adopt(ctx, a.pty, snap.as_ref().map(|(s, screen)| (s, screen.as_slice()))) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("claude-sessions: couldn't take session {} back: {e}", a.sid);
+                if let Some(k) = self.keeper {
+                    k.close(a.sid);
+                }
+                return;
+            }
+        };
+        let cwd = saved.as_ref().map(|s| s.cwd.clone()).filter(|c| !c.is_empty()).unwrap_or(kept.cwd);
+        let session = saved.and_then(|s| s.session).or(kept.session);
+        let (state, attention) = if snap.is_some() { (kept.state, kept.attention) } else { (State::Idle, false) };
+        eprintln!("claude-sessions: took session {} (tab {}) back, {}", a.sid, a.tab, if snap.is_some() { "screen restored" } else { "no snapshot: redrawn by its program" });
+        self.tabs.push(Tab {
+            id: a.tab,
+            sid: Some(a.sid),
+            cwd,
+            session,
+            term,
+            state,
+            attention,
+            notified: attention,
+            demo_title: None,
+            // it ran before this app: no need to watch it start
+            started: true,
+            claude_seen: kept.claude_seen,
+            opened: ctx.input(|i| i.time),
+            loaded: true,
+            bg: kept.bg,
+            crons: kept.crons,
+            stopped_ms: kept.stopped_ms,
+        });
+    }
+
+    /// Restart into the new build, the sessions kept: each tab's screen and state are saved for the new app,
+    /// the window closes, and main() asks the keeper to keep the sessions and runs the new binary.
+    fn restart(&mut self, ctx: &egui::Context) {
+        for t in &mut self.tabs {
+            let Some(sid) = t.sid else { continue };
+            // nothing read after the snapshot may be lost: the new app reads on from where this one stopped
+            t.term.stop_reading();
+            let (cols, lines, screen) = t.term.snapshot();
+            let kept = Kept {
+                cwd: t.cwd.clone(),
+                session: t.session.clone(),
+                state: t.state,
+                attention: t.attention,
+                started: t.started,
+                claude_seen: t.claude_seen,
+                bg: t.bg.clone(),
+                crons: t.crons,
+                stopped_ms: t.stopped_ms,
+            };
+            let snap = crate::ptyd::Snapshot { cols, lines, title: t.term.title.clone(), tab: serde_json::to_value(kept).unwrap_or_default() };
+            crate::ptyd::save_snapshot(sid, &snap, &screen);
+        }
+        self.save_tabs();
+        crate::ptyd::RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.allow_quit = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn toggle_fold(&mut self, k: usize) {
@@ -888,7 +1019,7 @@ impl App {
                     2 => vec![task("subagent", "Review the diff"), task("subagent", "Check the docs"), task("workflow", "review-changes")],
                     _ => vec![],
                 };
-                self.tabs.push(Tab { id, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, stopped_ms: 0 });
+                self.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, stopped_ms: 0 });
             }
         }
         // screenshots of another tab's details: CSA_SEL=N (from 0)
@@ -1432,6 +1563,10 @@ impl App {
         if p.pid == std::process::id() {
             return Some(Whose { label: "this app".into(), note: String::new(), tab: None, this_app: true });
         }
+        if self.keeper.is_some_and(|k| k.pid == p.pid) {
+            let note = "It holds the tabs' terminals so they outlive a restart of the app.".into();
+            return Some(Whose { label: "this app · session keeper".into(), note, tab: None, this_app: true });
+        }
         let short = |t: String| if t.chars().count() > 32 { t.chars().take(31).collect::<String>() + "…" } else { t };
         let tab_of = |pid: u32| self.tabs.iter().position(|t| t.term.pid == pid);
         let tab_name = |i: usize| short(self.tab_title(&self.tabs[i]));
@@ -1932,8 +2067,10 @@ impl App {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
     }
 
-    fn status_bar(&self, ui: &mut egui::Ui) {
+    /// Returns true when "Restart" (into a new build) was clicked.
+    fn status_bar(&self, ui: &mut egui::Ui) -> bool {
         let pal = self.pal;
+        let mut restart = false;
         ui.horizontal_centered(|ui| {
             ui.add_space(10.0);
             ui.spacing_mut().item_spacing.x = 16.0;
@@ -1947,8 +2084,16 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 ui.label(t(format!("{} sessions", self.sessions.len()), pal.fg_muted));
+                if self.update_ready {
+                    let b = egui::Button::new(t("New build · Restart".into(), pal.accent)).fill(alpha(pal.accent, 0.14)).corner_radius(9.0);
+                    restart = ui
+                        .add(b)
+                        .on_hover_text("Restart into the new build. Every tab keeps running, Claude mid-turn included, and comes back as it is.")
+                        .clicked();
+                }
             });
         });
+        restart
     }
 
     fn icon_picker(&mut self, ctx: &egui::Context) {
@@ -2315,6 +2460,13 @@ impl eframe::App for App {
         if self.scanning.is_none() && now - self.last_scan > 3.0 {
             self.last_scan = now;
             self.rescan_in_background(ctx);
+            self.update_ready = self.keeper.is_some() && crate::ptyd::exe_changed();
+            // testing aid: CSA_RESTART_FILE=path restarts (sessions kept) once that file appears
+            if let Some(f) = std::env::var_os("CSA_RESTART_FILE").filter(|_| self.keeper.is_some()) {
+                if std::fs::remove_file(&f).is_ok() {
+                    self.restart(ctx);
+                }
+            }
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         // every tab's terminal events (a background tab's exit or the replies its shell waits for), and only
@@ -2356,6 +2508,9 @@ impl eframe::App for App {
         self.close_untrusted(ctx);
         // tabs whose shell exited (`exit`, or the terminal died) go away
         let before = self.tabs.len();
+        for i in (0..self.tabs.len()).filter(|&i| self.tabs[i].term.exited) {
+            self.hang_up(i);
+        }
         self.tabs.retain(|t| !t.term.exited);
         if self.tabs.len() != before {
             self.sel = if self.tabs.is_empty() { None } else { Some(self.sel.unwrap_or(0).min(self.tabs.len() - 1)) };
@@ -2407,7 +2562,11 @@ impl eframe::App for App {
             .exact_size(26.0)
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(pal.bg_title).stroke(Stroke::new(1.0, pal.border)))
-            .show(ui, |ui| self.status_bar(ui));
+            .show(ui, |ui| {
+                if self.status_bar(ui) {
+                    self.restart(&ctx);
+                }
+            });
         if self.ui.tree_hidden {
             egui::Panel::left("rail")
                 .exact_size(if MAC { 72.0 } else { 56.0 })
