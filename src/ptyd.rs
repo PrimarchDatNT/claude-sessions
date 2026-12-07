@@ -17,7 +17,7 @@ use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite};
 use polling::{Event, PollMode, Poller};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
@@ -27,13 +27,19 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Bumped when a request or reply changes incompatibly; an app and a keeper that differ don't talk.
-const VERSION: u32 = 1;
+/// The protocol's version, one more for each request added. Requests and answers are only ever added (a new
+/// field with `#[serde(default)]`), never changed or removed, so an app and a keeper from different builds keep
+/// talking across updates: a keeper answers a request it doesn't know with Err, and the app sends a request only
+/// to a keeper whose version has it. Breaking this would leave the next app unable to take its sessions back
+/// (they'd run on unseen, and resuming them would start a second Claude on the same conversation).
+/// 1: Hello Spawn Adopt Close Bye · 2: Claim
+const VERSION: u32 = 2;
 /// Orphaned sessions (their app quit by a crash or was killed, logged out…) are hung up after this long.
 const ORPHAN_GRACE: Duration = Duration::from_secs(15 * 60);
 /// With no session and no app connected for this long, the keeper exits.
@@ -65,6 +71,8 @@ enum Req {
     Close { sid: u64 },
     /// the app is leaving: hang up its sessions, or keep them for the next app
     Bye { keep: bool },
+    /// (2) these sessions are this connection's: the app held them on a connection that broke
+    Claim { sids: Vec<u64> },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -129,6 +137,13 @@ fn send_with_fds(sock: RawFd, buf: &[u8], fds: &[RawFd]) -> io::Result<usize> {
 }
 
 fn recv<T: DeserializeOwned>(sock: &UnixStream) -> io::Result<(T, Vec<OwnedFd>)> {
+    let (body, fds) = recv_raw(sock)?;
+    let msg = serde_json::from_slice(&body).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    Ok((msg, fds))
+}
+
+/// One whole message, not parsed yet.
+fn recv_raw(sock: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
     let mut head = [0u8; 4];
     let (n, fds) = recv_with_fds(sock.as_raw_fd(), &mut head)?;
     if n == 0 {
@@ -141,8 +156,7 @@ fn recv<T: DeserializeOwned>(sock: &UnixStream) -> io::Result<(T, Vec<OwnedFd>)>
     }
     let mut body = vec![0; len];
     (&*sock).read_exact(&mut body)?;
-    let msg = serde_json::from_slice(&body).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-    Ok((msg, fds))
+    Ok((body, fds))
 }
 
 fn recv_with_fds(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
@@ -289,7 +303,10 @@ pub fn run_daemon() {
     };
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     log(&format!("started, pid {}", std::process::id()));
-    let keeper = Arc::new(Mutex::new(Keeper { next_sid: 1, ..Default::default() }));
+    // ids no other keeper gave (one started before, or after this one ends): an app that held a session of a
+    // keeper gone can't close or claim one of this keeper's by mistake
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let keeper = Arc::new(Mutex::new(Keeper { next_sid: ms * 1000, ..Default::default() }));
     let (spawned_tx, spawned_rx) = channel::<()>();
     {
         let keeper = keeper.clone();
@@ -333,8 +350,20 @@ fn private(dir: &Path) -> bool {
 
 /// Requests of one app connection; true when it said Bye (its sessions are taken care of).
 fn serve(keeper: &Mutex<Keeper>, conn: u64, sock: &UnixStream, spawned: &Sender<()>) -> bool {
+    // an app that stops reading can't hold the keeper up (answers are sent under its lock)
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(3)));
     loop {
-        let Ok((req, _)) = recv::<Req>(sock) else { return false };
+        let Ok((body, _)) = recv_raw(sock) else { return false };
+        let req = match serde_json::from_slice::<Req>(&body) {
+            Ok(r) => r,
+            // from a newer app: say so and go on
+            Err(e) => {
+                if send(sock, &Resp::Err { msg: format!("unknown request: {e}") }, &[]).is_err() {
+                    return false;
+                }
+                continue;
+            }
+        };
         let ok = match req {
             Req::Hello { version } => {
                 if version != VERSION {
@@ -377,6 +406,17 @@ fn serve(keeper: &Mutex<Keeper>, conn: u64, sock: &UnixStream, spawned: &Sender<
             Req::Close { sid } => {
                 if let Some(s) = keeper.lock().unwrap().sessions.get_mut(&sid) {
                     hang_up(s);
+                }
+                send(sock, &Resp::Ok, &[])
+            }
+            Req::Claim { sids } => {
+                let mut k = keeper.lock().unwrap();
+                for sid in sids {
+                    if let Some(s) = k.sessions.get_mut(&sid).filter(|s| s.master.is_some()) {
+                        s.owner = Some(conn);
+                        s.orphaned = None;
+                        log(&format!("session {sid} claimed again"));
+                    }
                 }
                 send(sock, &Resp::Ok, &[])
             }
@@ -616,11 +656,35 @@ pub struct Adopted {
     pub pty: HeldPty,
 }
 
+/// The app's connection to the keeper. One that broke (the keeper died, was killed) is made again on the next
+/// request, starting a new keeper if need be, and the sessions the app holds are claimed on it; a keeper that
+/// doesn't answer in time is left alone for a while (the app then runs new tabs itself) instead of freezing the
+/// window.
 pub struct Client {
-    sock: Mutex<UnixStream>,
-    /// the keeper's
-    pub pid: u32,
+    path: PathBuf,
+    /// start a keeper when none answers (not in tests: theirs is a test process)
+    can_start: bool,
+    answer_within: Duration,
+    conn: Mutex<Conn>,
+    /// the keeper's pid
+    pid: AtomicU32,
+    /// the sessions this app holds (spawned or adopted, not closed)
+    held: Mutex<HashSet<u64>>,
 }
+
+#[derive(Default)]
+struct Conn {
+    sock: Option<UnixStream>,
+    /// the keeper's protocol version
+    version: u32,
+    /// it didn't answer in time: not asked again before then
+    quiet_until: Option<Instant>,
+}
+
+/// How long the window waits on the keeper at most.
+const ANSWER_WITHIN: Duration = Duration::from_secs(3);
+/// After it didn't answer, how long the app leaves it alone.
+const QUIET_FOR: Duration = Duration::from_secs(60);
 
 static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
 /// set by the app before it closes to restart: the sessions are kept and the new binary runs (`finish`)
@@ -631,11 +695,14 @@ static EXE: OnceLock<Option<(PathBuf, (u64, i64))>> = OnceLock::new();
 /// the app as before.
 pub fn client() -> Option<&'static Client> {
     CLIENT
-        .get_or_init(|| match Client::connect() {
-            Ok(c) => Some(c),
-            Err(e) => {
-                eprintln!("claude-sessions: no PTY keeper ({e}); tabs end with the app");
-                None
+        .get_or_init(|| {
+            let c = Client::new(dir().join("ptyd.sock"), true, ANSWER_WITHIN);
+            match c.exchange(&Req::Hello { version: VERSION }, true, |s| recv::<Resp>(s)) {
+                Ok(_) => Some(c),
+                Err(e) => {
+                    eprintln!("claude-sessions: no PTY keeper ({e}); tabs end with the app");
+                    None
+                }
             }
         })
         .as_ref()
@@ -646,13 +713,35 @@ fn connected() -> Option<&'static Client> {
     CLIENT.get().and_then(Option::as_ref)
 }
 
+fn timed_out(e: &io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+fn unexpected(r: Resp) -> io::Error {
+    match r {
+        Resp::Err { msg } => io::Error::other(msg),
+        r => io::Error::other(format!("unexpected {r:?}")),
+    }
+}
+
 impl Client {
-    fn connect() -> io::Result<Client> {
-        let path = dir().join("ptyd.sock");
-        let sock = match UnixStream::connect(&path) {
+    fn new(path: PathBuf, can_start: bool, answer_within: Duration) -> Self {
+        Client { path, can_start, answer_within, conn: Mutex::default(), pid: AtomicU32::new(0), held: Mutex::default() }
+    }
+
+    /// The keeper's pid (0 before it answered).
+    pub fn pid(&self) -> u32 {
+        self.pid.load(Ordering::Relaxed)
+    }
+
+    /// A connection that said Hello: (socket, the keeper's version, its pid).
+    fn open(&self, start: bool) -> io::Result<(UnixStream, u32, u32)> {
+        let sock = match UnixStream::connect(&self.path) {
             Ok(s) => s,
+            Err(e) if !(start && self.can_start) => return Err(e),
             Err(_) => {
-                let exe = std::env::current_exe()?;
+                // the binary this app started from: after an update the new one, never the "(deleted)" old path
+                let exe = EXE.get().and_then(Option::as_ref).map(|(p, _)| p.clone()).map_or_else(std::env::current_exe, Ok)?;
                 let mut cmd = Command::new(exe);
                 cmd.arg("ptyd").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
                 unsafe {
@@ -665,7 +754,7 @@ impl Client {
                 cmd.spawn()?.wait()?;
                 let deadline = Instant::now() + Duration::from_secs(3);
                 loop {
-                    match UnixStream::connect(&path) {
+                    match UnixStream::connect(&self.path) {
                         Ok(s) => break s,
                         Err(e) if Instant::now() > deadline => return Err(e),
                         Err(_) => std::thread::sleep(Duration::from_millis(20)),
@@ -673,61 +762,113 @@ impl Client {
                 }
             }
         };
-        let mut c = Client { sock: Mutex::new(sock), pid: 0 };
-        match c.request(&Req::Hello { version: VERSION })? {
-            (Resp::Hello { version, pid }, _) if version == VERSION => {
-                c.pid = pid;
-                Ok(c)
-            }
-            (Resp::Hello { version, .. }, _) => Err(io::Error::other(format!("the keeper running speaks protocol {version}, this app {VERSION}"))),
-            (r, _) => Err(io::Error::other(format!("unexpected {r:?}"))),
+        sock.set_read_timeout(Some(self.answer_within))?;
+        sock.set_write_timeout(Some(self.answer_within))?;
+        send(&sock, &Req::Hello { version: VERSION }, &[])?;
+        match recv(&sock)? {
+            (Resp::Hello { version, pid }, _) => Ok((sock, version, pid)),
+            (r, _) => Err(unexpected(r)),
         }
     }
 
-    fn request(&self, req: &Req) -> io::Result<(Resp, Vec<OwnedFd>)> {
-        let sock = self.sock.lock().unwrap();
-        send(&sock, req, &[])?;
-        recv(&sock)
+    /// Sends `req` and reads its answer with `read`, connecting first if there's no connection (starting a keeper
+    /// when `start`). A connection that turns out broken is made once more and the request sent again.
+    fn exchange<R>(&self, req: &Req, start: bool, mut read: impl FnMut(&UnixStream) -> io::Result<R>) -> io::Result<R> {
+        let mut c = self.conn.lock().unwrap();
+        if c.quiet_until.is_some_and(|t| Instant::now() < t) {
+            return Err(io::Error::new(ErrorKind::TimedOut, "the PTY keeper didn't answer a moment ago"));
+        }
+        c.quiet_until = None;
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            if c.sock.is_none() {
+                let (sock, version, pid) = match self.open(start) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        if timed_out(&e) {
+                            c.quiet_until = Some(Instant::now() + QUIET_FOR);
+                        }
+                        return Err(e);
+                    }
+                };
+                // the sessions this app held on a connection that broke stay its own (if this keeper has them)
+                let held: Vec<u64> = self.held.lock().unwrap().iter().copied().collect();
+                if !held.is_empty() && version >= 2 {
+                    send(&sock, &Req::Claim { sids: held }, &[]).and_then(|_| recv::<Resp>(&sock))?;
+                }
+                if self.pid() != 0 && self.pid() != pid {
+                    eprintln!("claude-sessions: connected to a new PTY keeper (pid {pid})");
+                }
+                self.pid.store(pid, Ordering::Relaxed);
+                c.version = version;
+                c.sock = Some(sock);
+            }
+            let sock = c.sock.as_ref().unwrap();
+            match send(sock, req, &[]).and_then(|_| read(sock)) {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    // an answer still on its way must not be read as the next request's
+                    c.sock = None;
+                    if timed_out(&e) {
+                        eprintln!("claude-sessions: the PTY keeper didn't answer; new tabs run in the app for a while");
+                        c.quiet_until = Some(Instant::now() + QUIET_FOR);
+                        return Err(e);
+                    }
+                    if tries == 2 {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    fn request(&self, req: &Req, start: bool) -> io::Result<(Resp, Vec<OwnedFd>)> {
+        self.exchange(req, start, |s| recv(s))
     }
 
     /// Starts `program` in a new session; returns its id and its PTY. `env`: the whole environment.
     pub fn spawn(&self, tab: u64, program: &str, args: &[String], cwd: &str, env: Vec<(String, String)>, size: (u16, u16)) -> io::Result<(u64, HeldPty)> {
         let req = Req::Spawn { tab, program: program.into(), args: args.to_vec(), cwd: cwd.into(), env, cols: size.0, rows: size.1 };
-        match self.request(&req)? {
+        match self.request(&req, true)? {
             (Resp::Spawned { sid, pid }, fds) => {
                 let [master, exit]: [OwnedFd; 2] = fds.try_into().map_err(|_| io::Error::other("fds missing"))?;
+                self.held.lock().unwrap().insert(sid);
                 Ok((sid, HeldPty::new(pid, master, exit)))
             }
-            (Resp::Err { msg }, _) => Err(io::Error::other(msg)),
-            (r, _) => Err(io::Error::other(format!("unexpected {r:?}"))),
+            (r, _) => Err(unexpected(r)),
         }
     }
 
     /// The sessions a previous app left (a restart, a crash), now this app's.
     pub fn adopt(&self) -> io::Result<Vec<Adopted>> {
-        let sock = self.sock.lock().unwrap();
-        send(&sock, &Req::Adopt, &[])?;
-        let mut out = vec![];
-        loop {
-            match recv(&sock)? {
-                (Resp::Session { sid, tab, pid }, fds) => {
-                    if let Ok([master, exit]) = <[OwnedFd; 2]>::try_from(fds) {
-                        out.push(Adopted { sid, tab, pty: HeldPty::new(pid, master, exit) });
+        let out = self.exchange(&Req::Adopt, true, |sock| {
+            let mut out = vec![];
+            loop {
+                match recv(sock)? {
+                    (Resp::Session { sid, tab, pid }, fds) => {
+                        if let Ok([master, exit]) = <[OwnedFd; 2]>::try_from(fds) {
+                            out.push(Adopted { sid, tab, pty: HeldPty::new(pid, master, exit) });
+                        }
                     }
+                    (Resp::Done, _) => return Ok(out),
+                    (r, _) => return Err(unexpected(r)),
                 }
-                (Resp::Done, _) => return Ok(out),
-                (r, _) => return Err(io::Error::other(format!("unexpected {r:?}"))),
             }
-        }
+        })?;
+        self.held.lock().unwrap().extend(out.iter().map(|a| a.sid));
+        Ok(out)
     }
 
-    /// Hangs up one session (its tab closed).
+    /// Hangs up one session (its tab closed). With its keeper gone there's nothing to do: the app's copy of the
+    /// PTY was the last, and closing it hangs the terminal up.
     pub fn close(&self, sid: u64) {
-        let _ = self.request(&Req::Close { sid });
+        self.held.lock().unwrap().remove(&sid);
+        let _ = self.request(&Req::Close { sid }, false);
     }
 
     fn bye(&self, keep: bool) {
-        let _ = self.request(&Req::Bye { keep });
+        let _ = self.request(&Req::Bye { keep }, false);
     }
 }
 
@@ -847,31 +988,61 @@ pub(crate) mod tests {
     }
 
     /// A keeper in a folder of its own, in a process of its own.
-    pub(crate) fn start_keeper(tag: &str) -> (PathBuf, std::process::Child) {
+    /// A test's keeper process, killed when the test ends, passed or not (else it would outlive the run).
+    pub(crate) struct TestKeeper(std::process::Child);
+
+    impl TestKeeper {
+        pub(crate) fn kill(&mut self) -> io::Result<()> {
+            self.0.kill()
+        }
+        pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
+            self.0.wait()
+        }
+        fn id(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for TestKeeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    pub(crate) fn start_keeper(tag: &str) -> (PathBuf, TestKeeper) {
         let d = std::env::temp_dir().join(format!("csa-ptyd-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "ptyd::tests::keeper_process", "--ignored", "--nocapture"])
-            .env("CSA_PTYD_DIR", &d)
-            .env("CSA_PTYD_FOREGROUND", "1")
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = keeper_in(&d);
         (d, child)
     }
 
+    fn keeper_in(d: &Path) -> TestKeeper {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ptyd::tests::keeper_process", "--ignored", "--nocapture"])
+            .env("CSA_PTYD_DIR", d)
+            .env("CSA_PTYD_FOREGROUND", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        TestKeeper(child)
+    }
+
     pub(crate) fn connect(d: &Path) -> Client {
-        let path = d.join("ptyd.sock");
+        connect_within(d, Duration::from_secs(3))
+    }
+
+    fn connect_within(d: &Path, answer_within: Duration) -> Client {
+        let c = Client::new(d.join("ptyd.sock"), false, answer_within);
         for _ in 0..500 {
-            if let Ok(s) = UnixStream::connect(&path) {
-                let c = Client { sock: Mutex::new(s), pid: 0 };
-                assert!(matches!(c.request(&Req::Hello { version: VERSION }).unwrap().0, Resp::Hello { version: VERSION, .. }));
+            if let Ok((Resp::Hello { version: VERSION, .. }, _)) = c.request(&Req::Hello { version: VERSION }, false) {
                 return c;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("no keeper at {}", path.display());
+        panic!("no keeper at {}", d.display());
     }
 
     struct Size(usize, usize);
@@ -893,6 +1064,91 @@ pub(crate) mod tests {
         let t = term.lock();
         let g = t.grid();
         (0..g.screen_lines()).map(|l| (0..g.columns()).map(|c| g[Line(l as i32)][Column(c)].c).collect::<String>() + "\n").collect()
+    }
+
+    fn sleeper(c: &Client) -> (u64, HeldPty) {
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        c.spawn(1, "/bin/sleep", &["600".into()], "/", env, (80, 24)).unwrap()
+    }
+
+    /// The keeper killed: the next request finds the connection broken, connects to the keeper there now (a
+    /// new one) and goes through. Its session ids are its own.
+    #[test]
+    fn a_dead_keepers_successor_is_used() {
+        let (d, mut first) = start_keeper("successor");
+        let app = connect(&d);
+        let (sid1, _pty1) = sleeper(&app);
+        first.kill().unwrap();
+        first.wait().unwrap();
+        let mut second = keeper_in(&d);
+        std::thread::sleep(Duration::from_millis(300)); // it binds the socket
+        let (sid2, _pty2) = sleeper(&app);
+        assert_ne!(sid1, sid2);
+        assert_eq!(app.pid(), second.id(), "the app knows the new keeper");
+        app.bye(false);
+        let _ = second.kill();
+        let _ = second.wait();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A connection that broke while the keeper lives (it orphaned the app's sessions) is made again and the
+    /// sessions claimed back: nobody else can adopt them, and they aren't hung up as orphans.
+    #[test]
+    fn a_new_connection_claims_the_apps_sessions() {
+        let (d, mut keeper) = start_keeper("claim");
+        let app = connect(&d);
+        let (sid, _pty) = sleeper(&app);
+        let _ = app.conn.lock().unwrap().sock.as_ref().unwrap().shutdown(std::net::Shutdown::Both);
+        std::thread::sleep(Duration::from_millis(100)); // the keeper sees the connection end
+        assert!(matches!(app.request(&Req::Hello { version: VERSION }, false), Ok((Resp::Hello { .. }, _))));
+        let other = connect(&d);
+        assert!(other.adopt().unwrap().is_empty(), "session {sid} wasn't claimed back");
+        app.bye(false);
+        let _ = keeper.kill();
+        let _ = keeper.wait();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A keeper that doesn't answer costs the window one short wait, then nothing for a while.
+    #[test]
+    fn a_silent_keeper_is_left_alone() {
+        let d = std::env::temp_dir().join(format!("csa-ptyd-silent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let listener = UnixListener::bind(d.join("ptyd.sock")).unwrap();
+        std::thread::spawn(move || {
+            let held: Vec<UnixStream> = listener.incoming().filter_map(Result::ok).collect(); // accepts, never answers
+            drop(held);
+        });
+        let app = Client::new(d.join("ptyd.sock"), false, Duration::from_millis(200));
+        let t = Instant::now();
+        let e = app.request(&Req::Hello { version: VERSION }, false).unwrap_err();
+        assert!(timed_out(&e) && t.elapsed() < Duration::from_secs(2), "{e:?} after {:?}", t.elapsed());
+        let t = Instant::now();
+        assert!(app.request(&Req::Adopt, false).is_err());
+        assert!(t.elapsed() < Duration::from_millis(50), "asked the silent keeper again");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A request from a newer app gets Err, and the connection goes on.
+    #[test]
+    fn an_unknown_request_is_answered_not_fatal() {
+        let (d, mut keeper) = start_keeper("unknown");
+        let app = connect(&d);
+        let (sid, _pty) = sleeper(&app);
+        let c = app.conn.lock().unwrap();
+        let sock = c.sock.as_ref().unwrap();
+        send(sock, &serde_json::json!({ "t": "FromTheFuture", "x": 1 }), &[]).unwrap();
+        assert!(matches!(recv::<Resp>(sock).unwrap().0, Resp::Err { .. }));
+        send(sock, &Req::Hello { version: VERSION }, &[]).unwrap();
+        assert!(matches!(recv::<Resp>(sock).unwrap().0, Resp::Hello { .. }));
+        drop(c);
+        let other = connect(&d);
+        assert!(other.adopt().unwrap().is_empty(), "session {sid} was orphaned by the unknown request");
+        app.bye(false);
+        let _ = keeper.kill();
+        let _ = keeper.wait();
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// A normal quit (Bye without keep) hangs the sessions up, as closing the window always did.

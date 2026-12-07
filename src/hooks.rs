@@ -103,13 +103,37 @@ pub fn run_hook() {
 pub struct Tail {
     path: PathBuf,
     pos: u64,
+    /// where it keeps its place, for the next app (`resume`)
+    place: Option<PathBuf>,
 }
 
 impl Tail {
+    /// Only what happens from now on.
     pub fn new() -> Self {
+        Self::open(events_path(), None, false)
+    }
+
+    /// The app's own: keeps its place (next to the events) as it reads. `resume`: go on from the place the app
+    /// before this one kept (a restart, a crash: what happened in its tabs meanwhile isn't missed), else from now.
+    pub fn kept(resume: bool) -> Self {
         let path = events_path();
-        let pos = fs::metadata(&path).map(|m| m.len()).unwrap_or(0); // only what happens from now on
-        Self { path, pos }
+        let place = path.with_file_name("events.pos");
+        Self::open(path, Some(place), resume)
+    }
+
+    fn open(path: PathBuf, place: Option<PathBuf>, resume: bool) -> Self {
+        let end = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let kept = || fs::read_to_string(place.as_ref()?).ok()?.trim().parse::<u64>().ok();
+        let pos = if resume { kept().filter(|&p| p <= end).unwrap_or(end) } else { end };
+        let t = Self { path, pos, place };
+        t.keep_place();
+        t
+    }
+
+    fn keep_place(&self) {
+        if let Some(p) = &self.place {
+            let _ = fs::write(p, self.pos.to_string());
+        }
     }
 
     pub fn poll(&mut self) -> Vec<HookEvent> {
@@ -126,6 +150,9 @@ impl Tail {
         let _ = f.read_to_string(&mut buf);
         let complete = buf.rfind('\n').map_or(0, |i| i + 1);
         self.pos += complete as u64;
+        if complete > 0 {
+            self.keep_place();
+        }
         buf[..complete].lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
     }
 }
@@ -187,5 +214,38 @@ mod bg_tests {
         assert_eq!(bg.iter().map(|t| (t.kind.as_str(), t.what.as_str())).collect::<Vec<_>>(), [("shell", "npm run dev"), ("subagent", "Review the diff"), ("workflow", "review-changes")]);
         assert_eq!(bg.iter().map(BgTask::wakes_claude).collect::<Vec<_>>(), [false, true, true]);
         assert!(bg_tasks(&serde_json::json!({"hook_event_name": "Stop"})).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    fn event(f: &mut File, tab: u64, event: &str) {
+        writeln!(f, "{}", serde_json::json!({ "tab": tab, "event": event })).unwrap();
+    }
+
+    /// The next app goes on from the place the one before kept: an event written between the two isn't missed.
+    #[test]
+    fn a_kept_place_carries_over() {
+        let d = std::env::temp_dir().join(format!("csa-tail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let (path, place) = (d.join("events.jsonl"), d.join("events.pos"));
+        let mut f = File::create(&path).unwrap();
+        event(&mut f, 1, "Old");
+        let mut first = Tail::open(path.clone(), Some(place.clone()), false);
+        event(&mut f, 1, "UserPromptSubmit");
+        assert_eq!(first.poll().iter().map(|e| e.event.as_str()).collect::<Vec<_>>(), ["UserPromptSubmit"]);
+        drop(first);
+        event(&mut f, 1, "Stop"); // while no app reads
+        let mut second = Tail::open(path.clone(), Some(place.clone()), true);
+        assert_eq!(second.poll().iter().map(|e| e.event.as_str()).collect::<Vec<_>>(), ["Stop"]);
+        // a fresh start (no resume) begins at the end; so does a place past the end (the file was recreated)
+        event(&mut f, 2, "Later");
+        assert!(Tail::open(path.clone(), Some(place.clone()), false).poll().is_empty());
+        fs::write(&place, "999999").unwrap();
+        assert!(Tail::open(path, Some(place), true).poll().is_empty());
+        let _ = fs::remove_dir_all(&d);
     }
 }

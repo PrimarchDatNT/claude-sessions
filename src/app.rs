@@ -242,6 +242,9 @@ pub struct App {
     search: String,
     focus_search: bool,
     tail: Tail,
+    /// the first read after start goes on from where the app before stopped: of those events only the tabs taken
+    /// back from it count (other ids may be reused by now)
+    backlog_only: Option<Vec<u64>>,
     kinds: HashMap<String, Kind>,
     new_dlg: Option<NewDlg>,
     confirm: Option<String>,
@@ -423,6 +426,7 @@ impl App {
             search: String::new(),
             focus_search: false,
             tail: Tail::new(),
+            backlog_only: None,
             kinds: HashMap::new(),
             new_dlg: None,
             confirm: None,
@@ -530,6 +534,9 @@ impl App {
                 app.take_back(&cc.egui_ctx, a, None); // opened just before a crash, not saved yet
             }
             crate::ptyd::clear_snapshots();
+            let taken: Vec<u64> = app.tabs.iter().filter(|t| t.sid.is_some()).map(|t| t.id).collect();
+            app.tail = Tail::kept(!taken.is_empty());
+            app.backlog_only = Some(taken);
             if !app.tabs.is_empty() {
                 app.sel = Some(0);
                 app.save_tabs();
@@ -813,7 +820,11 @@ impl App {
     fn hook_events(&mut self, ctx: &egui::Context) {
         // you can see the window: focused, and not covered or minimized (macOS keeps a covered window focused)
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true) && i.viewport().visible() != Some(false));
+        let only = self.backlog_only.take();
         for ev in self.tail.poll() {
+            if only.as_ref().is_some_and(|o| !o.contains(&ev.tab)) {
+                continue;
+            }
             let Some(i) = self.tabs.iter().position(|t| t.id == ev.tab) else { continue };
             let visible = focused && self.sel == Some(i);
             let mut alert = None;
@@ -1563,7 +1574,7 @@ impl App {
         if p.pid == std::process::id() {
             return Some(Whose { label: "this app".into(), note: String::new(), tab: None, this_app: true });
         }
-        if self.keeper.is_some_and(|k| k.pid == p.pid) {
+        if self.keeper.is_some_and(|k| k.pid() == p.pid) {
             let note = "It holds the tabs' terminals so they outlive a restart of the app.".into();
             return Some(Whose { label: "this app · session keeper".into(), note, tab: None, this_app: true });
         }

@@ -13,7 +13,20 @@ are kept as the reasoning behind the choice. Written 2026-12-07.
   the master fd and the read end of the session's exit socket · Adopt → every orphaned session (sid, tab id, pid +
   fds) · Close sid → hang up · Bye {keep} → the app is leaving: keep its sessions (restart) or hang them up (quit).
   An app that disconnects without Bye (a crash) leaves its sessions orphaned; orphans not adopted within 15 min are
-  hung up. Hanging up = SIGHUP to the program and to the terminal's foreground process group, then the keeper drops
+  hung up. Claim sids (version 2) → these sessions are this connection's again (after the app's connection broke).
+  Session ids start at the keeper's start time in ms × 1000, so a keeper never reuses another's.
+- **Compatibility rule**: requests and answers are only ever added (new fields `#[serde(default)]`), never changed
+  or removed; `VERSION` goes up by one per added request, and the app sends a request only to a keeper whose
+  version has it. A keeper answers an unknown request with Err and keeps the connection. So any app can take its
+  sessions back from any keeper across an update (checked: the 15:38 build with its version 1 keeper restarted
+  into the version 2 build, both tabs taken back). Breaking it would leave sessions running unseen while the new
+  app resumes them: two Claudes on one conversation.
+- **The connection**: every call waits at most 3 s; a keeper that doesn't answer is left alone for 60 s (new tabs
+  run inside the app meanwhile) instead of freezing the window. A broken connection (the keeper died) is made again
+  on the next request, starting a new keeper for a new tab, and the sessions the app holds are claimed on it.
+- **Hook events across a restart or crash**: the app keeps its read position in `events.jsonl` in `events.pos`;
+  after taking sessions back it reads on from there (for the taken tabs only), so a Stop or prompt that happened
+  while no app was running isn't missed. Hanging up = SIGHUP to the program and to the terminal's foreground process group, then the keeper drops
   its master, so with the app's copy gone the kernel hangs the terminal up, as when the app held the PTY itself.
 - **Exits**: the reaper thread `waitpid`s and writes the 4-byte wait status into the session's exit socket; the app
   polls that socket as alacritty's child-event fd (`HeldPty`, an own `EventedPty` over the received fds). If the
