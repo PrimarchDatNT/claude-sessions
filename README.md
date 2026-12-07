@@ -155,3 +155,5 @@ Screenshot check without touching real sessions: `CSA_SCREENSHOT=out.png CSA_SIZ
 `CSA_ASK=quit` or `close` draws the confirmation).
 Trying the keeper beside the running app: a separate `XDG_RUNTIME_DIR` (or `CSA_PTYD_DIR`) and `HOME` give a separate
 keeper and tab list; `CSA_CLAUDE=cmd` replaces claude; `CSA_RESTART_FILE=path` restarts (tabs kept) when that file appears.
+
+License: GPL-3.0-or-later (`LICENSE`).
