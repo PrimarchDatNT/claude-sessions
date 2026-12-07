@@ -61,7 +61,9 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   The ctx bar and the ctx colors (here and in `cs`) measure against the session's auto-compact window, as Claude
   Code resolves it: CLAUDE_CODE_AUTO_COMPACT_WINDOW, else `autoCompactWindow` (per model in `modelSettings`, or
   for all) in the managed, project and user settings, else the window Claude Code tuned for the model when you took
-  its lower window (or "auto"), else the full 1M.
+  its lower window (or "auto"), else the full 1M. Right after a compaction (/compact or auto) the bar drops to the
+  compacted size, Claude Code's postTokens plus what the system prompt and tools added after the session's previous
+  compaction (else a typical 55k), until the next reply gives the real figure.
 - New session (the + button, Ctrl+Shift+T): type a folder, with suggestions under the field. A path completes from the disk
   (`~/Pro` lists `~/Projects/`; Tab or a click goes inside it and lists its folders, hidden ones once you type a
   `.`), a word matches recent session folders and the folders in home; ↑↓ pick a row, Enter opens it (or the typed
