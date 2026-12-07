@@ -315,6 +315,67 @@ pub fn ansi_snapshot<L: EventListener>(term: &Term<L>) -> Vec<u8> {
     out
 }
 
+/// Claude Code's fullscreen UI with real clicks: `CSA_CLICK_SESSION=<id> CSA_CLICK_CWD=<dir> cargo test --release
+/// claude_click -- --ignored --nocapture` (resumes that session; sends nothing to the model).
+#[cfg(test)]
+mod claude_click_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn find(t: &Terminal, what: &str) -> Option<(usize, usize)> {
+        t.screen_text().lines().enumerate().find_map(|(row, l)| l.find(what).map(|b| (row, l[..b].chars().count())))
+    }
+
+    fn wait_for(t: &Terminal, what: &str, present: bool, secs: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            if find(t, what).is_some() == present {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    #[test]
+    #[ignore]
+    fn claude_jump_to_bottom_by_click_and_by_key() {
+        let (Ok(id), Ok(cwd)) = (std::env::var("CSA_CLICK_SESSION"), std::env::var("CSA_CLICK_CWD")) else { return };
+        let ctx = egui::Context::default();
+        let t = Terminal::spawn(&ctx, "claude", &["--resume".into(), id], &cwd, HashMap::new()).unwrap();
+        // short, so even a short conversation scrolls
+        t.term.lock().resize(Size { cols: 100, lines: 16 });
+        let _ = t.sender.send(Msg::Resize(WindowSize { num_lines: 16, num_cols: 100, cell_width: 8, cell_height: 16 }));
+        std::thread::sleep(Duration::from_secs(8));
+        println!("--- start:\n{}", t.screen_text().trim_end());
+        // a folder seen the first time asks for trust: yes
+        if find(&t, "trust").is_some() {
+            t.write(b"\r".to_vec());
+            std::thread::sleep(Duration::from_secs(6));
+        }
+        let mode = *t.term.lock().mode();
+        println!("modes: alt {} mouse {} sgr {}", mode.contains(TermMode::ALT_SCREEN), mode.intersects(TermMode::MOUSE_MODE), mode.contains(TermMode::SGR_MOUSE));
+        for (how, jump) in [("click", true), ("ctrl+end", false)] {
+            for _ in 0..5 {
+                t.write(wheel_bytes(mode, 10, 50, 10).unwrap());
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            let shown = wait_for(&t, "Jump to bottom", true, 5) || wait_for(&t, "new message", true, 1);
+            println!("--- scrolled up ({how}):\n{}", t.screen_text().trim_end());
+            assert!(shown, "no Jump to bottom pill after scrolling up");
+            let (row, col) = find(&t, "Jump to bottom").or_else(|| find(&t, "new message")).unwrap();
+            if jump {
+                t.write(click_bytes(mode, col + 3, row + 1, false).unwrap());
+            } else {
+                t.write(key_bytes(egui::Key::End, egui::Modifiers::CTRL, mode).unwrap());
+            }
+            let gone = wait_for(&t, "Jump to bottom", false, 5) && wait_for(&t, "new message", false, 1);
+            println!("--- after {how}:\n{}", t.screen_text().trim_end());
+            assert!(gone, "{how} didn't jump to the bottom");
+        }
+    }
+}
+
 #[cfg(test)]
 mod restart_tests {
     use super::*;
@@ -981,7 +1042,8 @@ impl Terminal {
 
         // selection: drag, double-click = word, triple-click = line. Always local (Claude turns on mouse
         // reporting, but selecting must still work without Shift). Copied as soon as the mouse is released,
-        // because Claude redraws all the time and a selection may not survive until a key press.
+        // because Claude redraws all the time and a selection may not survive until a key press. A plain click
+        // (no drag) does go to a program that asked for mouse reports: Claude's "Jump to bottom" pill, etc.
         let offset = self.term.lock().grid().display_offset();
         let now = ui.input(|i| i.time);
         if resp.triple_clicked() || resp.double_clicked() {
@@ -1036,6 +1098,13 @@ impl Terminal {
             }
         } else if resp.clicked() {
             self.term.lock().selection = None;
+            let (mode, mods) = (*self.term.lock().mode(), ui.input(|i| i.modifiers));
+            if let (Some(p), 0, false) = (resp.interact_pointer_pos(), offset, mods.shift) {
+                let (pt, _) = self.point_at(rect, p, 0);
+                if let Some(bytes) = click_bytes(mode, pt.column.0 + 1, pt.line.0.max(0) as usize + 1, mods.alt) {
+                    self.write(bytes);
+                }
+            }
         }
         // link under the pointer while the modifier is held: underline + hand cursor
         self.hover_link.clear();
@@ -1623,6 +1692,21 @@ fn url_span(chars: &[char], i: usize) -> Option<(usize, usize)> {
     (i < end && end - start > 8).then_some((start, end))
 }
 
+/// A left click (press and release) at 1-based `col`, `row` as the program asked to get mouse reports; None if
+/// it didn't.
+fn click_bytes(mode: TermMode, col: usize, row: usize, alt: bool) -> Option<Vec<u8>> {
+    if !mode.intersects(TermMode::MOUSE_MODE) {
+        return None;
+    }
+    let btn = if alt { 8u8 } else { 0 };
+    if mode.contains(TermMode::SGR_MOUSE) {
+        return Some(format!("\x1b[<{btn};{col};{row}M\x1b[<{btn};{col};{row}m").into_bytes());
+    }
+    // the old encoding: a release is button 3
+    let at = |b: u8| [0x1b, b'[', b'M', 32 + b, (32 + col.min(223)) as u8, (32 + row.min(223)) as u8];
+    Some([at(btn), at(btn | 3)].concat())
+}
+
 fn wheel_bytes(mode: TermMode, n: i32, col: usize, row: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     if mode.intersects(TermMode::MOUSE_MODE) {
@@ -1849,6 +1933,11 @@ mod tests {
         assert_eq!(wheel_bytes(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL, 1, 1, 1).unwrap(), b"\x1b[A");
         // plain shell → our scrollback
         assert!(wheel_bytes(TermMode::empty(), 3, 1, 1).is_none());
+        // a click goes to the program only when it asked for mouse reports
+        assert_eq!(click_bytes(claude, 12, 40, false).unwrap(), b"\x1b[<0;12;40M\x1b[<0;12;40m");
+        assert_eq!(click_bytes(claude, 1, 1, true).unwrap(), b"\x1b[<8;1;1M\x1b[<8;1;1m");
+        assert_eq!(click_bytes(TermMode::MOUSE_REPORT_CLICK, 1, 2, false).unwrap(), b"\x1b[M !\"\x1b[M#!\"");
+        assert!(click_bytes(TermMode::ALT_SCREEN | TermMode::SGR_MOUSE, 1, 1, false).is_none());
     }
 
     #[test]

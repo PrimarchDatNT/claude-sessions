@@ -117,6 +117,9 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
 - Selecting in the terminal: drag (double-click a word, triple-click a line); it is copied when the mouse is released.
   Dragged past the top or bottom, the view scrolls through the scrollback and the selection follows, faster the
   farther the pointer is, also while it stays there.
+  A plain click (no drag, no Shift) also goes to a program that asked for mouse reports, so Claude's "Jump to bottom"
+  pill and its other clickable parts work. Check against the real Claude Code (resumes a session, sends nothing):
+  `CSA_CLICK_SESSION=<id> CSA_CLICK_CWD=<its dir> cargo test --release claude_click -- --ignored --nocapture`.
 - Keys: Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Shift+K search · Ctrl+Shift+J next waiting tab · Alt+1–9 tab ·
   Ctrl+PgUp/PgDn prev/next · Shift+PgUp/PgDn scrollback · Ctrl+Shift+C/V copy/paste · Ctrl+V with an image → ^V for Claude.
   In the terminal Shift+Enter sends ESC CR (newline in Claude's prompt), Shift+Tab ESC[Z.
