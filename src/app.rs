@@ -1,6 +1,6 @@
 //! Claude Sessions window: left tree (open terminals + recent sessions, Flutter-style connector lines,
 //! details inline under the selected tab), the terminal of the selected tab, a slim status bar.
-//! No title bar; drag the window by the tree header.
+//! No title bar in TRE (other desktops add theirs); drag the window by the tree header.
 
 use crate::hooks::{ENV_TAB, Tail};
 use crate::term::{self, Terminal};

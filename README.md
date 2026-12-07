@@ -139,7 +139,8 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
 - Keys: Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Shift+Q quit · Ctrl+Shift+K search · Ctrl+Shift+J next waiting tab · Alt+1–9 tab ·
   Ctrl+PgUp/PgDn prev/next · Shift+PgUp/PgDn scrollback · Ctrl+Shift+C/V copy/paste · Ctrl+V with an image → ^V for Claude.
   In the terminal Shift+Enter sends ESC CR (newline in Claude's prompt), Shift+Tab ESC[Z.
-- No title bar: drag the window by the tree header. Ctrl+Shift+B (or « / ») folds the tree into a 56 px icon rail.
+- No title bar in TRE (`XDG_CURRENT_DESKTOP=TRE`): drag the window by the tree header; other desktops (KDE, GNOME…)
+  give it their own title bar and resize edges. Ctrl+Shift+B (or « / ») folds the tree into a 56 px icon rail.
 - Asks before stopping Claude mid-turn or background work: closing the window (or ⌘Q, the Dock's Quit, logout on
   macOS) while a tab is Running or has background work left, or closing such a tab (Close, Ctrl+Shift+W). The dialog
   lists what would stop. Enter confirms, Esc cancels; Waiting and idle tabs close at once.

@@ -101,7 +101,7 @@ fn main() -> eframe::Result {
         .with_app_id("claude-sessions")
         .with_inner_size(size)
         .with_min_inner_size([760.0, 480.0])
-        .with_decorations(false)
+        .with_decorations(!tre_session())
         .with_icon(std::sync::Arc::new(eframe::icon_data::from_png_bytes(WINDOW_ICON).expect("embedded app icon")));
     if cfg!(target_os = "macos") {
         // native traffic lights over the content instead of no frame at all: the tree header still drags the window
@@ -175,4 +175,10 @@ fn main() -> eframe::Result {
     // keeper keeps them for the next start)
     ptyd::finish();
     result
+}
+
+/// In TRE the tree header is the title bar, so the window asks for no frame (TRE then draws none); on any other
+/// desktop (KDE, GNOME…) it asks for one and gets that desktop's title bar and resize edges.
+fn tre_session() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|n| n.eq_ignore_ascii_case("TRE")))
 }
