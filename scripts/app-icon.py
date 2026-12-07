@@ -1,6 +1,7 @@
-"""Writes assets/app-icon.svg, the Claude Sessions icon: the file manager's dark continuous-corner tile
-(same shape, gradient, glow and rim, see ~/Desktop/DE/file-manager/scripts/app-icon.py) holding a green
-terminal window: vertical tabs joined by tree lines on the left (one waiting, amber dot), a prompt on the right.
+"""Writes assets/app-icon.svg, the Claude Sessions icon, in the soft 3D style of glossy app tiles: a green
+continuous-corner tile (lighter at the top, a sheen and a light rim) holding a white terminal window with
+depth (an edge under it and a soft shadow): a header with the three window dots, vertical tabs joined by
+tree lines on the left (the first one open, the second waiting: amber dot), a prompt on the right.
 
     python3 scripts/app-icon.py assets/app-icon.svg
     rsvg-convert -w 512 -h 512 assets/app-icon.svg -o assets/app-icon-512.png   # embedded window icon
@@ -30,95 +31,145 @@ def squircle(x0, y0, size, r=None, steps=90):
             pts.append(f"{cx + sx * dx:.2f},{cy + sy * dy:.2f}")
     return "M" + " L".join(pts) + " Z"
 
-tile = squircle(100, 100, 824)
-inner = squircle(102, 102, 820)
-
 def rrect(x, y, w, h, r):
     return (f"M{x+r},{y} H{x+w-r} Q{x+w},{y} {x+w},{y+r} V{y+h-r} Q{x+w},{y+h} {x+w-r},{y+h} "
             f"H{x+r} Q{x},{y+h} {x},{y+h-r} V{y+r} Q{x},{y} {x+r},{y} Z")
 
+tile = squircle(100, 100, 824)
+inner = squircle(104, 104, 816)
 
-# Window geometry
-L, R, T, B = 212, 812, 262, 782
-rad = 44
-HB = 334                      # header band bottom
-SB = 404                      # sidebar right edge
+# the window
+L, R, T, B = 200, 824, 226, 770
+rad = 62
+HB = 306                      # header bottom
+SB = 414                      # sidebar right edge
+EDGE = 20                     # depth: the edge under the window
 window = rrect(L, T, R - L, B - T, rad)
-header = (f"M{L+rad},{T} H{R-rad} Q{R},{T} {R},{T+rad} V{HB} H{L} V{T+rad} Q{L},{T} {L+rad},{T} Z")
+under = rrect(L, T + EDGE, R - L, B - T, rad)
+header = f"M{L+rad},{T} H{R-rad} Q{R},{T} {R},{T+rad} V{HB} H{L} V{T+rad} Q{L},{T} {L+rad},{T} Z"
 sidebar = f"M{L},{HB} H{SB} V{B} H{L+rad} Q{L},{B} {L},{B-rad} Z"
 
-tabs_y = [418, 520, 622]      # centers of the three tab chips
-chip = 66
-line_x = 248
+tabs_y = [392, 504, 616]      # centers of the three tabs
+chip = 82
+chip_x = SB - chip - 34
+line_x = 256
+
+def chevron(x, y):
+    return f"M{x},{y-32} L{x+42},{y} L{x},{y+32}"
 
 svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
     <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#363c45"/>
-      <stop offset="1" stop-color="#16191e"/>
+      <stop offset="0" stop-color="#7be8a6"/>
+      <stop offset="0.45" stop-color="#3ccd78"/>
+      <stop offset="1" stop-color="#1c9c52"/>
     </linearGradient>
-    <radialGradient id="glow" cx="0.5" cy="0.62" r="0.55">
-      <stop offset="0" stop-color="#41c77c" stop-opacity="0.22"/>
-      <stop offset="1" stop-color="#41c77c" stop-opacity="0"/>
+    <radialGradient id="sheen" cx="0.5" cy="0.0" r="0.75">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.38"/>
+      <stop offset="0.6" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
     </radialGradient>
+    <linearGradient id="shade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0.6" stop-color="#05351a" stop-opacity="0"/>
+      <stop offset="1" stop-color="#05351a" stop-opacity="0.22"/>
+    </linearGradient>
     <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
-      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.03"/>
-      <stop offset="1" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.75"/>
+      <stop offset="0.25" stop-color="#ffffff" stop-opacity="0.12"/>
+      <stop offset="0.8" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#0a4a26" stop-opacity="0.35"/>
     </linearGradient>
-    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#5ee39a"/>
-      <stop offset="1" stop-color="#2fae67"/>
+    <linearGradient id="face" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e9eef2"/>
     </linearGradient>
-    <linearGradient id="band" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#36ad69"/>
-      <stop offset="1" stop-color="#2a9459"/>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c9d3da"/>
+      <stop offset="1" stop-color="#a9b6bf"/>
     </linearGradient>
-    <filter id="tileShadow" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000" flood-opacity="0.35"/>
+    <linearGradient id="head" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f6f8fa"/>
+      <stop offset="1" stop-color="#e4e9ed"/>
+    </linearGradient>
+    <linearGradient id="green" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5fe293"/>
+      <stop offset="1" stop-color="#20a85a"/>
+    </linearGradient>
+    <linearGradient id="chip" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#dfe5ea"/>
+      <stop offset="1" stop-color="#c8d1d8"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffcf5c"/>
+      <stop offset="1" stop-color="#f59f0b"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#cfd7de"/>
+      <stop offset="1" stop-color="#bcc6ce"/>
+    </linearGradient>
+    <!-- the tile's edge rounds off: darker toward the outline, a pillow -->
+    <filter id="pillow" x="-10%" y="-10%" width="120%" height="120%">
+      <feGaussianBlur stdDeviation="22"/>
     </filter>
-    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#04140b" flood-opacity="0.5"/>
+    <filter id="tileShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000" flood-opacity="0.28"/>
+    </filter>
+    <filter id="windowShadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="26" stdDeviation="22" flood-color="#04401d" flood-opacity="0.5"/>
+    </filter>
+    <filter id="small" x="-40%" y="-40%" width="180%" height="190%">
+      <feDropShadow dx="0" dy="5" stdDeviation="5" flood-color="#0b3a20" flood-opacity="0.28"/>
     </filter>
     <clipPath id="tileClip"><path d="{tile}"/></clipPath>
+    <clipPath id="windowClip"><path d="{window}"/></clipPath>
   </defs>
 
+  <!-- the tile: gradient, a sheen from the top, darker toward the bottom, a light rim -->
   <path d="{tile}" fill="url(#tile)" filter="url(#tileShadow)"/>
   <g clip-path="url(#tileClip)">
-    <rect x="100" y="100" width="824" height="824" fill="url(#glow)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#sheen)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#shade)"/>
+    <path d="{tile}" fill="none" stroke="#0a5a2c" stroke-opacity="0.42" stroke-width="56" filter="url(#pillow)"/>
   </g>
-  <path d="{inner}" fill="none" stroke="url(#rim)" stroke-width="4"/>
+  <path d="{inner}" fill="none" stroke="url(#rim)" stroke-width="6"/>
 
-  <!-- the terminal window -->
-  <g filter="url(#soft)">
-    <path d="{window}" fill="url(#front)"/>
+  <!-- the window: soft shadow, an edge under it for depth, then the face -->
+  <path d="{under}" fill="url(#edge)" filter="url(#windowShadow)"/>
+  <path d="{window}" fill="url(#face)"/>
+  <g clip-path="url(#windowClip)">
+    <path d="{header}" fill="url(#head)"/>
+    <path d="{sidebar}" fill="#e3e9ee" fill-opacity="0.7"/>
+    <rect x="{L}" y="{HB-2}" width="{R-L}" height="3" fill="#d2dae0"/>
+    <rect x="{SB-1}" y="{HB}" width="3" height="{B-HB}" fill="#d9e0e5"/>
   </g>
-  <path d="{header}" fill="url(#band)"/>
-  <g fill="#ffffff" fill-opacity="0.6">
-    <circle cx="{L+52}" cy="{(T+HB)//2}" r="11"/>
-    <circle cx="{L+90}" cy="{(T+HB)//2}" r="11"/>
-    <circle cx="{L+128}" cy="{(T+HB)//2}" r="11"/>
+  <path d="{window}" fill="none" stroke="#ffffff" stroke-opacity="0.9" stroke-width="3"/>
+  <g filter="url(#small)">
+    <circle cx="{L+56}" cy="{(T+HB)//2}" r="13" fill="#ff6159"/>
+    <circle cx="{L+98}" cy="{(T+HB)//2}" r="13" fill="#ffbd2e"/>
+    <circle cx="{L+140}" cy="{(T+HB)//2}" r="13" fill="#28c941"/>
   </g>
-  <path d="M{L},{HB} H{R}" stroke="#a4f5c8" stroke-opacity="0.65" stroke-width="4"/>
 
-  <!-- vertical tabs on a slightly darker sidebar, joined by tree lines -->
-  <path d="{sidebar}" fill="#0b3a20" fill-opacity="0.16"/>
-  <g fill="#ffffff" opacity="0.6">
-    <rect x="{line_x-6}" y="{HB+36}" width="12" height="{tabs_y[2]-HB-30}" rx="6"/>
-    {''.join(f'<rect x="{line_x}" y="{y-6}" width="{SB-chip-24-line_x+8}" height="12" rx="6"/>' for y in tabs_y)}
+  <!-- vertical tabs joined by tree lines: the first one open, the second waiting for you -->
+  <g fill="#bfc9d1">
+    <rect x="{line_x-6}" y="{tabs_y[0]}" width="12" height="{tabs_y[2]-tabs_y[0]}" rx="6"/>
+    {''.join(f'<rect x="{line_x}" y="{y-6}" width="{chip_x-line_x+6}" height="12" rx="6"/>' for y in tabs_y)}
   </g>
-  {''.join(f'<rect x="{SB-chip-24}" y="{y-chip//2}" width="{chip}" height="{chip}" rx="17" fill="#ffffff" fill-opacity="{op}"/>' for y, op in zip(tabs_y, (0.97, 0.72, 0.72)))}
-  <!-- the second tab waits for you -->
-  <circle cx="{SB-24}" cy="{tabs_y[1]-chip//2}" r="16" fill="#e8b33c" stroke="#3fbf78" stroke-width="7"/>
+  <g filter="url(#small)">
+    <rect x="{chip_x}" y="{tabs_y[0]-chip//2}" width="{chip}" height="{chip}" rx="20" fill="url(#green)"/>
+    <rect x="{chip_x}" y="{tabs_y[1]-chip//2}" width="{chip}" height="{chip}" rx="20" fill="url(#chip)"/>
+    <rect x="{chip_x}" y="{tabs_y[2]-chip//2}" width="{chip}" height="{chip}" rx="20" fill="url(#chip)"/>
+    <circle cx="{chip_x+chip-4}" cy="{tabs_y[1]-chip//2+4}" r="19" fill="url(#amber)" stroke="#ffffff" stroke-width="6"/>
+  </g>
+  {''.join(f'<rect x="{chip_x+6}" y="{y-chip//2+5}" width="{chip-12}" height="{chip//2-6}" rx="15" fill="#ffffff" fill-opacity="{op}"/>' for y, op in zip(tabs_y, (0.24, 0.45, 0.45)))}
 
   <!-- the terminal: a command, its output, the prompt with the cursor -->
-  <g fill="none" stroke="#ffffff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M458,{tabs_y[0]-34} L504,{tabs_y[0]} L458,{tabs_y[0]+34}" stroke-opacity="0.95"/>
-    <path d="M458,{tabs_y[2]-34} L504,{tabs_y[2]} L458,{tabs_y[2]+34}" stroke-opacity="0.95"/>
+  <g filter="url(#small)">
+    <path d="{chevron(462, tabs_y[0])}" fill="none" stroke="url(#green)" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="{chevron(462, tabs_y[2])}" fill="none" stroke="url(#green)" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="550" y="{tabs_y[0]-21}" width="216" height="42" rx="21" fill="url(#bar)"/>
+    <rect x="462" y="{tabs_y[1]-21}" width="262" height="42" rx="21" fill="url(#bar)" fill-opacity="0.75"/>
+    <rect x="550" y="{tabs_y[2]-33}" width="42" height="66" rx="9" fill="url(#green)"/>
   </g>
-  <rect x="540" y="{tabs_y[0]-19}" width="216" height="38" rx="19" fill="#ffffff" fill-opacity="0.92"/>
-  <rect x="458" y="{tabs_y[1]-19}" width="250" height="38" rx="19" fill="#ffffff" fill-opacity="0.62"/>
-  <rect x="540" y="{tabs_y[2]-30}" width="42" height="60" rx="8" fill="#ffffff" fill-opacity="0.95"/>
 </svg>
 """
 open(sys.argv[1], "w").write(svg)
