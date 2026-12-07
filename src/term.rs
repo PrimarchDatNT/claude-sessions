@@ -51,6 +51,10 @@ impl EventListener for Listener {
 /// quiet moment (a typed key's echo) is drawn at once.
 const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 
+/// A selection dragged past the top or bottom scrolls the view this often (s): one line, plus one per cell
+/// height the pointer is beyond the edge.
+const DRAG_SCROLL_EVERY: f64 = 0.03;
+
 struct Size {
     cols: usize,
     lines: usize,
@@ -82,6 +86,8 @@ pub struct Terminal {
     advance: (f32, f32),
     preedit: String,
     scroll_acc: f32,
+    /// when a selection dragged past the top or bottom last scrolled the view
+    drag_scrolled: f64,
     notice: Option<(String, f64)>,
     /// cells of the link under the pointer while ⌘ (Ctrl elsewhere) is held: drawn underlined
     hover_link: Vec<Point>,
@@ -521,6 +527,7 @@ impl Terminal {
             advance: (8.0, 8.0),
             preedit: String::new(),
             scroll_acc: 0.0,
+            drag_scrolled: 0.0,
             notice: None,
             hover_link: Vec::new(),
             focus_next: true,
@@ -650,6 +657,26 @@ impl Terminal {
             }
         } else if resp.dragged_by(egui::PointerButton::Primary) {
             if let Some(p) = resp.interact_pointer_pos() {
+                // dragged past the top or bottom (into the padding or beyond): the view scrolls through the
+                // scrollback and the selection follows, faster the farther the pointer is, also while it stays
+                let over = if p.y < rect.top() + PAD {
+                    p.y - (rect.top() + PAD)
+                } else if p.y > rect.bottom() - PAD {
+                    p.y - (rect.bottom() - PAD)
+                } else {
+                    0.0
+                };
+                let mut offset = offset;
+                if over != 0.0 {
+                    if now - self.drag_scrolled >= DRAG_SCROLL_EVERY {
+                        let n = 1 + (over.abs() / self.cell.y) as i32;
+                        let mut t = self.term.lock();
+                        t.scroll_display(Scroll::Delta(if over < 0.0 { n } else { -n }));
+                        offset = t.grid().display_offset();
+                        self.drag_scrolled = now;
+                    }
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(DRAG_SCROLL_EVERY));
+                }
                 let (pt, side) = self.point_at(rect, p, offset);
                 if let Some(sel) = self.term.lock().selection.as_mut() {
                     sel.update(pt, side);
@@ -1685,6 +1712,54 @@ mod paint_tests {
         let fresh = drawn(&frame(&mut term));
         assert!(cached.len() > 50, "{}", cached.len());
         assert_eq!(cached, fresh);
+    }
+
+    /// A selection dragged above the top scrolls back through the scrollback and takes the lines it passes,
+    /// also while the pointer stays there; dragged back below the bottom, the view returns.
+    #[test]
+    fn dragging_a_selection_past_the_edges_scrolls() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, None);
+        let mut term = Terminal::spawn(&ctx, "/bin/sleep", &["60".into()], "/", HashMap::new()).unwrap();
+        let (font, bold) = (crate::theme::mono(13.5), crate::theme::mono_bold(13.5));
+        let pal = Palette::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0));
+        let mut time = 0.0;
+        let mut frame = |term: &mut Terminal, events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                    term.ui(ui, &font, &bold, &pal, false);
+                });
+            });
+        };
+        frame(&mut term, vec![]);
+        let mut parser: Processor = Processor::new();
+        let lines: String = (0..300).map(|i| format!("line {i}\r\n")).collect();
+        parser.advance(&mut *term.term.lock(), lines.as_bytes());
+        frame(&mut term, vec![]);
+        let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let start = pos2(60.0, 200.0);
+        frame(&mut term, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        frame(&mut term, vec![egui::Event::PointerMoved(start + vec2(20.0, -20.0))]);
+        let above = pos2(80.0, -30.0);
+        frame(&mut term, vec![egui::Event::PointerMoved(above)]);
+        for _ in 0..10 {
+            frame(&mut term, vec![]); // held still above the top
+        }
+        let up = term.term.lock().grid().display_offset();
+        assert!(up >= 20, "scrolled {up} lines");
+        // the selection reaches the line now at the top, past the screen it started on
+        let selected = term.term.lock().selection_to_string().unwrap_or_default();
+        assert!(selected.lines().count() > 20, "{selected}");
+        let below = pos2(80.0, 430.0);
+        frame(&mut term, vec![egui::Event::PointerMoved(below)]);
+        for _ in 0..20 {
+            frame(&mut term, vec![]);
+        }
+        assert!(term.term.lock().grid().display_offset() < up);
+        frame(&mut term, vec![button(below, false)]);
     }
 
     #[test]

@@ -107,6 +107,9 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
 - The session list is rescanned every 3 s on a thread of its own; the `cs` index is written only when a file changed.
 - Open tabs are saved to ~/.local/state/claude-sessions/tabs.json and reopened on start.
 - Files dropped on the terminal are pasted as quoted paths; "Folder" / right-click opens the dir in `file-manager`.
+- Selecting in the terminal: drag (double-click a word, triple-click a line); it is copied when the mouse is released.
+  Dragged past the top or bottom, the view scrolls through the scrollback and the selection follows, faster the
+  farther the pointer is, also while it stays there.
 - Keys: Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Shift+K search · Ctrl+Shift+J next waiting tab · Alt+1–9 tab ·
   Ctrl+PgUp/PgDn prev/next · Shift+PgUp/PgDn scrollback · Ctrl+Shift+C/V copy/paste · Ctrl+V with an image → ^V for Claude.
   In the terminal Shift+Enter sends ESC CR (newline in Claude's prompt), Shift+Tab ESC[Z.
