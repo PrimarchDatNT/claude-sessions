@@ -137,6 +137,44 @@ struct NewDlg {
     sel: Option<usize>,
     /// the field was filled in code: put the cursor at its end
     cursor_end: bool,
+    /// the system's folder picker (Browse…) while it is open
+    browse: Option<std::sync::mpsc::Receiver<Picked>>,
+}
+
+/// What the system's folder picker gave back.
+enum Picked {
+    Folder(String),
+    Cancelled,
+    /// no picker to run (Linux without kdialog or zenity)
+    Unavailable,
+}
+
+/// Runs the system's folder picker starting at `start`, on a thread of its own (it waits for the user), and
+/// sends back what was picked: macOS `choose folder` (osascript), elsewhere kdialog or zenity.
+fn pick_folder(start: String, ctx: egui::Context) -> std::sync::mpsc::Receiver<Picked> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let run = |cmd: &str, args: &[String]| std::process::Command::new(cmd).args(args).output();
+        let out = if cfg!(target_os = "macos") {
+            let start = start.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!("POSIX path of (choose folder with prompt \"Folder for the new Claude session\" default location (POSIX file \"{start}\"))");
+            run("osascript", &["-e".into(), script])
+        } else {
+            run("kdialog", &["--getexistingdirectory".into(), start.clone()])
+                .or_else(|_| run("zenity", &["--file-selection".into(), "--directory".into(), format!("--filename={start}/")]))
+        };
+        let picked = match out {
+            Ok(o) if o.status.success() => {
+                let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if p.is_empty() { Picked::Cancelled } else { Picked::Folder(p) }
+            }
+            Ok(_) => Picked::Cancelled,
+            Err(_) => Picked::Unavailable,
+        };
+        let _ = tx.send(picked);
+        ctx.request_repaint();
+    });
+    rx
 }
 
 struct Shot {
@@ -413,7 +451,7 @@ impl App {
                 let dirs: Vec<String> = ["~/android.repo/blood-sugar", "~/Projects/claude-sessions", "~/Desktop/DE/linux_distro"].map(String::from).into();
                 let shown = cs::folders::suggestions(&typed, &dirs, &cs::home());
                 let sel = std::env::var("CSA_NEW_SEL").ok().and_then(|v| v.parse().ok());
-                app.new_dlg = Some(NewDlg { path: typed.clone(), dirs, shown, shown_for: Some(typed), sel, cursor_end: true });
+                app.new_dlg = Some(NewDlg { path: typed.clone(), dirs, shown, shown_for: Some(typed), sel, cursor_end: true, browse: None });
             }
             // screenshots of the confirmations: CSA_ASK=quit, close (the first tab), kill or force (a made-up
             // process of the second tab; nothing is sent without a click)
@@ -815,7 +853,7 @@ impl App {
                     }
                     let dirs = dirs.iter().map(|d| cs::tilde(d)).collect();
                     let path = dir.map(|d| cs::tilde(&d)).unwrap_or_default();
-                    self.new_dlg = Some(NewDlg { path, dirs, shown: vec![], shown_for: None, sel: None, cursor_end: true });
+                    self.new_dlg = Some(NewDlg { path, dirs, shown: vec![], shown_for: None, sel: None, cursor_end: true, browse: None });
                 }
             }
         }
@@ -1930,7 +1968,10 @@ impl App {
             if ui.input(|i| i.key_pressed(Key::Escape)) {
                 done = true;
             }
-            te.request_focus();
+            // only when it hasn't the focus: request_focus every frame interrupts the IME
+            if !te.has_focus() {
+                te.request_focus();
+            }
             ui.add_space(4.0);
             egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -2019,13 +2060,23 @@ impl App {
                 st.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
                 st.store(ctx, field);
             }
+            // The field keeps the focus the whole time, as egui's CompletionPopup does it. ↑↓ and Tab are its
+            // own (egui otherwise moves the focus to the next widget with them: to a row, and back next frame),
+            // and a press on a row doesn't take the focus away. Either made the field blink.
+            let surrender = ctx.options(|o| o.input_options.surrender_focus_on);
+            ctx.options_mut(|o| o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Never);
             let te = ui.add(
                 egui::TextEdit::singleline(&mut dlg.path)
                     .id(field)
+                    .event_filter(egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: true, escape: false })
                     .hint_text("Folder: ~/Pro… then Tab, or a word from a recent folder")
                     .desired_width(f32::INFINITY),
             );
-            te.request_focus();
+            ctx.options_mut(|o| o.input_options.surrender_focus_on = surrender);
+            // only when it hasn't the focus: request_focus resets the field's key filter and interrupts the IME
+            if !te.has_focus() {
+                te.request_focus();
+            }
             if dlg.shown_for.as_deref() != Some(dlg.path.as_str()) {
                 dlg.shown = cs::folders::suggestions(&dlg.path, &dlg.dirs, &cs::home());
                 dlg.shown_for = Some(dlg.path.clone());
@@ -2035,16 +2086,18 @@ impl App {
             let header = if dlg.path.trim().is_empty() { "RECENT FOLDERS" } else { "FOLDERS" };
             ui.label(egui::RichText::new(header).size(11.0).color(self.pal.header));
             let mut inside: Option<String> = None;
-            egui::ScrollArea::vertical().max_height(280.0).auto_shrink([false, true]).show(ui, |ui| {
+            // one height whatever the rows: the dialog is centered, so a list growing or shrinking as you type
+            // moved the field up and down
+            egui::ScrollArea::vertical().min_scrolled_height(280.0).max_height(280.0).auto_shrink([false, false]).show(ui, |ui| {
                 if dlg.shown.is_empty() {
-                    ui.label(egui::RichText::new("No folder here").color(self.pal.header));
+                    ui.label(egui::RichText::new("No folder matches. Type a path (~/…, /…), or Browse… to pick one.").color(self.pal.header));
                 }
                 for (i, s) in dlg.shown.iter().enumerate() {
                     let selected = dlg.sel == Some(i);
                     // a disk folder ends in "/": a click goes inside; a recent folder opens
                     let text = if s.recent { s.path.clone() } else { format!("{}/", s.path) };
-                    let r = ui.add(egui::Button::selectable(selected, text));
-                    if selected {
+                    let r = ui.add(egui::Button::selectable(selected, text).min_size(vec2(ui.available_width(), 0.0)));
+                    if selected && (down || up) {
                         r.scroll_to_me(None);
                     }
                     if r.clicked() {
@@ -2068,9 +2121,34 @@ impl App {
                 if ui.button("Cancel").clicked() {
                     close = true;
                 }
-                ui.label(egui::RichText::new("Tab: go inside · ↑↓: pick · Enter: open").size(11.0).color(self.pal.header));
+                // the system's folder picker, from the typed folder (or its parent, or home)
+                if ui.add_enabled(dlg.browse.is_none(), egui::Button::new("Browse…")).clicked() {
+                    let home = cs::home();
+                    let typed = PathBuf::from(cs::folders::expand(dlg.path.trim(), &home));
+                    let start = [typed.clone(), typed.parent().map(Path::to_path_buf).unwrap_or_default()]
+                        .into_iter()
+                        .find(|p| p.is_absolute() && p.is_dir())
+                        .unwrap_or(home);
+                    dlg.browse = Some(pick_folder(start.to_string_lossy().into_owned(), ctx.clone()));
+                }
+                let hint = if dlg.browse.is_some() { "Picking a folder…" } else { "Tab: go inside · ↑↓: pick · Enter: open" };
+                ui.label(egui::RichText::new(hint).size(11.0).color(self.pal.header));
             });
         });
+        if let Some(rx) = &dlg.browse {
+            match rx.try_recv() {
+                Ok(Picked::Folder(p)) => {
+                    pick = Some(p);
+                    dlg.browse = None;
+                }
+                Ok(Picked::Cancelled) | Err(std::sync::mpsc::TryRecvError::Disconnected) => dlg.browse = None,
+                Ok(Picked::Unavailable) => {
+                    dlg.browse = None;
+                    self.toast("no folder picker: install kdialog or zenity".into(), ctx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if resp.should_close() {
             close = true;
         }

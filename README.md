@@ -69,7 +69,9 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
 - New session (the + button, Ctrl+Shift+T): type a folder, with suggestions under the field. A path completes from the disk
   (`~/Pro` lists `~/Projects/`; Tab or a click goes inside it and lists its folders, hidden ones once you type a
   `.`), a word matches recent session folders and the folders in home; ↑↓ pick a row, Enter opens it (or the typed
-  folder), a click on a recent folder opens it.
+  folder), a click on a recent folder opens it. Browse… opens the system's folder picker (macOS `choose folder`,
+  kdialog or zenity elsewhere) for a folder no suggestion reaches; the folder picked opens. The field keeps the
+  focus throughout (↑↓ and Tab are its own, a click on a row doesn't take the focus) and the list keeps one height.
 - MACHINE, above OPEN: CPU (load, temperature), RAM and swap (used/total GB, counted as Activity Monitor / `free`
   count them), GPU (load; temperature or video memory where the GPU has its own), a bar each going yellow at 60 %
   and red at 85 % (temperatures at 80 / 90 °C). Folded, it's one line: "CPU 23% · RAM 78%". Sampled by sysinfo on a
