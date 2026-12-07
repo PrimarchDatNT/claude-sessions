@@ -12,6 +12,8 @@ use std::time::UNIX_EPOCH;
 use unicode_normalization::UnicodeNormalization;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+pub mod folders;
+
 pub const CACHE_VERSION: u32 = 1;
 
 /// Claude Code marks every process it starts (CLAUDECODE, CLAUDE_CODE_SESSION_ID, CLAUDE_CODE_CHILD_SESSION,
