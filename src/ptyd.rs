@@ -697,8 +697,8 @@ pub fn client() -> Option<&'static Client> {
     CLIENT
         .get_or_init(|| {
             let c = Client::new(dir().join("ptyd.sock"), true, ANSWER_WITHIN);
-            match c.exchange(&Req::Hello { version: VERSION }, true, |s| recv::<Resp>(s)) {
-                Ok(_) => Some(c),
+            match c.connect_now(true) {
+                Ok(()) => Some(c),
                 Err(e) => {
                     eprintln!("claude-sessions: no PTY keeper ({e}); tabs end with the app");
                     None
@@ -773,37 +773,51 @@ impl Client {
 
     /// Sends `req` and reads its answer with `read`, connecting first if there's no connection (starting a keeper
     /// when `start`). A connection that turns out broken is made once more and the request sent again.
-    fn exchange<R>(&self, req: &Req, start: bool, mut read: impl FnMut(&UnixStream) -> io::Result<R>) -> io::Result<R> {
+    /// Connects now if there's no connection yet (the Hello is part of it).
+    fn connect_now(&self, start: bool) -> io::Result<()> {
         let mut c = self.conn.lock().unwrap();
+        self.ensure(&mut c, start)
+    }
+
+    /// A connection in `c`: the one there, or a new one (with the app's sessions claimed on it). Not while the
+    /// keeper is left alone for not answering.
+    fn ensure(&self, c: &mut Conn, start: bool) -> io::Result<()> {
         if c.quiet_until.is_some_and(|t| Instant::now() < t) {
             return Err(io::Error::new(ErrorKind::TimedOut, "the PTY keeper didn't answer a moment ago"));
         }
         c.quiet_until = None;
+        if c.sock.is_some() {
+            return Ok(());
+        }
+        let (sock, version, pid) = match self.open(start) {
+            Ok(o) => o,
+            Err(e) => {
+                if timed_out(&e) {
+                    c.quiet_until = Some(Instant::now() + QUIET_FOR);
+                }
+                return Err(e);
+            }
+        };
+        // the sessions this app held on a connection that broke stay its own (if this keeper has them)
+        let held: Vec<u64> = self.held.lock().unwrap().iter().copied().collect();
+        if !held.is_empty() && version >= 2 {
+            send(&sock, &Req::Claim { sids: held }, &[]).and_then(|_| recv::<Resp>(&sock))?;
+        }
+        if self.pid() != 0 && self.pid() != pid {
+            eprintln!("claude-sessions: connected to a new PTY keeper (pid {pid})");
+        }
+        self.pid.store(pid, Ordering::Relaxed);
+        c.version = version;
+        c.sock = Some(sock);
+        Ok(())
+    }
+
+    fn exchange<R>(&self, req: &Req, start: bool, mut read: impl FnMut(&UnixStream) -> io::Result<R>) -> io::Result<R> {
+        let mut c = self.conn.lock().unwrap();
         let mut tries = 0;
         loop {
             tries += 1;
-            if c.sock.is_none() {
-                let (sock, version, pid) = match self.open(start) {
-                    Ok(o) => o,
-                    Err(e) => {
-                        if timed_out(&e) {
-                            c.quiet_until = Some(Instant::now() + QUIET_FOR);
-                        }
-                        return Err(e);
-                    }
-                };
-                // the sessions this app held on a connection that broke stay its own (if this keeper has them)
-                let held: Vec<u64> = self.held.lock().unwrap().iter().copied().collect();
-                if !held.is_empty() && version >= 2 {
-                    send(&sock, &Req::Claim { sids: held }, &[]).and_then(|_| recv::<Resp>(&sock))?;
-                }
-                if self.pid() != 0 && self.pid() != pid {
-                    eprintln!("claude-sessions: connected to a new PTY keeper (pid {pid})");
-                }
-                self.pid.store(pid, Ordering::Relaxed);
-                c.version = version;
-                c.sock = Some(sock);
-            }
+            self.ensure(&mut c, start)?;
             let sock = c.sock.as_ref().unwrap();
             match send(sock, req, &[]).and_then(|_| read(sock)) {
                 Ok(r) => return Ok(r),
@@ -1037,7 +1051,7 @@ pub(crate) mod tests {
     fn connect_within(d: &Path, answer_within: Duration) -> Client {
         let c = Client::new(d.join("ptyd.sock"), false, answer_within);
         for _ in 0..500 {
-            if let Ok((Resp::Hello { version: VERSION, .. }, _)) = c.request(&Req::Hello { version: VERSION }, false) {
+            if c.connect_now(false).is_ok() {
                 return c;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1106,6 +1120,32 @@ pub(crate) mod tests {
         app.bye(false);
         let _ = keeper.kill();
         let _ = keeper.wait();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Connecting says Hello once, and asks nothing else.
+    #[test]
+    fn connecting_says_hello_once() {
+        let d = std::env::temp_dir().join(format!("csa-ptyd-hello-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let listener = UnixListener::bind(d.join("ptyd.sock")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            while let Ok((req, _)) = recv::<Req>(&sock) {
+                let _ = tx.send(format!("{req:?}"));
+                let _ = send(&sock, &Resp::Hello { version: VERSION, pid: 7 }, &[]);
+            }
+        });
+        let app = Client::new(d.join("ptyd.sock"), false, Duration::from_secs(3));
+        app.connect_now(false).unwrap();
+        app.connect_now(false).unwrap(); // connected already: nothing sent
+        std::thread::sleep(Duration::from_millis(100));
+        let sent: Vec<String> = rx.try_iter().collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("Hello"), "{sent:?}");
+        assert_eq!(app.pid(), 7);
         let _ = fs::remove_dir_all(&d);
     }
 
