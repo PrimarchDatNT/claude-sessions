@@ -142,7 +142,7 @@ mod linux {
 
     /// The app icon at the sizes trays draw, ARGB32 in network order; `dot`: with an amber dot (tabs wait).
     fn pixmaps(dot: bool) -> Vec<ksni::Icon> {
-        let Ok(img) = image::load_from_memory_with_format(include_bytes!("../assets/app-icon-512.png"), image::ImageFormat::Png) else {
+        let Ok(img) = image::load_from_memory_with_format(include_bytes!("../assets/app-icon-128.png"), image::ImageFormat::Png) else {
             return vec![];
         };
         let img = img.to_rgba8();

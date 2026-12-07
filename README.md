@@ -112,6 +112,15 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   while Claude is working. Without a tray, closing the window quits as before. While closed the app draws nothing
   (0 % CPU); Wayland can't hide a window, so it is closed and made anew, its GPU memory freed meanwhile.
 - One app at a time (D-Bus name io.github.ClaudeSessions): a second start shows the first one's window and leaves.
+- Memory (Linux, Intel UHD 730, 3 tabs): ~55 MB RSS, ~18 MB of it the app's own, and ~80 MB of GPU memory, half of it
+  the window's swapchain images. On an integrated GPU that is system RAM too, and RSS doesn't show it: the DRM fdinfo
+  does (`drm-total-system0` in /proc/PID/fdinfo/N of the app's /dev/dri fds). What keeps it there: wgpu's GPU memory
+  in small blocks (`MemoryHints::MemoryUsage`; its default, made for games, held ~260 MB), Vulkan alone (OpenGL only
+  where Vulkan can't draw the window: bringing both up loaded Mesa's GL driver and LLVM, 40 MB, for nothing), font
+  files mapped rather than read, sysinfo's PCI ID table dropped once the GPU is named, and glibc's malloc limited to
+  two arenas with its free pages given back each minute and when the window goes (src/mem.rs). Heap profile:
+  `cargo build --release --features dhat-heap` (into its own `CARGO_TARGET_DIR`), run with `CSA_DHAT_SECS=60`, open
+  dhat-heap.json in dh_view.
 - Status from Claude Code hooks: `claude-sessions install-hooks` registers `claude-sessions hook` for UserPromptSubmit,
   Stop, Notification, SessionStart, SessionEnd. The hook only acts in this app's tabs (env CLAUDE_SESSIONS_TAB), writes a
   line to $XDG_RUNTIME_DIR/claude-sessions/events.jsonl, prints nothing. Desktop notification (notify-send) once per

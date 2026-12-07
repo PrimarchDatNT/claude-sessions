@@ -9,6 +9,7 @@
 mod app;
 mod hooks;
 mod icons;
+mod mem;
 mod notify;
 mod ptyd;
 mod sysmon;
@@ -19,7 +20,40 @@ mod tray;
 use eframe::egui;
 use std::path::PathBuf;
 
+/// The window's icon, kept decoded as long as the app runs: macOS draws it in the Dock (512 px), Linux at most in a
+/// task bar (128 px: 64 KB rather than 1 MB).
+#[cfg(target_os = "macos")]
+const WINDOW_ICON: &[u8] = include_bytes!("../assets/app-icon-512.png");
+#[cfg(not(target_os = "macos"))]
+const WINDOW_ICON: &[u8] = include_bytes!("../assets/app-icon-128.png");
+
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
+/// Heap profiling (feature dhat-heap): the profile of what is live CSA_DHAT_SECS after start goes to
+/// dhat-heap.json (open it in https://nnethercote.github.io/dh_view/dh_view.html).
+#[cfg(feature = "dhat-heap")]
+pub static DHAT: std::sync::Mutex<Option<dhat::Profiler>> = std::sync::Mutex::new(None);
+
+/// How the window is drawn. wgpu's defaults are made for games: GPU memory taken in blocks of 64–256 MB per kind of
+/// memory, which held ~260 MB for egui's few MB of textures and buffers (on an integrated GPU that is system RAM; the
+/// process's RSS doesn't show it, the DRM fdinfo does). MemoryUsage takes 4–8 MB blocks: ~80 MB, half of it the
+/// window's swapchain images.
+fn wgpu_options(vulkan_only: bool) -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    use eframe::wgpu;
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    if vulkan_only {
+        setup.instance_descriptor.backends = wgpu::Backends::VULKAN;
+    }
+    let device = setup.device_descriptor.clone();
+    setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor { memory_hints: wgpu::MemoryHints::MemoryUsage, ..device(adapter) });
+    WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() }
+}
+
 fn main() -> eframe::Result {
+    mem::tune();
     match std::env::args().nth(1).as_deref() {
         Some("hook") => {
             hooks::run_hook();
@@ -42,6 +76,16 @@ fn main() -> eframe::Result {
         }
         _ => {}
     }
+    #[cfg(feature = "dhat-heap")]
+    {
+        *DHAT.lock().unwrap() = Some(dhat::Profiler::new_heap());
+        let secs: u64 = std::env::var("CSA_DHAT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            drop(DHAT.lock().unwrap().take()); // writes dhat-heap.json: what is live now, by where it was allocated
+            eprintln!("dhat: wrote dhat-heap.json");
+        });
+    }
     // the claude in each tab must start as a session of its own, not as a child of whoever launched this app
     cs::drop_parent_claude_env();
     let shot = std::env::var_os("CSA_SCREENSHOT").map(PathBuf::from);
@@ -58,9 +102,7 @@ fn main() -> eframe::Result {
         .with_inner_size(size)
         .with_min_inner_size([760.0, 480.0])
         .with_decorations(false)
-        .with_icon(std::sync::Arc::new(
-            eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon-512.png")).expect("embedded app icon"),
-        ));
+        .with_icon(std::sync::Arc::new(eframe::icon_data::from_png_bytes(WINDOW_ICON).expect("embedded app icon")));
     if cfg!(target_os = "macos") {
         // native traffic lights over the content instead of no frame at all: the tree header still drags the window
         viewport = viewport.with_decorations(true).with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
@@ -88,8 +130,18 @@ fn main() -> eframe::Result {
     // and a new window takes it up again when asked back.
     let mut app: Option<app::App> = None;
     let mut shot = shot;
+    // Linux: Vulkan alone, without also bringing up OpenGL for nothing (Mesa's GL driver loads LLVM: 40 MB more RSS,
+    // 6 MB of it the process's own, and 4 threads); where Vulkan can't draw the window, OpenGL as before.
+    // WGPU_BACKEND still decides when set.
+    let mut vulkan_only = cfg!(target_os = "linux") && std::env::var_os("WGPU_BACKEND").is_none();
     let result = loop {
-        let options = eframe::NativeOptions { viewport: viewport.clone(), persist_window: !test, persistence_path: Some(state.clone()), ..Default::default() };
+        let options = eframe::NativeOptions {
+            viewport: viewport.clone(),
+            persist_window: !test,
+            persistence_path: Some(state.clone()),
+            wgpu_options: wgpu_options(vulkan_only),
+            ..Default::default()
+        };
         let slot = &mut app;
         let shot = shot.take();
         let run = eframe::run_native(
@@ -107,7 +159,14 @@ fn main() -> eframe::Result {
                 Ok(Box::new(app::Window(a)))
             }),
         );
-        let Some(a) = app.as_mut() else { break run };
+        let Some(a) = app.as_mut() else {
+            if vulkan_only && matches!(run, Err(eframe::Error::Wgpu(_))) {
+                eprintln!("claude-sessions: Vulkan can't draw here ({}); OpenGL then", run.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
+                vulkan_only = false;
+                continue;
+            }
+            break run;
+        };
         if run.is_err() || !a.hidden() || !a.wait_hidden() {
             break run;
         }

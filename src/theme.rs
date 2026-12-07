@@ -2,6 +2,7 @@
 //! fonts: Google Sans Medium for the UI, the Konsole profile's RobotoMono Nerd Font for the terminal.
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, TextStyle, vec2};
+use eframe::epaint::text::Blob;
 use std::sync::Arc;
 
 pub const fn hex(c: u32) -> Color32 {
@@ -75,31 +76,43 @@ impl Palette {
     }
 }
 
-fn fc_file(pattern: &str) -> Option<Vec<u8>> {
+fn fc_file(pattern: &str) -> Option<Blob> {
     // an app started from Finder/Dock has no Homebrew in PATH: try its fc-match by full path too
     let bins = ["fc-match", "/opt/homebrew/bin/fc-match", "/usr/local/bin/fc-match"];
     let o = bins.iter().find_map(|b| std::process::Command::new(b).args(["-f", "%{file}", pattern]).output().ok())?;
     let path = String::from_utf8_lossy(&o.stdout).to_string();
-    std::fs::read(path.trim()).ok()
+    font_file(path.trim())
+}
+
+/// A font file, mapped rather than read: only the parts used get loaded (a few hundred KB of a 2.5 MB Nerd Font),
+/// shared with every other process using the font, and given back to the system when memory is short; read, it
+/// would stay in this process's heap (~7 MB for the three fonts). As egui's own system fonts (fontique) are.
+/// A font file overwritten in place (not replaced, as package managers and most tools do) while mapped could crash
+/// the app; the tabs' sessions outlive that (ptyd).
+fn font_file(path: &str) -> Option<Blob> {
+    let file = std::fs::File::open(path).ok()?;
+    // Safety: see above; the mapping is only read
+    match unsafe { memmap2::Mmap::map(&file) } {
+        Ok(m) => Some(Arc::new(m)),
+        Err(_) => Some(Arc::new(std::fs::read(path).ok()?)),
+    }
 }
 
 /// macOS without fontconfig: the system monospace font.
-fn system_mono() -> Option<Vec<u8>> {
+fn system_mono() -> Option<Blob> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    std::fs::read("/System/Library/Fonts/SFNSMono.ttf").ok()
+    font_file("/System/Library/Fonts/SFNSMono.ttf")
 }
 
 /// `mono_pattern`: the terminal font as a fontconfig pattern (from the Konsole profile), else RobotoMono Nerd Font.
 pub fn install_fonts(ctx: &egui::Context, mono_pattern: Option<&str>) {
     let mut fonts = FontDefinitions::default();
     let home = std::env::var("HOME").unwrap_or_default();
-    let ui_font = std::fs::read(format!("{home}/.local/share/fonts/GoogleSans/GoogleSans-Medium.ttf"))
-        .ok()
-        .or_else(|| fc_file("Google Sans:style=Medium"));
+    let ui_font = font_file(&format!("{home}/.local/share/fonts/GoogleSans/GoogleSans-Medium.ttf")).or_else(|| fc_file("Google Sans:style=Medium"));
     if let Some(b) = ui_font {
-        fonts.font_data.insert("ui".into(), Arc::new(FontData::from_owned(b)));
+        fonts.font_data.insert("ui".into(), Arc::new(FontData::from_blob(b, 0)));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ui".into());
     }
     let pattern = mono_pattern.unwrap_or("RobotoMono Nerd Font:style=Medium");
@@ -108,7 +121,7 @@ pub fn install_fonts(ctx: &egui::Context, mono_pattern: Option<&str>) {
     let mono_bold = fc_file(&format!("{family}:style=Bold")).or_else(|| fc_file("monospace:bold"));
     let mut mono_fallbacks = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     if let Some(b) = mono {
-        fonts.font_data.insert("mono".into(), Arc::new(FontData::from_owned(b)));
+        fonts.font_data.insert("mono".into(), Arc::new(FontData::from_blob(b, 0)));
         mono_fallbacks.insert(0, "mono".into());
         fonts.families.insert(FontFamily::Monospace, mono_fallbacks.clone());
     }
@@ -124,9 +137,9 @@ pub fn install_fonts(ctx: &egui::Context, mono_pattern: Option<&str>) {
             ("stix", "/System/Library/Fonts/Supplemental/STIXTwoMath.otf"),
         ];
         for (name, path) in symbol_fonts {
-            if let Ok(b) = std::fs::read(path) {
+            if let Some(b) = font_file(path) {
                 // Menlo.ttc: face 0 is Regular
-                fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(b)));
+                fonts.font_data.insert(name.into(), Arc::new(FontData::from_blob(b, 0)));
                 mono_fallbacks.insert(at, name.into());
                 at += 1;
                 fonts.families.entry(FontFamily::Proportional).or_default().push(name.into());
@@ -136,7 +149,7 @@ pub fn install_fonts(ctx: &egui::Context, mono_pattern: Option<&str>) {
     }
     let mut bold = mono_fallbacks.clone();
     if let Some(b) = mono_bold {
-        fonts.font_data.insert("mono-bold".into(), Arc::new(FontData::from_owned(b)));
+        fonts.font_data.insert("mono-bold".into(), Arc::new(FontData::from_blob(b, 0)));
         bold.insert(0, "mono-bold".into());
     }
     fonts.families.insert(FontFamily::Name("mono-bold".into()), bold);

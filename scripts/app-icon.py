@@ -1,5 +1,6 @@
 """Makes the Claude Sessions icon from an image-model render: assets/app-icon.png (1024 px, the master the
-installers resize) and assets/app-icon-512.png (embedded: window and tray icon).
+installers resize), assets/app-icon-512.png (embedded: the macOS window icon) and assets/app-icon-128.png (embedded:
+the Linux window and tray icon, small so its decoded copy is 64 KB).
 
 The render: a glossy green ceramic tile with a white app window on it (vertical tabs on the left, a dark
 terminal with a green >_ on the right), from Z-Image Turbo (q8, 9 steps, run with mflux on a Mac):
@@ -67,12 +68,18 @@ def main(render):
     rgb = cv2.cvtColor(cv2.imread(render), cv2.COLOR_BGR2RGB)
     big = cv2.cvtColor(icon(rgb), cv2.COLOR_RGBA2BGRA)
     cv2.imwrite("assets/app-icon.png", big, [cv2.IMWRITE_PNG_COMPRESSION, 9])
+    small(big, 512)
+    small(big, 128)
+
+
+def small(big, n):
+    """assets/app-icon-N.png from the master"""
     # premultiplied for the downscale, so the transparent edge doesn't pull in black
     f = big.astype(np.float32)
     f[..., :3] *= f[..., 3:] / 255
-    f = cv2.resize(f, (512, 512), interpolation=cv2.INTER_AREA)
+    f = cv2.resize(f, (n, n), interpolation=cv2.INTER_AREA)
     f[..., :3] /= np.maximum(f[..., 3:], 1e-3) / 255
-    cv2.imwrite("assets/app-icon-512.png", np.clip(f, 0, 255).round().astype(np.uint8), [cv2.IMWRITE_PNG_COMPRESSION, 9])
+    cv2.imwrite(f"assets/app-icon-{n}.png", np.clip(f, 0, 255).round().astype(np.uint8), [cv2.IMWRITE_PNG_COMPRESSION, 9])
 
 
 if __name__ == "__main__":

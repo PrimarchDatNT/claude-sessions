@@ -243,6 +243,8 @@ pub struct App {
     update_ready: bool,
     /// the window was closed to the tray: the app goes on without it (`wait_hidden`)
     hiding: bool,
+    /// when the free heap was last given back (mem.rs)
+    gave_back: f64,
     /// the terminal font named by the Konsole profile, installed again in each new window
     font: Option<String>,
     search: String,
@@ -430,6 +432,7 @@ impl App {
             keeper: None,
             update_ready: false,
             hiding: false,
+            gave_back: 0.0,
             font: konsole.as_ref().and_then(|k| k.font.clone()),
             search: String::new(),
             focus_search: false,
@@ -2394,6 +2397,8 @@ impl App {
     /// the tray's dot for tabs that wait. Returns when asked back (the tray, a second start, a clicked
     /// notification): true to make the window again, false to quit.
     pub fn wait_hidden(&mut self) -> bool {
+        // what the window held (its GPU device, egui's caches) is free now
+        crate::mem::give_back();
         crate::tray::set_window(None);
         for t in &mut self.tabs {
             t.term.rebind(None);
@@ -2570,6 +2575,10 @@ impl App {
     /// machine monitor) waits.
     fn tick(&mut self, ctx: &egui::Context) {
         let now = self.clock.elapsed().as_secs_f64();
+        if now - self.gave_back >= 60.0 {
+            self.gave_back = now;
+            crate::mem::give_back();
+        }
         if let Some(rx) = &self.scanning {
             match rx.try_recv() {
                 Ok(scan) => {

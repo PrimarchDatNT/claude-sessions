@@ -92,6 +92,10 @@ fn sample_loop(out: &Mutex<Option<Stats>>, wanted: &AtomicBool, procs_wanted: &A
     let Ok(mut sys) = System::new() else { return };
     let mut comps = Components::new_with_refreshed_list().ok();
     let mut gpus = Gpus::new_with_refreshed_list().ok();
+    // sysinfo's GPU list keeps the PCI ID database it took the GPU's name from (~2.5 MB in 25 000 allocations): once
+    // read, kept only where it tells more than the name (the load, the GPU's own memory: AMD, NVIDIA); Intel's load
+    // comes from DRM, Apple's from nowhere
+    let mut gpu_named: Option<Option<String>> = None;
     let mut drm = DrmBusy::new();
     let mut temps_at: Option<Instant> = None;
     let (mut cpu_temp, mut gpu_temp) = (None, None);
@@ -152,6 +156,7 @@ fn sample_loop(out: &Mutex<Option<Stats>>, wanted: &AtomicBool, procs_wanted: &A
             None => Default::default(),
         };
         let gpu = gpus.as_ref().and_then(|g| g.iter().max_by_key(|g| g.total_memory().unwrap_or(0)));
+        let has_gpu = gpu.is_some() || gpu_named.is_some();
         let stats = Stats {
             cpu_name: sys.cpus().first().map(|c| c.brand().trim().to_string()).unwrap_or_default(),
             cores: sys.cpus().len(),
@@ -161,8 +166,8 @@ fn sample_loop(out: &Mutex<Option<Stats>>, wanted: &AtomicBool, procs_wanted: &A
             mem_total: sys.total_memory(),
             swap_used: sys.used_swap(),
             swap_total: sys.total_swap(),
-            gpu_name: gpu.and_then(|g| g.model()).map(str::to_string),
-            gpu: gpu.and_then(|g| g.usage()).or_else(|| drm.as_mut().filter(|_| gpu.is_some()).and_then(DrmBusy::busy)),
+            gpu_name: gpu.and_then(|g| g.model()).map(str::to_string).or_else(|| gpu_named.clone().flatten()),
+            gpu: gpu.and_then(|g| g.usage()).or_else(|| drm.as_mut().filter(|_| has_gpu).and_then(DrmBusy::busy)),
             gpu_temp,
             vram: gpu
                 .filter(|g| !g.vendor().is_some_and(|v| ["apple", "intel"].iter().any(|n| v.to_ascii_lowercase().contains(n))))
@@ -171,6 +176,10 @@ fn sample_loop(out: &Mutex<Option<Stats>>, wanted: &AtomicBool, procs_wanted: &A
             top_cpu,
             top_mem,
         };
+        if gpu.is_some_and(|g| g.usage().is_none()) && stats.vram.is_none() {
+            gpu_named = Some(stats.gpu_name.clone());
+            gpus = None;
+        }
         if let Ok(mut l) = out.lock() {
             *l = Some(stats);
         }
