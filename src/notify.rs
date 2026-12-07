@@ -8,15 +8,13 @@
 //! Linux: notify-send with a default action, which is what clicking the notification sends.
 
 use eframe::egui;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 /// tab ids whose notification was clicked, for App::logic()
 static CLICKED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-static CTX: OnceLock<egui::Context> = OnceLock::new();
 
 /// once, at startup (not in demo or test runs: on macOS the first run asks for permission)
-pub fn init(ctx: &egui::Context) {
-    let _ = CTX.set(ctx.clone());
+pub fn init(_ctx: &egui::Context) {
     #[cfg(target_os = "macos")]
     mac::init();
 }
@@ -28,9 +26,8 @@ pub fn take_clicked() -> Vec<u64> {
 
 fn clicked(tab: u64) {
     CLICKED.lock().unwrap_or_else(|e| e.into_inner()).push(tab);
-    if let Some(ctx) = CTX.get() {
-        ctx.request_repaint();
-    }
+    // the window to the front, made anew if it was closed to the tray
+    crate::tray::ask(crate::tray::Ask::Show);
 }
 
 /// a notification for this tab; a newer one for the same tab replaces it (macOS)

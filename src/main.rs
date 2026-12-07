@@ -1,6 +1,6 @@
 //! Claude Sessions: Claude Code sessions as vertical tabs, each one a terminal (alacritty_terminal + egui).
 //!
-//!   claude-sessions                 the app (restores the tabs that were open)
+//!   claude-sessions                 the app (restores the tabs that were open; a second start shows the first)
 //!   claude-sessions hook            Claude Code hook (UserPromptSubmit/Stop/Notification/SessionStart/SessionEnd)
 //!   claude-sessions install-hooks   registers that hook in ~/.claude/settings.json (idempotent, keeps others)
 //! Screenshots: CSA_SCREENSHOT=out.png [CSA_SIZE=1440x900] claude-sessions (demo tabs, closes itself).
@@ -14,6 +14,7 @@ mod ptyd;
 mod sysmon;
 mod term;
 mod theme;
+mod tray;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -75,9 +76,42 @@ fn main() -> eframe::Result {
     } else {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state/claude-sessions/window.ron")
     };
-    let options = eframe::NativeOptions { viewport, persist_window: !test, persistence_path: Some(state), ..Default::default() };
     ptyd::remember_exe();
-    let result = eframe::run_native("claude-sessions", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot)))));
+    if !test {
+        // one app: a second start brings the first one's window back instead
+        if !tray::first_instance() {
+            return Ok(());
+        }
+        tray::start();
+    }
+    // The App outlives its window: closed to the tray (tray.rs), the window goes, the app goes on without one,
+    // and a new window takes it up again when asked back.
+    let mut app: Option<app::App> = None;
+    let mut shot = shot;
+    let result = loop {
+        let options = eframe::NativeOptions { viewport: viewport.clone(), persist_window: !test, persistence_path: Some(state.clone()), ..Default::default() };
+        let slot = &mut app;
+        let shot = shot.take();
+        let run = eframe::run_native(
+            "claude-sessions",
+            options,
+            Box::new(move |cc| {
+                let fresh = slot.is_none();
+                if fresh {
+                    *slot = Some(app::App::new(cc, shot));
+                }
+                let a = slot.as_mut().expect("just made");
+                if !fresh {
+                    a.attach(cc);
+                }
+                Ok(Box::new(app::Window(a)))
+            }),
+        );
+        let Some(a) = app.as_mut() else { break run };
+        if run.is_err() || !a.hidden() || !a.wait_hidden() {
+            break run;
+        }
+    };
     // a quit hangs up the sessions; a restart keeps them and runs the new build (a crash never gets here: the
     // keeper keeps them for the next start)
     ptyd::finish();

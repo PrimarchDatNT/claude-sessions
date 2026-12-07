@@ -219,6 +219,8 @@ enum Act {
     ToggleTree,
     PickIcon(String, String, String),
     Unpin(String),
+    /// quit for real (the tray's Quit, Ctrl+Shift+Q), not just close the window
+    Quit,
 }
 
 pub struct App {
@@ -239,6 +241,10 @@ pub struct App {
     keeper: Option<&'static crate::ptyd::Client>,
     /// a new build replaced the binary: the status bar offers to restart into it, sessions kept
     update_ready: bool,
+    /// the window was closed to the tray: the app goes on without it (`wait_hidden`)
+    hiding: bool,
+    /// the terminal font named by the Konsole profile, installed again in each new window
+    font: Option<String>,
     search: String,
     focus_search: bool,
     tail: Tail,
@@ -423,6 +429,8 @@ impl App {
             next_id: 1,
             keeper: None,
             update_ready: false,
+            hiding: false,
+            font: konsole.as_ref().and_then(|k| k.font.clone()),
             search: String::new(),
             focus_search: false,
             tail: Tail::new(),
@@ -476,6 +484,7 @@ impl App {
         quit_guard::install(&cc.egui_ctx);
         if !demo && std::env::var_os("CSA_OPEN").is_none() {
             crate::notify::init(&cc.egui_ctx);
+            crate::tray::set_window(Some(&cc.egui_ctx));
         }
         if demo {
             app.demo_tabs(&cc.egui_ctx);
@@ -651,7 +660,7 @@ impl App {
         };
         match spawned {
             Ok((term, sid)) => {
-                let opened = ctx.input(|i| i.time);
+                let opened = term::clock();
                 self.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, stopped_ms: 0 });
                 if select || self.sel.is_none() {
                     self.sel = Some(self.tabs.len() - 1);
@@ -722,7 +731,7 @@ impl App {
             // it ran before this app: no need to watch it start
             started: true,
             claude_seen: kept.claude_seen,
-            opened: ctx.input(|i| i.time),
+            opened: term::clock(),
             loaded: true,
             bg: kept.bg,
             crons: kept.crons,
@@ -772,8 +781,8 @@ impl App {
         let _ = std::fs::write(path, serde_json::to_vec(&self.ui).unwrap_or_default());
     }
 
-    fn toast(&mut self, msg: String, ctx: &egui::Context) {
-        self.toast = Some((msg, ctx.input(|i| i.time)));
+    fn toast(&mut self, msg: String, _ctx: &egui::Context) {
+        self.toast = Some((msg, term::clock()));
     }
 
     fn tab_title(&self, t: &Tab) -> String {
@@ -819,7 +828,7 @@ impl App {
 
     fn hook_events(&mut self, ctx: &egui::Context) {
         // you can see the window: focused, and not covered or minimized (macOS keeps a covered window focused)
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true) && i.viewport().visible() != Some(false));
+        let focused = !self.hiding && ctx.input(|i| i.viewport().focused.unwrap_or(true) && i.viewport().visible() != Some(false));
         let only = self.backlog_only.take();
         for ev in self.tail.poll() {
             if only.as_ref().is_some_and(|o| !o.contains(&ev.tab)) {
@@ -904,6 +913,9 @@ impl App {
             if hit(i, Key::T) {
                 acts.push(Act::NewDlg(None));
             }
+            if !MAC && i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Q) {
+                acts.push(Act::Quit);
+            }
             if hit(i, Key::W) {
                 if let Some(s) = self.sel {
                     acts.push(Act::Close(s));
@@ -981,6 +993,7 @@ impl App {
                 }
                 Act::PickIcon(key, title, cwd) => self.icon_pick = Some(IconPick { key, title, cwd, query: String::new() }),
                 Act::Unpin(key) => self.icons.pin(&key, None),
+                Act::Quit => self.quit_for_real(ctx),
                 Act::ToggleTree => {
                     self.ui.tree_hidden = !self.ui.tree_hidden;
                     self.save_ui();
@@ -1753,7 +1766,7 @@ impl App {
                 let card = ui.painter().add(egui::Shape::Noop);
                 let (resp, mid) = self.row(ui, &d);
                 let row_rect = resp.rect;
-                let blink = self.tabs[i].attention && (ui.input(|i| i.time) * 2.0) as i64 % 2 == 0;
+                let blink = self.tabs[i].attention && (term::clock() * 2.0) as i64 % 2 == 0;
                 let stub = if selected { pal.accent } else if self.tabs[i].state == State::Waiting && (blink || !self.tabs[i].attention) { pal.wait } else { pal.guide };
                 mids.push((mid, stub));
                 if resp.clicked() {
@@ -2039,7 +2052,7 @@ impl App {
     /// to the terminal; the line goes as soon as anything is drawn.
     fn loading(&self, ui: &egui::Ui, rect: Rect, t: &Tab, font: &FontId) {
         const DOTS: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-        let now = ui.input(|i| i.time);
+        let now = term::clock();
         let p = ui.painter_at(rect);
         // over the whole terminal: the cursor block isn't drawn at the line's start
         p.rect_filled(rect, 0.0, self.tpal.bg);
@@ -2341,6 +2354,70 @@ impl App {
 
 impl App {
     /// Show the "Quit?" dialog, bringing the window back if it is minimized or behind others
+    /// Tabs whose Claude is working or whose background jobs run: quitting would stop them.
+    fn running(&self) -> usize {
+        if self.demo { 0 } else { self.tabs.iter().filter(|t| t.at_stake().is_some()).count() }
+    }
+
+    /// The tray's Quit or Ctrl+Shift+Q: the app ends (closing the window only hides it), asking first while
+    /// anything would stop.
+    fn quit_for_real(&mut self, ctx: &egui::Context) {
+        if self.running() > 0 {
+            self.ask_quit(ctx);
+        } else {
+            self.allow_quit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// The window was closed to the tray (rather than quit).
+    pub fn hidden(&self) -> bool {
+        self.hiding
+    }
+
+    /// Into a new window (the one before was closed to the tray): what belonged to the old one (fonts, the
+    /// theme, laid-out rows) is set up again.
+    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
+        let ctx = &cc.egui_ctx;
+        theme::install_fonts(ctx, self.font.as_deref());
+        egui_extras::install_image_loaders(ctx);
+        theme::apply(ctx, &self.pal);
+        crate::tray::set_window(Some(ctx));
+        for t in &mut self.tabs {
+            t.term.rebind(Some(ctx));
+        }
+        self.hiding = false;
+        self.refocus_terminal();
+    }
+
+    /// With the window closed to the tray, the app goes on without one: hook events, desktop notifications,
+    /// the tray's dot for tabs that wait. Returns when asked back (the tray, a second start, a clicked
+    /// notification): true to make the window again, false to quit.
+    pub fn wait_hidden(&mut self) -> bool {
+        crate::tray::set_window(None);
+        for t in &mut self.tabs {
+            t.term.rebind(None);
+            t.term.set_shown(false);
+        }
+        // stands in for the window's: what is sent to it (repaints, viewport commands) goes nowhere
+        let ctx = egui::Context::default();
+        loop {
+            match crate::tray::wait(std::time::Duration::from_millis(500)) {
+                Some(crate::tray::Ask::Show) => return true,
+                Some(crate::tray::Ask::Quit) if self.running() == 0 => {
+                    self.allow_quit = true;
+                    return false;
+                }
+                // Claude is working somewhere: ask in the window
+                Some(crate::tray::Ask::Quit) => {
+                    self.quit_ask = true;
+                    return true;
+                }
+                None => self.tick(&ctx),
+            }
+        }
+    }
+
     fn ask_quit(&mut self, ctx: &egui::Context) {
         self.quit_ask = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -2456,6 +2533,42 @@ impl eframe::App for App {
     /// when eframe skips ui(): hook events, notifications and tab cleanup must not wait for the window to show.
     /// Times from the wall clock: egui's input time stands still while the window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.draw(ui, frame);
+    }
+}
+
+/// The app for one window. eframe drops what it's given when its window closes, while the App outlives the
+/// window (closed to the tray, main.rs): the window gets it by reference.
+pub struct Window<'a>(pub &'a mut App);
+
+impl eframe::App for Window<'_> {
+    fn persist_egui_memory(&self) -> bool {
+        eframe::App::persist_egui_memory(&*self.0)
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        eframe::App::raw_input_hook(&mut *self.0, ctx, raw_input);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.0.tick(ctx);
+        let _ = frame;
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.0.draw(ui, frame);
+    }
+}
+
+impl App {
+    /// What goes on with or without a window: hook events, notifications, tab cleanup, the badge, asks from the
+    /// tray. With the window closed to the tray `ctx` is a stand-in and the window-only work (rescans, the
+    /// machine monitor) waits.
+    fn tick(&mut self, ctx: &egui::Context) {
         let now = self.clock.elapsed().as_secs_f64();
         if let Some(rx) = &self.scanning {
             match rx.try_recv() {
@@ -2468,7 +2581,7 @@ impl eframe::App for App {
             }
         }
         // one at a time; a rescan asked for meanwhile (last_scan reset) starts when this one is in
-        if self.scanning.is_none() && now - self.last_scan > 3.0 {
+        if !self.hiding && self.scanning.is_none() && now - self.last_scan > 3.0 {
             self.last_scan = now;
             self.rescan_in_background(ctx);
             self.update_ready = self.keeper.is_some() && crate::ptyd::exe_changed();
@@ -2482,7 +2595,18 @@ impl eframe::App for App {
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         // every tab's terminal events (a background tab's exit or the replies its shell waits for), and only
         // the tab on screen draws frames for its output
-        let window_shown = ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
+        let window_shown = !self.hiding && ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
+        // the tray's "Show" (the window is there: to the front) and "Quit"
+        while let Some(a) = if self.hiding { None } else { crate::tray::take() } {
+            match a {
+                crate::tray::Ask::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.refocus_terminal();
+                }
+                crate::tray::Ask::Quit => self.quit_for_real(ctx),
+            }
+        }
         self.mon.want(window_shown && !self.ui.tree_hidden);
         self.mon.want_procs(window_shown && !self.ui.tree_hidden && !self.ui.machine_folded && self.procs.is_some());
         // a process asked to quit: say when it has, or offer to force it after 3 s
@@ -2531,11 +2655,12 @@ impl eframe::App for App {
         if badge != self.badge {
             self.badge = badge;
             crate::notify::set_badge(badge);
+            crate::tray::set_waiting(badge);
         }
         // quitting stops Claude mid-turn and every tab's background jobs (a server, a training run): ask first while
         // any of that goes on. A window close (close button, Alt+F4)
         // is cancelled here; ⌘Q, the Dock's Quit and logout by quit_guard (macOS). The dialog is drawn in ui().
-        let running = if self.demo { 0 } else { self.tabs.iter().filter(|t| t.at_stake().is_some()).count() };
+        let running = self.running();
         #[cfg(target_os = "macos")]
         {
             quit_guard::RUNNING.store(running, std::sync::atomic::Ordering::Relaxed);
@@ -2543,15 +2668,20 @@ impl eframe::App for App {
                 self.ask_quit(ctx);
             }
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit && running > 0 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.ask_quit(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {
+            if !self.demo && crate::tray::can_hide() {
+                // the window goes, the app stays in the tray (main.rs)
+                self.hiding = true;
+            } else if running > 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.ask_quit(ctx);
+            }
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn draw(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let now = ctx.input(|i| i.time);
+        let now = term::clock();
         if now - self.last_icon_check > 2.0 {
             self.last_icon_check = now;
             match self.icons.reload_if_changed() {

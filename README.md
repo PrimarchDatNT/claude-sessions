@@ -105,6 +105,13 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   start takes the tabs back too (the program redraws its screen; the scrollback from before is lost); tabs nobody takes
   back within 15 min are hung up. The keeper leaves when no tab is left. Its log: $XDG_RUNTIME_DIR/claude-sessions/ptyd.log.
   Design notes: docs/live-update.md.
+- Closing the window keeps the app running in the panel's tray, like Slack or Telegram (Linux, when a tray shows icons:
+  KDE, TRE's bar; src/tray.rs). The tabs go on, hook events are read and notifications sent; the icon gets an amber
+  dot and a tooltip line while tabs wait for you. Clicking it (or a notification, or starting the app again) brings
+  the window back at once: the app was never stopped. Its menu's Quit (or Ctrl+Shift+Q) quits for real, asking first
+  while Claude is working. Without a tray, closing the window quits as before. While closed the app draws nothing
+  (0 % CPU); Wayland can't hide a window, so it is closed and made anew, its GPU memory freed meanwhile.
+- One app at a time (D-Bus name io.github.ClaudeSessions): a second start shows the first one's window and leaves.
 - Status from Claude Code hooks: `claude-sessions install-hooks` registers `claude-sessions hook` for UserPromptSubmit,
   Stop, Notification, SessionStart, SessionEnd. The hook only acts in this app's tabs (env CLAUDE_SESSIONS_TAB), writes a
   line to $XDG_RUNTIME_DIR/claude-sessions/events.jsonl, prints nothing. Desktop notification (notify-send) once per
@@ -120,7 +127,7 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   A plain click (no drag, no Shift) also goes to a program that asked for mouse reports, so Claude's "Jump to bottom"
   pill and its other clickable parts work. Check against the real Claude Code (resumes a session, sends nothing):
   `CSA_CLICK_SESSION=<id> CSA_CLICK_CWD=<its dir> cargo test --release claude_click -- --ignored --nocapture`.
-- Keys: Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Shift+K search · Ctrl+Shift+J next waiting tab · Alt+1–9 tab ·
+- Keys: Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Shift+Q quit · Ctrl+Shift+K search · Ctrl+Shift+J next waiting tab · Alt+1–9 tab ·
   Ctrl+PgUp/PgDn prev/next · Shift+PgUp/PgDn scrollback · Ctrl+Shift+C/V copy/paste · Ctrl+V with an image → ^V for Claude.
   In the terminal Shift+Enter sends ESC CR (newline in Claude's prompt), Shift+Tab ESC[Z.
 - No title bar: drag the window by the tree header. Ctrl+Shift+B (or « / ») folds the tree into a 56 px icon rail.

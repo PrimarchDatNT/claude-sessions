@@ -96,6 +96,15 @@ pub struct Terminal {
     rows: RowCache,
     /// waits for the PTY reader thread to end (after Msg::Shutdown)
     reader: Option<Box<dyn FnOnce() + Send>>,
+    /// the context the waker asks for frames, if there's a window (`rebind`)
+    repaint: Arc<std::sync::Mutex<Option<egui::Context>>>,
+}
+
+/// Seconds since the app started, on a clock that goes on across windows (egui's input time starts again with
+/// each window, see `Terminal::rebind`).
+pub fn clock() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
 /// One cell as the row cache sees it: everything that decides its pixels. Blank cells on the default
@@ -877,12 +886,16 @@ impl Terminal {
     {
         let (tx, rx) = channel();
         let (wake, wake_rx) = channel::<()>();
-        let c = ctx.clone();
+        let repaint = Arc::new(std::sync::Mutex::new(Some(ctx.clone())));
+        let c = repaint.clone();
         // ends when the terminal (and every Listener clone) is gone
         std::thread::Builder::new().name("term-waker".into()).spawn(move || {
             while wake_rx.recv().is_ok() {
                 while wake_rx.try_recv().is_ok() {}
-                c.request_repaint();
+                // the window of the moment; none while the app has no window (closed to the tray)
+                if let Some(c) = c.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    c.request_repaint();
+                }
                 // what arrives meanwhile is drawn by one frame right after
                 std::thread::sleep(MIN_FRAME);
             }
@@ -920,7 +933,19 @@ impl Terminal {
             shown,
             rows: RowCache::default(),
             reader: Some(reader),
+            repaint,
         })
+    }
+
+    /// Draws in another window from now on (the app's window is made anew after it was closed to the tray), or
+    /// in none (`None`: nothing asks for frames). Rows laid out for the old window's fonts are dropped.
+    pub fn rebind(&mut self, ctx: Option<&egui::Context>) {
+        *self.repaint.lock().unwrap_or_else(|e| e.into_inner()) = ctx.cloned();
+        self.rows = RowCache::default();
+        // times of the old window's clock (egui's input time starts again with each window)
+        self.notice = None;
+        self.drag_scrolled = 0.0;
+        self.focus_next = ctx.is_some();
     }
 
     /// Stops reading the PTY and waits until the reader has: what the program writes from now on stays in the
@@ -1045,6 +1070,7 @@ impl Terminal {
         // because Claude redraws all the time and a selection may not survive until a key press. A plain click
         // (no drag) does go to a program that asked for mouse reports: Claude's "Jump to bottom" pill, etc.
         let offset = self.term.lock().grid().display_offset();
+        // this window's time (reset by `rebind` for the next window)
         let now = ui.input(|i| i.time);
         if resp.triple_clicked() || resp.double_clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
