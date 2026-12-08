@@ -88,6 +88,8 @@ pub struct Terminal {
     scroll_acc: f32,
     /// when a selection dragged past the top or bottom last scrolled the view
     drag_scrolled: f64,
+    /// a left-button drag handed to the program (`drags_to_program`): the last cell reported (1-based col, row)
+    app_drag: Option<(usize, usize)>,
     notice: Option<(String, f64)>,
     /// cells of the link under the pointer while ⌘ (Ctrl elsewhere) is held: drawn underlined
     hover_link: Vec<Point>,
@@ -382,6 +384,50 @@ mod claude_click_tests {
             println!("--- after {how}:\n{}", t.screen_text().trim_end());
             assert!(gone, "{how} didn't jump to the bottom");
         }
+    }
+
+    /// A drag handed to Claude (`drags_to_program`) that reaches the top row and stays there: Claude scrolls
+    /// its conversation up by itself; one started after scrolling up that reaches the bottom row scrolls it back
+    /// down. Same variables as above, but CSA_CLICK_CWD must be a folder Claude already trusts (its trust
+    /// question comes before the full-screen view, and Enter there answers "No, exit"). WAYLAND_DISPLAY is
+    /// emptied so that Claude's copy on release doesn't reach the real clipboard.
+    #[test]
+    #[ignore]
+    fn claude_drag_past_the_edges_scrolls_the_conversation() {
+        let (Ok(id), Ok(cwd)) = (std::env::var("CSA_CLICK_SESSION"), std::env::var("CSA_CLICK_CWD")) else { return };
+        let ctx = egui::Context::default();
+        let env = HashMap::from([("WAYLAND_DISPLAY".to_string(), String::new())]);
+        let t = Terminal::spawn(&ctx, "claude", &["--resume".into(), id], &cwd, env).unwrap();
+        t.term.lock().resize(Size { cols: 100, lines: 16 });
+        let _ = t.sender.send(Msg::Resize(WindowSize { num_lines: 16, num_cols: 100, cell_width: 8, cell_height: 16 }));
+        std::thread::sleep(Duration::from_secs(8));
+        assert!(find(&t, "trust this folder").is_none(), "{cwd} isn't trusted yet: open claude there once and trust it");
+        let mode = *t.term.lock().mode();
+        assert!(drags_to_program(mode), "Claude's mouse mode is not \"full\": {mode:?}\n{}", t.screen_text());
+        let drag = |rows: &[usize], hold_ms: u64| {
+            t.write(left_button_bytes(mode, Button::Press, 20, rows[0], false).unwrap());
+            for &r in &rows[1..] {
+                std::thread::sleep(Duration::from_millis(100));
+                t.write(left_button_bytes(mode, Button::Drag, 20, r, false).unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(hold_ms));
+            let held = t.screen_text();
+            t.write(left_button_bytes(mode, Button::Release, 20, *rows.last().unwrap(), false).unwrap());
+            std::thread::sleep(Duration::from_millis(800));
+            held
+        };
+        // up: from the middle to the top row, held there
+        let before = t.screen_text();
+        println!("--- before:\n{}", before.trim_end());
+        let held = drag(&[6, 3, 1], 1500);
+        println!("--- held at the top:\n{}", held.trim_end());
+        assert_ne!(before, held, "dragging to the top didn't scroll");
+        println!("--- released:\n{}", t.screen_text().trim_end());
+        // down: a fresh drag in the scrolled-up view, to the last row, held there
+        let before = t.screen_text();
+        let held = drag(&[6, 10, 16], 1500);
+        println!("--- held at the bottom:\n{}", held.trim_end());
+        assert_ne!(before, held, "dragging to the bottom didn't scroll");
     }
 }
 
@@ -927,6 +973,7 @@ impl Terminal {
             preedit: String::new(),
             scroll_acc: 0.0,
             drag_scrolled: 0.0,
+            app_drag: None,
             notice: None,
             hover_link: Vec::new(),
             focus_next: true,
@@ -945,6 +992,7 @@ impl Terminal {
         // times of the old window's clock (egui's input time starts again with each window)
         self.notice = None;
         self.drag_scrolled = 0.0;
+        self.app_drag = None;
         self.focus_next = ctx.is_some();
     }
 
@@ -1026,6 +1074,66 @@ impl Terminal {
         (Point::new(Line(row as i32 - offset as i32), Column(col)), side)
     }
 
+    /// The screen cell (1-based col, row) under `pos`, held to the grid: past the top it is row 1, past the
+    /// bottom the last row, as other terminals report a drag that left the window.
+    fn cell_at(&self, rect: Rect, pos: Pos2) -> (usize, usize) {
+        let (pt, _) = self.point_at(rect, pos, 0);
+        (pt.column.0 + 1, pt.line.0.max(0) as usize + 1)
+    }
+
+    /// Hands the left button to the program (`drags_to_program`): the press on the terminal, each move to
+    /// another cell while it is held (also outside the window: past the top as row 1, so Claude keeps
+    /// scrolling up while the selection grows), and the release wherever it happens.
+    fn forward_left_button(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, mode: TermMode, alt: bool) {
+        let events = ui.input(|i| i.events.clone());
+        let mut released = false;
+        for e in events {
+            match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
+                    if self.app_drag.is_none() && resp.hovered() =>
+                {
+                    let cell = self.cell_at(rect, pos);
+                    self.term.lock().selection = None;
+                    if let Some(b) = left_button_bytes(mode, Button::Press, cell.0, cell.1, alt) {
+                        self.write(b);
+                    }
+                    self.app_drag = Some(cell);
+                }
+                egui::Event::PointerMoved(pos) => {
+                    if let Some(last) = self.app_drag {
+                        let cell = self.cell_at(rect, pos);
+                        if cell != last {
+                            if let Some(b) = left_button_bytes(mode, Button::Drag, cell.0, cell.1, alt) {
+                                self.write(b);
+                            }
+                            self.app_drag = Some(cell);
+                        }
+                    }
+                }
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. }
+                    if self.app_drag.is_some() =>
+                {
+                    self.app_drag = None;
+                    let cell = self.cell_at(rect, pos);
+                    if let Some(b) = left_button_bytes(mode, Button::Release, cell.0, cell.1, alt) {
+                        self.write(b);
+                    }
+                    released = true;
+                }
+                _ => {}
+            }
+        }
+        // the release went elsewhere (another tab took the frame, the window lost the pointer): end the drag
+        // where it was, so the program doesn't wait for it
+        if !released
+            && !ui.input(|i| i.pointer.primary_down())
+            && let Some((col, row)) = self.app_drag.take()
+            && let Some(b) = left_button_bytes(mode, Button::Release, col, row, alt)
+        {
+            self.write(b);
+        }
+    }
+
     /// Draws the terminal into the remaining space and feeds it input while focused.
     /// `thicken`: heavier glyphs, as Ghostty's font-thicken.
     pub fn ui(&mut self, ui: &mut egui::Ui, font: &FontId, bold: &FontId, pal: &Palette, thicken: bool) -> egui::Response {
@@ -1065,14 +1173,21 @@ impl Terminal {
         });
         let focused = resp.has_focus();
 
-        // selection: drag, double-click = word, triple-click = line. Always local (Claude turns on mouse
-        // reporting, but selecting must still work without Shift). Copied as soon as the mouse is released,
-        // because Claude redraws all the time and a selection may not survive until a key press. A plain click
-        // (no drag) does go to a program that asked for mouse reports: Claude's "Jump to bottom" pill, etc.
+        // selection: drag, double-click = word, triple-click = line. Local (selecting works without Shift),
+        // except in a program on the alternate screen that asked for drag reports (`drags_to_program`: Claude's
+        // full-screen view selects, scrolls the conversation when the drag reaches the top or bottom, and copies
+        // on release by itself): there the left button goes to it, and Shift still selects here. A local
+        // selection is copied as soon as the mouse is released, because Claude redraws all the time and a
+        // selection may not survive until a key press. A plain click (no drag) does go to a program that asked
+        // for mouse reports: Claude's "Jump to bottom" pill, etc.
         let offset = self.term.lock().grid().display_offset();
         // this window's time (reset by `rebind` for the next window)
         let now = ui.input(|i| i.time);
-        if resp.triple_clicked() || resp.double_clicked() {
+        let mode = *self.term.lock().mode();
+        let mods = ui.input(|i| i.modifiers);
+        if self.app_drag.is_some() || (drags_to_program(mode) && !mods.shift && !mods.command) {
+            self.forward_left_button(ui, &resp, rect, mode, mods.alt);
+        } else if resp.triple_clicked() || resp.double_clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 let (pt, side) = self.point_at(rect, p, offset);
                 let ty = if resp.triple_clicked() { SelectionType::Lines } else { SelectionType::Semantic };
@@ -1721,16 +1836,43 @@ fn url_span(chars: &[char], i: usize) -> Option<(usize, usize)> {
 /// A left click (press and release) at 1-based `col`, `row` as the program asked to get mouse reports; None if
 /// it didn't.
 fn click_bytes(mode: TermMode, col: usize, row: usize, alt: bool) -> Option<Vec<u8>> {
+    let press = left_button_bytes(mode, Button::Press, col, row, alt)?;
+    Some([press, left_button_bytes(mode, Button::Release, col, row, alt)?].concat())
+}
+
+/// Whether the left button goes to the program instead of selecting here: it is on the alternate screen and
+/// asked for drag reports, as Claude's full-screen view does (it selects, scrolls the conversation while the
+/// drag is at the top or bottom, and copies on release by itself). A program that only asked for clicks, or
+/// one on the normal screen (Claude's inline view, a shell), gets the local selection.
+fn drags_to_program(mode: TermMode) -> bool {
+    mode.contains(TermMode::ALT_SCREEN) && mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Button {
+    Press,
+    Drag,
+    Release,
+}
+
+/// The left button pressed, moved while held, or released at 1-based `col`, `row`, as the program asked to get
+/// mouse reports (SGR, or the old encoding where a release is button 3); None if it didn't ask.
+fn left_button_bytes(mode: TermMode, ev: Button, col: usize, row: usize, alt: bool) -> Option<Vec<u8>> {
     if !mode.intersects(TermMode::MOUSE_MODE) {
         return None;
     }
-    let btn = if alt { 8u8 } else { 0 };
-    if mode.contains(TermMode::SGR_MOUSE) {
-        return Some(format!("\x1b[<{btn};{col};{row}M\x1b[<{btn};{col};{row}m").into_bytes());
+    let mut btn = if alt { 8u8 } else { 0 };
+    if ev == Button::Drag {
+        btn |= 32;
     }
-    // the old encoding: a release is button 3
-    let at = |b: u8| [0x1b, b'[', b'M', 32 + b, (32 + col.min(223)) as u8, (32 + row.min(223)) as u8];
-    Some([at(btn), at(btn | 3)].concat())
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let end = if ev == Button::Release { 'm' } else { 'M' };
+        return Some(format!("\x1b[<{btn};{col};{row}{end}").into_bytes());
+    }
+    if ev == Button::Release {
+        btn |= 3;
+    }
+    Some(vec![0x1b, b'[', b'M', 32 + btn, (32 + col.min(223)) as u8, (32 + row.min(223)) as u8])
 }
 
 fn wheel_bytes(mode: TermMode, n: i32, col: usize, row: usize) -> Option<Vec<u8>> {
@@ -1964,6 +2106,26 @@ mod tests {
         assert_eq!(click_bytes(claude, 1, 1, true).unwrap(), b"\x1b[<8;1;1M\x1b[<8;1;1m");
         assert_eq!(click_bytes(TermMode::MOUSE_REPORT_CLICK, 1, 2, false).unwrap(), b"\x1b[M !\"\x1b[M#!\"");
         assert!(click_bytes(TermMode::ALT_SCREEN | TermMode::SGR_MOUSE, 1, 1, false).is_none());
+    }
+
+    #[test]
+    fn left_button_goes_to_a_full_screen_program_that_asked_for_drags() {
+        // Claude's full-screen view (mouse "full": ?1000 ?1002 ?1003 ?1006 on the alternate screen)
+        let full = TermMode::ALT_SCREEN | TermMode::MOUSE_REPORT_CLICK | TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE;
+        assert!(drags_to_program(full));
+        // CLAUDE_CODE_DISABLE_MOUSE_CLICKS ("scroll": ?1000 ?1006), Claude's inline view, a shell: selected here
+        assert!(!drags_to_program(TermMode::ALT_SCREEN | TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE));
+        assert!(!drags_to_program(TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE));
+        assert!(!drags_to_program(TermMode::empty()));
+        assert_eq!(left_button_bytes(full, Button::Press, 12, 40, false).unwrap(), b"\x1b[<0;12;40M");
+        assert_eq!(left_button_bytes(full, Button::Drag, 13, 1, false).unwrap(), b"\x1b[<32;13;1M");
+        assert_eq!(left_button_bytes(full, Button::Release, 13, 1, false).unwrap(), b"\x1b[<0;13;1m");
+        assert_eq!(left_button_bytes(full, Button::Drag, 1, 2, true).unwrap(), b"\x1b[<40;1;2M");
+        // the old encoding: drag = 32 + button, release = button 3
+        let old = TermMode::ALT_SCREEN | TermMode::MOUSE_DRAG;
+        assert_eq!(left_button_bytes(old, Button::Drag, 1, 2, false).unwrap(), b"\x1b[M@!\"");
+        assert_eq!(left_button_bytes(old, Button::Release, 1, 2, false).unwrap(), b"\x1b[M#!\"");
+        assert!(left_button_bytes(TermMode::ALT_SCREEN, Button::Press, 1, 1, false).is_none());
     }
 
     #[test]
@@ -2216,6 +2378,74 @@ mod paint_tests {
         }
         assert!(term.term.lock().grid().display_offset() < up);
         frame(&mut term, vec![button(below, false)]);
+    }
+
+    /// In a full-screen program that asked for drag reports (Claude's full-screen view), the left button goes
+    /// to it: press, drag (past the top reported as row 1, where Claude keeps scrolling the conversation up
+    /// while its own selection grows) and release; nothing is selected here. Shift+drag still selects here.
+    #[test]
+    fn dragging_in_a_full_screen_program_goes_to_it() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, None);
+        let dir = std::env::temp_dir().join(format!("csa-drag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("input");
+        let _ = std::fs::remove_file(&out);
+        // the program: takes every byte as is and keeps it in a file
+        let script = format!("stty raw -echo; exec cat > '{}'", out.display());
+        let mut term = Terminal::spawn(&ctx, "/bin/sh", &["-c".into(), script], "/", HashMap::new()).unwrap();
+        let (font, bold) = (crate::theme::mono(13.5), crate::theme::mono_bold(13.5));
+        let pal = Palette::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0));
+        let mut time = 0.0;
+        let mut frame = |term: &mut Terminal, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            time += 0.05;
+            let events = std::iter::once(egui::Event::ModifiersChanged(modifiers)).chain(events).collect();
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                    term.ui(ui, &font, &bold, &pal, false);
+                });
+            });
+        };
+        let none = egui::Modifiers::NONE;
+        frame(&mut term, vec![], none);
+        for _ in 0..300 {
+            if out.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *term.term.lock(), b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
+        frame(&mut term, vec![], none);
+        let button = |pos: Pos2, pressed: bool, modifiers: egui::Modifiers| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+        let (start, lower, above) = (pos2(60.0, 200.0), pos2(60.0, 260.0), pos2(90.0, -30.0));
+        frame(&mut term, vec![egui::Event::PointerMoved(start), button(start, true, none)], none);
+        frame(&mut term, vec![egui::Event::PointerMoved(lower)], none);
+        frame(&mut term, vec![egui::Event::PointerMoved(above)], none);
+        frame(&mut term, vec![button(above, false, none)], none);
+        assert!(term.term.lock().selection.is_none(), "nothing selected here");
+        let ((c0, r0), (c1, r1), (c2, r2)) = (term.cell_at(screen, start), term.cell_at(screen, lower), term.cell_at(screen, above));
+        assert_eq!(r2, 1, "past the top is row 1");
+        let want = format!("\x1b[<0;{c0};{r0}M\x1b[<32;{c1};{r1}M\x1b[<32;{c2};1M\x1b[<0;{c2};1m");
+        let read = || String::from_utf8_lossy(&std::fs::read(&out).unwrap_or_default()).into_owned();
+        for _ in 0..300 {
+            if read().len() >= want.len() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(read(), want);
+        // Shift+drag: selected here, nothing sent
+        let shift = egui::Modifiers::SHIFT;
+        frame(&mut term, vec![egui::Event::PointerMoved(start), button(start, true, shift)], shift);
+        frame(&mut term, vec![egui::Event::PointerMoved(lower)], shift);
+        frame(&mut term, vec![button(lower, false, shift)], shift);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(term.term.lock().selection.is_some(), "Shift+drag selects here");
+        assert_eq!(read(), want, "and sends nothing");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
