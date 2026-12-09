@@ -45,21 +45,51 @@ pub fn send(tab: u64, title: &str, body: &str) {
             let _ = quiet("osascript").args(script).args([&title, &body]).status();
             return;
         }
-        let base = ["-a", "Claude Sessions", "-i", "utilities-terminal", "-h", "string:desktop-entry:claude-sessions"];
-        // -A waits for the notification to close and prints the action that was invoked
-        let out = quiet("notify-send").args(base).args(["-A", "default=Open", "--", &title, &body]).stdout(std::process::Stdio::piped()).output();
-        match out {
-            Ok(o) if o.status.success() => {
-                if String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "default") {
-                    clicked(tab);
-                }
-            }
+        match notify_send("notify-send", CLICK_WAIT, &title, &body) {
+            Reply::Clicked => clicked(tab),
             // a notify-send without actions (libnotify before 0.7.10): just the notification
-            _ => {
-                let _ = quiet("notify-send").args(base).args(["--", &title, &body]).status();
+            Reply::Unsupported => {
+                let _ = quiet("notify-send").args(NOTIFY_BASE).args(["--", &title, &body]).status();
             }
+            Reply::Closed | Reply::Gone => {}
         }
     });
+}
+
+/// How long a click on a notification still brings you to its tab (Linux). notify-send -A waits for the click
+/// or the close, and KDE keeps an expired notification in its history without closing it: with no deadline every
+/// notification left a notify-send waiting for good (61 after two days, ~6 MB each).
+const CLICK_WAIT: &str = "1h";
+
+const NOTIFY_BASE: [&str; 6] = ["-a", "Claude Sessions", "-i", "utilities-terminal", "-h", "string:desktop-entry:claude-sessions"];
+
+/// What became of a notification with a click action.
+#[derive(Debug, PartialEq)]
+enum Reply {
+    Clicked,
+    /// closed without a click
+    Closed,
+    /// `program` failed at once: no actions there (or no `timeout`)
+    Unsupported,
+    /// still open at the deadline, or stopped by someone else: the notification is out, nothing more to do
+    Gone,
+}
+
+/// Shows a notification with `program` (notify-send) and waits for its click, at most `wait` (`timeout`'s syntax).
+fn notify_send(program: &str, wait: &str, title: &str, body: &str) -> Reply {
+    let started = std::time::Instant::now();
+    // -A waits for the notification to close and prints the action that was invoked
+    let out = quiet("timeout").args([wait, program]).args(NOTIFY_BASE).args(["-A", "default=Open", "--", title, body]).stdout(std::process::Stdio::piped()).output();
+    match out {
+        Ok(o) if o.status.success() => {
+            if String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "default") { Reply::Clicked } else { Reply::Closed }
+        }
+        // 124: `timeout` stopped it at the deadline
+        Ok(o) if o.status.code() == Some(124) => Reply::Gone,
+        // failing only later means it was showing: a second notification would repeat it
+        _ if started.elapsed() < std::time::Duration::from_secs(10) => Reply::Unsupported,
+        _ => Reply::Gone,
+    }
 }
 
 fn quiet(program: &str) -> std::process::Command {
@@ -178,5 +208,36 @@ mod mac {
         let Some(mtm) = MainThreadMarker::new() else { return };
         let label = (n > 0).then(|| NSString::from_str(&n.to_string()));
         NSApplication::sharedApplication(mtm).dockTile().setBadgeLabel(label.as_deref());
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// a stand-in for notify-send: a shell script
+    fn fake(dir: &std::path::Path, name: &str, script: &str) -> String {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_notification_waits_for_its_click_at_most_the_deadline() {
+        let dir = std::env::temp_dir().join(format!("cs-notify-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clicked = fake(&dir, "clicked", "echo default");
+        let closed = fake(&dir, "closed", "exit 0");
+        let old = fake(&dir, "old", "echo 'Unknown option -A' >&2; exit 1");
+        let forever = fake(&dir, "forever", "exec sleep 30");
+        assert_eq!(notify_send(&clicked, "5s", "t", "b"), Reply::Clicked);
+        assert_eq!(notify_send(&closed, "5s", "t", "b"), Reply::Closed);
+        assert_eq!(notify_send(&old, "5s", "t", "b"), Reply::Unsupported);
+        let t = std::time::Instant::now();
+        assert_eq!(notify_send(&forever, "1s", "t", "b"), Reply::Gone);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

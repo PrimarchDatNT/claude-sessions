@@ -35,7 +35,9 @@ Same app, with these differences (Rust 1.85+):
 - Native traffic lights over the tree header (no title bar); "Folder" / "Show in Finder" opens Finder.
 - Notifications are the app's own (macOS asks once to allow them): a click brings you to that tab. The Dock icon
   bounces once and carries the number of tabs waiting for you. Run outside the .app (no bundle), they go through
-  `osascript` and a click doesn't reach the app.
+  `osascript` and a click doesn't reach the app. On Linux they go through `notify-send`, which waits for the click;
+  after an hour it stops waiting (KDE keeps an old notification in its history without ever closing it), so a click
+  on one older than that does nothing.
 - Hook events in ~/Library/Caches/claude-sessions/events.jsonl; claude processes found through libproc (no /proc).
 - `cs` opens sessions in a new Ghostty window (its own instance, `open -na`), or Terminal.app without Ghostty or with
   `CS_TERMINAL=terminal`.
@@ -131,7 +133,8 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   which KDE's task manager and Dash to Dock read).
 - The session list is rescanned every 3 s on a thread of its own; the `cs` index is written only when a file changed.
 - Open tabs are saved to ~/.local/state/claude-sessions/tabs.json and reopened on start.
-- Files dropped on the terminal are pasted as quoted paths; "Folder" / right-click opens the dir in `file-manager`.
+- Files dropped on the terminal are pasted as quoted paths; "Folder" / right-click opens the dir in `tre-filemanager`
+  (or the older `file-manager`) when installed, else with `xdg-open`.
 - Selecting in the terminal: drag (double-click a word, triple-click a line); it is copied when the mouse is released.
   Dragged past the top or bottom, the view scrolls through the scrollback and the selection follows, faster the
   farther the pointer is, also while it stays there.
