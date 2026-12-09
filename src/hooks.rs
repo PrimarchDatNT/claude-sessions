@@ -77,6 +77,9 @@ pub fn events_path() -> PathBuf {
 /// `claude-sessions hook`: called by Claude Code with the hook JSON on stdin.
 pub fn run_hook() {
     let Some(tab) = std::env::var(ENV_TAB).ok().and_then(|t| t.parse::<u64>().ok()) else { return };
+    if nested_claude() {
+        return;
+    }
     let mut input = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
     let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
@@ -97,6 +100,68 @@ pub fn run_hook() {
     if let (Ok(mut f), Ok(line)) = (OpenOptions::new().create(true).append(true).open(&path), serde_json::to_string(&ev)) {
         let _ = writeln!(f, "{line}");
     }
+}
+
+/// Whether the claude running this hook was started by another claude: a `claude -p` that Claude runs
+/// with its Bash tool inherits the tab's CLAUDE_SESSIONS_TAB, and its events would take the tab over
+/// (the tab then shows that short-lived session, often as "New session"). Only the tab's own claude counts.
+fn nested_claude() -> bool {
+    // SAFETY: getppid has no failure mode.
+    let mut pid = unsafe { libc::getppid() };
+    let mut claudes = 0;
+    for _ in 0..64 {
+        if pid <= 1 {
+            break;
+        }
+        let Some((parent, is_claude)) = proc_info(pid) else { break };
+        if is_claude {
+            claudes += 1;
+            if claudes == 2 {
+                return true;
+            }
+        }
+        pid = parent;
+    }
+    false
+}
+
+fn is_claude(name: &str, exe: Option<PathBuf>) -> bool {
+    // the native install runs ~/.local/share/claude/versions/<version> through a `claude` symlink
+    name == "claude"
+        || exe.is_some_and(|e| e.parent().is_some_and(|d| d.ends_with("claude/versions")) || e.file_name().is_some_and(|n| n == "claude"))
+}
+
+/// (parent pid, is it claude) of a process.
+#[cfg(target_os = "linux")]
+fn proc_info(pid: libc::pid_t) -> Option<(libc::pid_t, bool)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // "pid (comm) state ppid …": comm may hold spaces and parentheses
+    let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+    let name = &stat[open + 1..close];
+    let parent = stat[close + 1..].split_whitespace().nth(1)?.parse().ok()?;
+    Some((parent, is_claude(name, fs::read_link(format!("/proc/{pid}/exe")).ok())))
+}
+
+#[cfg(target_os = "macos")]
+fn proc_info(pid: libc::pid_t) -> Option<(libc::pid_t, bool)> {
+    // SAFETY: a zeroed proc_bsdinfo is valid; proc_pidinfo writes at most its size.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    if got != size {
+        return None;
+    }
+    let name: Vec<u8> = info.pbi_comm.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: buf holds PROC_PIDPATHINFO_MAXSIZE bytes.
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let exe = (n > 0).then(|| PathBuf::from(String::from_utf8_lossy(&buf[..n as usize]).into_owned()));
+    Some((info.pbi_ppid as libc::pid_t, is_claude(&String::from_utf8_lossy(&name), exe)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn proc_info(_pid: libc::pid_t) -> Option<(libc::pid_t, bool)> {
+    None
 }
 
 /// Reads events appended since the last call.
