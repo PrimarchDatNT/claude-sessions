@@ -52,6 +52,18 @@ impl BgTask {
     pub fn wakes_claude(&self) -> bool {
         matches!(self.kind.as_str(), "subagent" | "workflow")
     }
+
+    /// Claude Code's watch on a claude.ai artifact the session published ("live updates for artifact URL
+    /// (armed by a publish)"): it only waits for comments or edits on that page and runs nothing here, and
+    /// Claude's own task list leaves it out. One per published page, re-armed on every resume: they pile up.
+    pub fn is_artifact_watch(&self) -> bool {
+        self.kind == "monitor" && self.what.starts_with("live updates for artifact ")
+    }
+}
+
+/// The background work a tab shows and asks about: everything but artifact watches.
+pub fn work(tasks: &[BgTask]) -> Vec<BgTask> {
+    tasks.iter().filter(|t| !t.is_artifact_watch()).cloned().collect()
 }
 
 /// `background_tasks` of a Stop hook's input
@@ -279,6 +291,18 @@ mod bg_tests {
         assert_eq!(bg.iter().map(|t| (t.kind.as_str(), t.what.as_str())).collect::<Vec<_>>(), [("shell", "npm run dev"), ("subagent", "Review the diff"), ("workflow", "review-changes")]);
         assert_eq!(bg.iter().map(BgTask::wakes_claude).collect::<Vec<_>>(), [false, true, true]);
         assert!(bg_tasks(&serde_json::json!({"hook_event_name": "Stop"})).is_empty());
+    }
+
+    #[test]
+    fn artifact_watches_are_not_background_work() {
+        let v = serde_json::json!({"hook_event_name": "Stop", "background_tasks": [
+            {"type": "monitor", "description": "live updates for artifact https://claude.ai/artifact/QpoaDANsWdBTrPEY2kV8uo (re-armed on session resume)"},
+            {"type": "monitor", "description": "live updates for artifact https://claude.ai/artifact/2Uq85YQDNLWh3pV6F5aDBT (armed by a publish)"},
+            {"type": "monitor", "description": "errors in deploy.log"},
+            {"type": "shell", "command": "echo live updates for artifact x"}]});
+        let bg = bg_tasks(&v);
+        assert_eq!(bg.iter().map(BgTask::is_artifact_watch).collect::<Vec<_>>(), [true, true, false, false]);
+        assert_eq!(work(&bg).iter().map(|t| t.what.as_str()).collect::<Vec<_>>(), ["errors in deploy.log", "echo live updates for artifact x"]);
     }
 }
 
