@@ -35,7 +35,9 @@ Same app, with these differences (Rust 1.85+):
 - Native traffic lights over the tree header (no title bar); "Folder" / "Show in Finder" opens Finder.
 - Notifications are the app's own (macOS asks once to allow them): a click brings you to that tab. The Dock icon
   bounces once and carries the number of tabs waiting for you. Run outside the .app (no bundle), they go through
-  `osascript` and a click doesn't reach the app.
+  `osascript` and a click doesn't reach the app. On Linux they go through `notify-send`, which waits for the click;
+  after an hour it stops waiting (KDE keeps an old notification in its history without ever closing it), so a click
+  on one older than that does nothing.
 - Hook events in ~/Library/Caches/claude-sessions/events.jsonl; claude processes found through libproc (no /proc).
 - `cs` opens sessions in a new Ghostty window (its own instance, `open -na`), or Terminal.app without Ghostty or with
   `CS_TERMINAL=terminal`.
