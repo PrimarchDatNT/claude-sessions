@@ -55,7 +55,9 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   Background work after a turn, from the Stop hook's `background_tasks`: Claude waiting for its own subagents or
   workflows (or a scheduled wakeup) is a blue "Background · N" (no notification: it carries on by itself); jobs that
   outlive the turn, like a dev server or a training run (shells, monitors), add a blue "1 job" chip to "Waiting", and
-  the notification says what still runs. A turn no prompt started (a task finished, a wakeup fired) shows as
+  the notification says what still runs. Claude Code's watches on the claude.ai artifacts a session published
+  ("live updates for artifact …", one per page, re-armed on every resume) don't count: they run nothing here and
+  only wait for comments on the page, and Claude's own task list leaves them out too. A turn no prompt started (a task finished, a wakeup fired) shows as
   Running from Claude Code's own busy status (~/.claude/sessions/<pid>.json). Hover a tab for its background list;
   the selected tab's details show it too. and RECENT (every other session,
   from the `cs` index; ● = open in a claude outside the app). Flutter-style connector lines. The selected tab shows its

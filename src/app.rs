@@ -751,7 +751,8 @@ impl App {
             claude_seen: kept.claude_seen,
             opened: term::clock(),
             loaded: true,
-            bg: kept.bg,
+            // kept by an app from before artifact watches were left out
+            bg: crate::hooks::work(&kept.bg),
             crons: kept.crons,
             stopped_ms: kept.stopped_ms,
         });
@@ -868,7 +869,7 @@ impl App {
                         t.notified = false;
                     }
                     "Stop" => {
-                        t.bg = ev.bg.clone();
+                        t.bg = crate::hooks::work(&ev.bg);
                         t.crons = ev.crons;
                         t.stopped_ms = ev.ms;
                         let jobs = t.jobs();
