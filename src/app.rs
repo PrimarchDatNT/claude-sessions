@@ -145,6 +145,13 @@ struct Whose {
     this_app: bool,
 }
 
+/// The session log dialog's content (Act::Log)
+struct LogView {
+    title: String,
+    rows: Vec<cs::log::Row>,
+    err: Option<String>,
+}
+
 struct IconPick {
     key: String,
     title: String,
@@ -214,6 +221,8 @@ enum Act {
     Select(usize),
     Close(usize),
     Compact(usize),
+    /// the tab's session log: what was asked and Claude's replies, read from the transcript
+    Log(usize),
     OpenDir(String),
     NewDlg(Option<String>),
     ToggleTree,
@@ -271,6 +280,7 @@ pub struct App {
     ui: UiState,
     icons: crate::icons::Icons,
     icon_pick: Option<IconPick>,
+    log_view: Option<LogView>,
     last_icon_check: f64,
     last_launch_check: f64,
     clock: std::time::Instant,
@@ -452,6 +462,7 @@ impl App {
             term_thicken: konsole.as_ref().is_some_and(|k| k.thicken),
             icons: crate::icons::Icons::new(!demo),
             icon_pick: None,
+            log_view: None,
             last_icon_check: 0.0,
             last_launch_check: 0.0,
             clock: std::time::Instant::now(),
@@ -491,6 +502,10 @@ impl App {
         }
         if demo {
             app.demo_tabs(&cc.egui_ctx);
+            // screenshots of the session log: CSA_LOG=1 (the first demo tab's real session file, read only)
+            if std::env::var_os("CSA_LOG").is_some() && !app.tabs.is_empty() {
+                app.open_log(0);
+            }
             if let (Ok(q), Some(t)) = (std::env::var("CSA_PICK"), app.tabs.first()) {
                 let title = app.tab_title(t);
                 app.icon_pick = Some(IconPick { key: "demo".into(), title, cwd: t.cwd.clone(), query: q });
@@ -982,6 +997,7 @@ impl App {
                     }
                 }
                 Act::Close(i) => self.request_close(i),
+                Act::Log(i) => self.open_log(i),
                 Act::Compact(i) => {
                     if let Some(t) = self.tabs.get_mut(i) {
                         t.term.paste("/compact");
@@ -1955,6 +1971,10 @@ impl App {
                             if ui.add(b("/compact")).on_hover_text("Send /compact to Claude in this tab").clicked() {
                                 acts.push(Act::Compact(i));
                             }
+                            let log_tip = "What you asked and the first line of Claude's last reply to each, read from the session file (no tokens)";
+                            if ui.add_enabled(info.is_some(), b("Log")).on_hover_text(log_tip).clicked() {
+                                acts.push(Act::Log(i));
+                            }
                             if ui.add(b("New session")).on_hover_text("New Claude session in the same folder").clicked() {
                                 acts.push(Act::Open(cwd.to_string(), None));
                             }
@@ -2201,6 +2221,91 @@ impl App {
         }
         if !done {
             self.icon_pick = Some(pick);
+        }
+    }
+
+    /// Reads the tab's session file into the log dialog (about 70 ms for a 50 MB transcript, so on the spot).
+    fn open_log(&mut self, i: usize) {
+        let Some(t) = self.tabs.get(i) else { return };
+        let title = self.tab_title(t);
+        let Some(path) = self.info(&t.session).map(|s| s.path.clone()) else { return };
+        let (rows, err) = match cs::log::read(std::path::Path::new(&path)) {
+            Ok(rows) => (rows, None),
+            Err(e) => (Vec::new(), Some(format!("can't read {}: {e}", cs::tilde(&path)))),
+        };
+        self.log_view = Some(LogView { title, rows, err });
+    }
+
+    /// The session log: one two-line row per request (its number and time, what was asked, then the first line
+    /// of Claude's last reply), plus the messages typed mid-turn (+) and the `! commands` run (!). Opens at the
+    /// latest; Esc, a click outside or Close shuts it.
+    fn log_dialog(&mut self, ctx: &egui::Context) {
+        let Some(view) = self.log_view.as_ref() else { return };
+        let pal = self.pal;
+        let mut done = false;
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 120.0).clamp(420.0, 1100.0);
+        let height = (screen.height() - 200.0).max(240.0);
+        let resp = egui::Modal::new(egui::Id::unique("session-log")).show(ctx, |ui| {
+            ui.set_width(width);
+            let asks = view.rows.iter().filter(|r| r.kind == cs::log::Kind::Ask).count();
+            ui.label(egui::RichText::new(&view.title).size(15.0).color(pal.fg_strong));
+            ui.label(egui::RichText::new(format!("{asks} requests · newest at the bottom")).size(12.0).color(pal.fg_muted));
+            if let Some(err) = &view.err {
+                ui.label(egui::RichText::new(err).color(pal.danger));
+            }
+            ui.add_space(6.0);
+            let row_h = 36.0;
+            egui::ScrollArea::vertical().max_height(height).stick_to_bottom(true).auto_shrink([false, true]).show_rows(ui, row_h, view.rows.len(), |ui, range| {
+                for i in range {
+                    let r = &view.rows[i];
+                    let when = cs::local(&Some(r.ts.clone()));
+                    // the time alone, with its date when the day changed since the row above
+                    let day = |j: usize| cs::local(&Some(view.rows[j].ts.clone())).split(' ').next().map(String::from);
+                    let shown = if i > 0 && day(i - 1) == when.split(' ').next().map(String::from) { when.split(' ').nth(1).unwrap_or("").to_string() } else { when };
+                    let (mark, col) = match r.kind {
+                        cs::log::Kind::Ask => (format!("#{}", r.n), pal.fg_strong),
+                        cs::log::Kind::MidTurn => ("+".into(), pal.accent),
+                        cs::log::Kind::Bang => ("!".into(), pal.accent),
+                    };
+                    let mark = if r.interrupted { format!("{mark} ⏸") } else { mark };
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), row_h), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                        // every row exactly row_h tall: show_rows places the rows by that height
+                        ui.set_min_height(row_h);
+                        ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+                        ui.allocate_ui_with_layout(vec2(92.0, row_h), egui::Layout::top_down(egui::Align::Max), |ui| {
+                            ui.set_width(92.0);
+                            ui.label(egui::RichText::new(mark).size(12.5).color(col));
+                            ui.label(egui::RichText::new(shown).size(11.0).color(pal.fg_dim));
+                        });
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let text = if r.kind == cs::log::Kind::Bang { format!("! {}", r.text) } else { r.text.clone() };
+                            ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(if r.kind == cs::log::Kind::Ask { pal.fg_strong } else { pal.fg })).truncate());
+                            if let Some(reply) = &r.reply {
+                                ui.add(egui::Label::new(egui::RichText::new(format!("→ {reply}")).size(12.0).color(pal.fg_muted)).truncate());
+                            }
+                        });
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Hover a row for its full text").size(11.5).color(pal.fg_dim));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        done = true;
+                    }
+                });
+            });
+        });
+        // should_close covers Esc and a click outside
+        if resp.should_close() || done {
+            self.log_view = None;
+            // the click on Log took the keyboard from the terminal: give it back
+            if let Some(t) = self.sel.and_then(|i| self.tabs.get_mut(i)) {
+                t.term.focus_next = true;
+            }
         }
     }
 
@@ -2770,6 +2875,7 @@ impl App {
         });
         self.new_dialog(&ctx, &mut acts);
         self.icon_picker(&ctx);
+        self.log_dialog(&ctx);
         self.confirm_dialogs(&ctx);
         if let Some((msg, t)) = &self.toast {
             if now - t < 4.0 {

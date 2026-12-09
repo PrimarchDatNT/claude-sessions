@@ -13,6 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub mod folders;
+pub mod log;
 
 pub const CACHE_VERSION: u32 = 1;
 

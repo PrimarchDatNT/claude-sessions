@@ -5,6 +5,7 @@
 //!   claude-sessions install-hooks   registers that hook in ~/.claude/settings.json (idempotent, keeps others)
 //! Screenshots: CSA_SCREENSHOT=out.png [CSA_SIZE=1440x900] claude-sessions (demo tabs, closes itself).
 //!   CSA_NEW="~/Pro" [CSA_NEW_SEL=1]: with the New session dialog open, that typed in its field (and that row picked).
+//!   CSA_LOG=1: with the first demo tab's session log open (its real session file, only read).
 
 mod app;
 mod hooks;
