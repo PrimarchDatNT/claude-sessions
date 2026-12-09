@@ -1724,12 +1724,21 @@ fn openable(url: &str) -> bool {
 
 fn open_url(url: &str) {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let _ = std::process::Command::new(opener)
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    let mut cmd = std::process::Command::new(opener);
+    cmd.arg(url);
+    launch(cmd);
+}
+
+/// Starts an opener (xdg-open, open, a file manager) and lets it go: a thread waits for its end, so it doesn't
+/// stay behind as a zombie until the app exits (14 xdg-open of opened links did). Its pid, for the test.
+pub fn launch(mut cmd: std::process::Command) -> Option<u32> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Some(pid)
 }
 
 fn right_trunc_chars(s: &str, n: usize) -> String {
@@ -2469,5 +2478,19 @@ mod paint_tests {
             let s = if i == 0 { screen(cols) } else { String::new() };
             s + &format!("\x1b[3{}m⏺\x1b[0m dòng {i}: Tiếng Việt có dấu, lorem ipsum dolor sit amet \x1b[1mconsectetur\x1b[0m adipiscing ⎿ elit\r\n", i % 7 + 1)
         });
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    #[test]
+    fn a_launched_opener_is_reaped_when_it_ends() {
+        let pid = super::launch(std::process::Command::new("true")).expect("spawn true");
+        let gone = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            !std::path::Path::new(&format!("/proc/{pid}")).exists()
+        });
+        // a zombie keeps its /proc entry until its parent waits for it
+        assert!(gone, "pid {pid} still in /proc: not waited for");
     }
 }

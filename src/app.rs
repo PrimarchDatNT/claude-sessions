@@ -1007,9 +1007,11 @@ impl App {
                     }
                 }
                 Act::OpenDir(d) => {
-                    // the file manager this was written with (~/Desktop/DE/file-manager) when installed, else the desktop's
-                    let fm = if MAC { "open" } else if in_path("file-manager") { "file-manager" } else { "xdg-open" };
-                    let _ = std::process::Command::new(fm).arg(&d).spawn();
+                    // the user's own file manager (tre-filemanager, called file-manager before) when installed, else the desktop's
+                    let fm = if MAC { "open" } else { ["tre-filemanager", "file-manager"].into_iter().find(|f| in_path(f)).unwrap_or("xdg-open") };
+                    let mut cmd = std::process::Command::new(fm);
+                    cmd.arg(&d);
+                    term::launch(cmd);
                 }
                 Act::PickIcon(key, title, cwd) => self.icon_pick = Some(IconPick { key, title, cwd, query: String::new() }),
                 Act::Unpin(key) => self.icons.pin(&key, None),
@@ -2204,7 +2206,12 @@ impl App {
                 }
                 if ui.button("Edit icons.toml rules").clicked() {
                     let path = crate::icons::Icons::config_path();
-                    let _ = if MAC { std::process::Command::new("open").arg("-t").arg(path).spawn() } else { std::process::Command::new("xdg-open").arg(path).spawn() };
+                    let mut cmd = std::process::Command::new(if MAC { "open" } else { "xdg-open" });
+                    if MAC {
+                        cmd.arg("-t");
+                    }
+                    cmd.arg(path);
+                    term::launch(cmd);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Close").clicked() {

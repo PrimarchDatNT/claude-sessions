@@ -133,7 +133,8 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   which KDE's task manager and Dash to Dock read).
 - The session list is rescanned every 3 s on a thread of its own; the `cs` index is written only when a file changed.
 - Open tabs are saved to ~/.local/state/claude-sessions/tabs.json and reopened on start.
-- Files dropped on the terminal are pasted as quoted paths; "Folder" / right-click opens the dir in `file-manager`.
+- Files dropped on the terminal are pasted as quoted paths; "Folder" / right-click opens the dir in `tre-filemanager`
+  (or the older `file-manager`) when installed, else with `xdg-open`.
 - Selecting in the terminal: drag (double-click a word, triple-click a line); it is copied when the mouse is released.
   Dragged past the top or bottom, the view scrolls through the scrollback and the selection follows, faster the
   farther the pointer is, also while it stays there.
