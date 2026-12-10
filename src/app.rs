@@ -145,15 +145,13 @@ struct Whose {
     this_app: bool,
 }
 
-/// The session log windows (Act::Log), shared by the main window and the two windows' own drawing. They are egui
-/// deferred viewports: drawn on their own, only when they need it and never while hidden, not inside every frame of
-/// the main window (which redraws all the time while Claude writes).
-type SharedLog = std::sync::Arc<std::sync::Mutex<LogView>>;
-
+/// The session log (Act::Log), drawn in place of its tab's terminal (App::draw): Close, Esc or a click on a tab (that
+/// one too) brings the terminal back. "View more" shows a row whole in a popup over it (log_detail). The app opens no
+/// window of its own besides the main one: TRE shows one window of a desk at a time, and the main one hidden stood
+/// still (and the whole app with it).
 struct LogView {
-    /// the tab it was opened from: a /clear there moves the window to the tab's new session
+    /// the tab it was opened from: a /clear there moves the log to the tab's new session
     tab: u64,
-    title: String,
     sid: String,
     path: String,
     /// the newest copy from its reader (read_log), and whether one came yet
@@ -163,21 +161,16 @@ struct LogView {
     reader: LogReader,
     /// scroll to the newest row on the next frame (egui keeps a scroll area's position from the last open)
     to_end: bool,
-    /// the row shown whole in the detail window ("View more"), and that window to scroll back to its top
+    /// the row shown whole in the popup ("View more"), and the popup to scroll back to its top
     detail: Option<usize>,
     detail_top: bool,
-    /// its tab's state (None: the tab is gone), from the main window: whether the current request still runs
-    state: Option<State>,
-    pal: Palette,
-    /// Esc, Close or the window's close: the main window drops it
-    closed: bool,
-    /// screenshots (CSA_LOG_OPEN): the last row in the detail window once read
+    /// screenshots (CSA_LOG_OPEN): the last row in the popup once read
     demo_detail: bool,
 }
 
 impl LogView {
     /// Takes the newest copy its reader left.
-    fn poll(&mut self, ctx: &egui::Context) {
+    fn poll(&mut self) {
         let Some((log, err)) = self.reader.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             if self.reader.thread.is_finished() && self.err.is_none() {
                 self.err = Some(format!("reading {} failed", cs::tilde(&self.path)));
@@ -190,21 +183,11 @@ impl LogView {
         (self.log, self.err, self.loaded) = (log, err, true);
         if first && self.demo_detail {
             self.detail = self.log.rows.len().checked_sub(1);
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         if reset {
             self.detail = None;
             self.to_end = true;
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
-        // the detail window may show the request being answered
-        ctx.request_repaint_of(log_viewport(true));
-    }
-
-    /// The main window drops it on its next frame, and the windows with it.
-    fn close(&mut self, ctx: &egui::Context) {
-        self.closed = true;
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
 
@@ -215,11 +198,10 @@ fn drop_idle_preedits(events: &mut Vec<egui::Event>, composing: bool) {
     }
 }
 
-/// The log windows' reader: a thread of its own owns the Log, reads what Claude appends once a second, and leaves a
-/// copy in `slot` after each change. The first read of a big transcript takes a second or more when the disk cache is
-/// cold (70 ms for 50 MB warm). It copies only into an empty slot: a hidden window takes none, and the newest state
-/// goes in once it took the last. It runs until `stop` gets a message or is dropped. Dropping the view isn't enough:
-/// the thread holds the egui Context, whose deferred windows hold the view, so App::drop_log_view sends it.
+/// The log's reader: a thread of its own owns the Log, reads what Claude appends once a second, and leaves a copy in
+/// `slot` after each change. The first read of a big transcript takes a second or more when the disk cache is cold
+/// (70 ms for 50 MB warm). It copies only into an empty slot: the log takes one only while drawn, and the newest state
+/// goes in once it took the last. It runs until `stop` gets a message (App::drop_log_view) or is dropped.
 struct LogReader {
     slot: std::sync::Arc<std::sync::Mutex<Option<(cs::log::Log, Option<String>)>>>,
     stop: std::sync::mpsc::Sender<()>,
@@ -238,12 +220,18 @@ fn read_log(path: String, ctx: egui::Context) -> LogReader {
                 Err(e) => (false, Some(format!("can't read {}: {e}", cs::tilde(&path)))),
             };
             unsent |= new || err != last_err;
-            let mut s = out.lock().unwrap_or_else(|e| e.into_inner());
-            if unsent && s.is_none() {
-                *s = Some((log.clone(), err.clone()));
+            // locked for the copy alone, never through the wait below: the log takes the slot every frame
+            let sent = unsent && {
+                let mut s = out.lock().unwrap_or_else(|e| e.into_inner());
+                let empty = s.is_none();
+                if empty {
+                    *s = Some((log.clone(), err.clone()));
+                }
+                empty
+            };
+            if sent {
                 unsent = false;
-                drop(s);
-                ctx.request_repaint_of(log_viewport(false));
+                ctx.request_repaint();
             }
             last_err = err;
             if !matches!(stopped.recv_timeout(std::time::Duration::from_secs(1)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
@@ -254,16 +242,8 @@ fn read_log(path: String, ctx: egui::Context) -> LogReader {
     LogReader { slot, stop, thread }
 }
 
-fn log_lock(s: &SharedLog) -> std::sync::MutexGuard<'_, LogView> {
-    s.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn log_viewport(detail: bool) -> egui::ViewportId {
-    egui::ViewportId::from_hash_of(if detail { "session-log-detail" } else { "session-log" })
-}
-
 /// a log row's height: two lines (the request, the reply's first line). Every row is as tall, so only the rows on
-/// screen are laid out: the window costs the same with 20 requests or 2000.
+/// screen are laid out: the log costs the same with 20 requests or 2000.
 const LOG_ROW_H: f32 = 40.0;
 
 struct IconPick {
@@ -394,7 +374,9 @@ pub struct App {
     ui: UiState,
     icons: crate::icons::Icons,
     icon_pick: Option<IconPick>,
-    log_view: Option<SharedLog>,
+    log_view: Option<LogView>,
+    /// nothing held Esc when the last frame ended: an Esc now closes the log (log_list)
+    esc_free: bool,
     last_icon_check: f64,
     last_launch_check: f64,
     clock: std::time::Instant,
@@ -577,6 +559,7 @@ impl App {
             icons: crate::icons::Icons::new(!demo),
             icon_pick: None,
             log_view: None,
+            esc_free: true,
             last_icon_check: 0.0,
             last_launch_check: 0.0,
             clock: std::time::Instant::now(),
@@ -616,11 +599,12 @@ impl App {
         }
         if demo {
             app.demo_tabs(&cc.egui_ctx);
-            // screenshots of the session log: CSA_LOG=1 (the first demo tab's real session file, read only), drawn
-            // inside the main window so the screenshot has it; CSA_LOG_OPEN=1 shows its last row in the detail window
+            // screenshots of the session log: CSA_LOG=1 (the first demo tab's real session file, read only);
+            // CSA_LOG_OPEN=1 shows its last row in the View more popup
             if std::env::var_os("CSA_LOG").is_some() && !app.tabs.is_empty() {
-                cc.egui_ctx.set_embed_viewports(true);
-                app.open_log(0, &cc.egui_ctx);
+                let i = app.sel.unwrap_or(0);
+                app.sel = Some(i);
+                app.open_log(i, &cc.egui_ctx);
             }
             if let (Ok(q), Some(t)) = (std::env::var("CSA_PICK"), app.tabs.first()) {
                 let title = app.tab_title(t);
@@ -763,6 +747,7 @@ impl App {
         if let Some(id) = &resume {
             if let Some(i) = self.tabs.iter().position(|t| t.session.as_deref() == Some(id)) {
                 self.sel = Some(i);
+                self.drop_log_view();
                 return;
             }
         }
@@ -970,7 +955,7 @@ impl App {
                 continue;
             }
             let Some(i) = self.tabs.iter().position(|t| t.id == ev.tab) else { continue };
-            let visible = focused && self.sel == Some(i);
+            let visible = focused && self.sel == Some(i) && !self.log_covers(i);
             let mut alert = None;
             {
                 let t = &mut self.tabs[i];
@@ -1042,7 +1027,7 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         // read the terminal before entering egui's input lock: never lock a terminal inside an egui closure
-        let plain_shell = self.sel.filter(|&s| !self.tabs[s].term.alt_screen());
+        let plain_shell = self.sel.filter(|&s| !self.tabs[s].term.alt_screen() && !self.log_covers(s));
         let mut scroll = None;
         ctx.input_mut(|i| {
             if hit(i, Key::T) {
@@ -1111,13 +1096,15 @@ impl App {
                     if i < self.tabs.len() {
                         self.sel = Some(i);
                         self.tabs[i].term.focus_next = true;
+                        // its terminal, also when it is the tab whose log was shown
+                        self.drop_log_view();
                     }
                 }
                 Act::Close(i) => self.request_close(i),
                 Act::Log(i) => {
                     self.open_log(i, ctx);
-                    // the click on Log took the keyboard from the terminal; the log has windows of its own
-                    self.refocus_terminal();
+                    // the terminal under the log isn't drawn: nothing holds the keyboard, and Esc is the log's
+                    ctx.memory_mut(|m| m.stop_text_input());
                 }
                 Act::Compact(i) => {
                     if let Some(t) = self.tabs.get_mut(i) {
@@ -1231,7 +1218,7 @@ fn log_dot(ui: &mut egui::Ui, rect: Rect, c: Color32, filled: bool) {
     }
 }
 
-/// One row of the log window, LOG_ROW_H tall: mark and time, status dot, the request, under it the first line of
+/// One row of the log, LOG_ROW_H tall: mark and time, status dot, the request, under it the first line of
 /// the reply. Returns true when its View more was clicked.
 fn log_row(ui: &mut egui::Ui, r: &cs::log::Row, status: Option<(Color32, &str, bool)>, today: chrono::NaiveDate, pal: &Palette) -> bool {
     let mut more_clicked = false;
@@ -1282,90 +1269,79 @@ fn log_frame(pal: &Palette) -> egui::Frame {
     egui::Frame::new().fill(pal.bg_main).inner_margin(egui::Margin { left: 14, right: 14, top: 12, bottom: 10 })
 }
 
-fn log_closing(ui: &egui::Ui) -> bool {
-    ui.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
-}
-
-/// The log window: every request with its mark, time and status dot, under it the first line of Claude's last
-/// reply; the messages typed mid-turn (+) and the `! commands` run (!). Follows the file (polls once a second);
-/// opens at the latest. "View more" shows a row whole in the detail window.
-fn log_list(ui: &mut egui::Ui, shared: &SharedLog) {
-    let ctx = ui.ctx().clone();
-    let mut guard = log_lock(shared);
-    let v = &mut *guard;
-    // its reader and the main window ask for a frame when something changed
-    v.poll(&ctx);
-    if log_closing(ui) {
-        v.close(&ctx);
-    }
-    let pal = v.pal;
+/// The log, in place of its tab's terminal (`title`, `state`: that tab's): every request with its mark, time and
+/// status dot, under it the first line of Claude's last reply; the messages typed mid-turn (+) and the `! commands`
+/// run (!). Follows the file (polls once a second); opens at the latest. "View more" shows a row whole in a popup.
+/// Returns true when it closes: Close, or Esc while its View more popup is closed and nothing else held Esc
+/// (`esc_free`: a focused field, a menu, a dialog, as the last frame ended).
+fn log_list(ui: &mut egui::Ui, v: &mut LogView, title: &str, state: Option<State>, pal: &Palette, esc_free: bool) -> bool {
+    v.poll();
+    let mut close = esc_free && v.detail.is_none() && ui.input(|i| i.key_pressed(Key::Escape));
     let current = v.log.current();
+    let n = v.log.requests();
+    let sub = if !v.loaded { "Reading the session file…".to_string() } else { format!("{n} request{} · newest at the bottom", if n == 1 { "" } else { "s" }) };
+    ui.label(egui::RichText::new(format!("Log · {title}")).size(15.0).color(pal.fg_strong));
+    ui.label(egui::RichText::new(sub).size(12.0).color(pal.fg_muted));
+    if let Some(err) = &v.err {
+        ui.label(egui::RichText::new(err).color(pal.danger));
+    }
+    ui.add_space(6.0);
+    let gap = 8.0;
+    ui.spacing_mut().item_spacing.y = gap;
+    let mut area = egui::ScrollArea::vertical().max_height(ui.available_height() - 34.0).stick_to_bottom(true).auto_shrink([false, false]);
+    if v.to_end && v.loaded && !v.log.rows.is_empty() {
+        area = area.vertical_scroll_offset(v.log.rows.len() as f32 * (LOG_ROW_H + gap));
+        v.to_end = false;
+    }
+    let today = chrono::Local::now().date_naive();
     let mut clicked = None;
-    egui::CentralPanel::default().frame(log_frame(&pal)).show(ui, |ui| {
-        let n = v.log.requests();
-        let sub = if !v.loaded { "Reading the session file…".to_string() } else { format!("{n} request{} · newest at the bottom", if n == 1 { "" } else { "s" }) };
-        ui.label(egui::RichText::new(&v.title).size(15.0).color(pal.fg_strong));
-        ui.label(egui::RichText::new(sub).size(12.0).color(pal.fg_muted));
-        if let Some(err) = &v.err {
-            ui.label(egui::RichText::new(err).color(pal.danger));
-        }
-        ui.add_space(6.0);
-        let gap = 8.0;
-        ui.spacing_mut().item_spacing.y = gap;
-        let mut area = egui::ScrollArea::vertical().max_height(ui.available_height() - 34.0).stick_to_bottom(true).auto_shrink([false, false]);
-        if v.to_end && v.loaded && !v.log.rows.is_empty() {
-            area = area.vertical_scroll_offset(v.log.rows.len() as f32 * (LOG_ROW_H + gap));
-            v.to_end = false;
-        }
-        let today = chrono::Local::now().date_naive();
-        area.show_rows(ui, LOG_ROW_H, v.log.rows.len(), |ui, range| {
-            for i in range {
-                let r = &v.log.rows[i];
-                if log_row(ui, r, log_status(r, Some(i) == current, v.state, &pal), today, &pal) {
-                    clicked = Some(i);
-                }
+    area.show_rows(ui, LOG_ROW_H, v.log.rows.len(), |ui, range| {
+        for i in range {
+            let r = &v.log.rows[i];
+            if log_row(ui, r, log_status(r, Some(i) == current, state, pal), today, pal) {
+                clicked = Some(i);
             }
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for (c, what, filled) in [(pal.run, "running", true), (pal.bg_work, "agents working", true), (pal.fg_muted, "answered", true), (pal.danger, "interrupted", true), (pal.fg_muted, "no reply", false)] {
-                let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                log_dot(ui, r, c, filled);
-                ui.label(egui::RichText::new(what).size(11.5).color(pal.fg_dim));
-                ui.add_space(4.0);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Close").clicked() {
-                    v.close(&ctx);
-                }
-            });
+        }
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (c, what, filled) in [(pal.run, "running", true), (pal.bg_work, "agents working", true), (pal.fg_muted, "answered", true), (pal.danger, "interrupted", true), (pal.fg_muted, "no reply", false)] {
+            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+            log_dot(ui, r, c, filled);
+            ui.label(egui::RichText::new(what).size(11.5).color(pal.fg_dim));
+            ui.add_space(4.0);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            close |= ui.button("Close").on_hover_text("Back to the terminal (Esc)").clicked();
         });
     });
     if let Some(i) = clicked {
         (v.detail, v.detail_top) = (Some(i), true);
-        // the main window opens the detail window; one already open shows the new row, in front
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
-        ctx.request_repaint_of(log_viewport(true));
-        ctx.send_viewport_cmd_to(log_viewport(true), egui::ViewportCommand::Focus);
     }
+    close
 }
 
-/// The detail window: one row whole, the request and Claude's last reply to it, selectable.
-fn log_detail(ui: &mut egui::Ui, shared: &SharedLog) {
-    let ctx = ui.ctx().clone();
-    let mut guard = log_lock(shared);
-    let v = &mut *guard;
-    let mut close = log_closing(ui);
-    let pal = v.pal;
+/// "View more": one row whole, the request and Claude's last reply to it, selectable, in a popup over the log.
+/// Esc, Close or a click beside it closes it.
+fn log_detail(ctx: &egui::Context, v: &mut LogView, title: &str, pal: &Palette) {
+    let top = std::mem::take(&mut v.detail_top);
     let Some(r) = v.detail.and_then(|i| v.log.rows.get(i)) else { return };
-    egui::CentralPanel::default().frame(log_frame(&pal)).show(ui, |ui| {
-        ui.label(egui::RichText::new(format!("{}  {}", log_mark(r, &pal).0, cs::local(&Some(r.ts.clone())))).size(12.0).color(pal.fg_muted));
-        ui.add_space(4.0);
-        let mut area = egui::ScrollArea::vertical().max_height(ui.available_height() - 34.0).auto_shrink([false, false]);
-        if v.detail_top {
+    let screen = ctx.content_rect();
+    let (w, h) = ((screen.width() - 120.0).clamp(320.0, 820.0), (screen.height() - 140.0).clamp(220.0, 700.0));
+    let mut close = false;
+    let resp = egui::Modal::new(egui::Id::unique("log-detail")).show(ctx, |ui| {
+        ui.set_width(w);
+        ui.horizontal(|ui| {
+            let (mark, col) = log_mark(r, pal);
+            ui.label(egui::RichText::new(mark).size(14.0).color(col));
+            ui.label(egui::RichText::new(cs::local(&Some(r.ts.clone()))).size(12.0).color(pal.fg_muted));
+            ui.label(egui::RichText::new(title).size(12.0).color(pal.fg_dim));
+        });
+        ui.add_space(6.0);
+        let mut area = egui::ScrollArea::vertical().max_height(h - 80.0).auto_shrink([false, true]);
+        if top {
             area = area.vertical_scroll_offset(0.0);
-            v.detail_top = false;
         }
         area.show(ui, |ui| {
             let text = egui::RichText::new(&r.text).size(13.5).color(pal.fg_strong);
@@ -1378,14 +1354,13 @@ fn log_detail(ui: &mut egui::Ui, shared: &SharedLog) {
                 });
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close |= ui.button("Close").clicked();
+            close = ui.button("Close").clicked();
         });
     });
-    if close {
+    if close || resp.should_close() {
         v.detail = None;
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
 
@@ -2287,7 +2262,7 @@ impl App {
                             if ui.add(b("/compact")).on_hover_text("Send /compact to Claude in this tab").clicked() {
                                 acts.push(Act::Compact(i));
                             }
-                            let log_tip = "This session's requests and Claude's replies, in a window that follows the session (read from its file: no tokens)";
+                            let log_tip = "This session's requests and Claude's replies, in place of the terminal, following the session (read from its file: no tokens)";
                             let log = ui.add_enabled(info.is_some(), b("Log")).on_hover_text(log_tip).on_disabled_hover_text("No session file yet: Claude writes it with the first prompt");
                             if log.clicked() {
                                 acts.push(Act::Log(i));
@@ -2546,69 +2521,40 @@ impl App {
         }
     }
 
-    /// Opens (or points) the log windows at the tab's session; already showing it, brings them to the front.
+    /// Shows the tab's session log in place of its terminal; already showing it, nothing changes.
     fn open_log(&mut self, i: usize, ctx: &egui::Context) {
         let Some(t) = self.tabs.get(i) else { return };
-        let (title, tab, state) = (self.tab_title(t), t.id, Some(t.state));
+        let tab = t.id;
         let Some(s) = self.info(&t.session) else { return };
-        let (sid, path) = (s.id.clone(), s.path.clone());
-        if self.log_view.as_ref().is_some_and(|v| log_lock(v).sid == sid) {
-            ctx.send_viewport_cmd_to(log_viewport(false), egui::ViewportCommand::Focus);
+        if self.log_view.as_ref().is_some_and(|v| v.sid == s.id) {
             return;
         }
+        let (sid, path) = (s.id.clone(), s.path.clone());
         let reader = read_log(path.clone(), ctx.clone());
         let demo_detail = self.demo && std::env::var_os("CSA_LOG_OPEN").is_some();
-        let view = LogView {
-            tab, title, sid, path, log: cs::log::Log::default(), loaded: false, err: None, reader,
-            to_end: true, detail: None, detail_top: false, state, pal: self.pal, closed: false, demo_detail,
-        };
         self.drop_log_view();
-        self.log_view = Some(std::sync::Arc::new(std::sync::Mutex::new(view)));
-        ctx.request_repaint_of(log_viewport(false));
+        self.log_view = Some(LogView {
+            tab, sid, path, log: cs::log::Log::default(), loaded: false, err: None, reader,
+            to_end: true, detail: None, detail_top: false, demo_detail,
+        });
     }
 
-    /// Stops the view's reader and lets the view go (its windows close on the next frame).
+    /// Stops the log's reader and lets the log go: its tab shows the terminal again.
     fn drop_log_view(&mut self) {
         if let Some(v) = self.log_view.take() {
-            let _ = log_lock(&v).reader.stop.send(());
+            let _ = v.reader.stop.send(());
         }
     }
 
-    /// Keeps the log windows (log_list, log_detail) open while their view lives, and tells them their tab's state.
-    fn log_window(&mut self, ctx: &egui::Context) {
-        let Some(shared) = self.log_view.clone() else { return };
-        let (title, detail_title) = {
-            let mut v = log_lock(&shared);
-            if v.closed {
-                drop(v);
-                self.drop_log_view();
-                return;
-            }
-            let tab = self.tabs.iter().position(|t| t.id == v.tab);
-            // a /clear in its tab started another session there: the windows follow it
-            if let Some(i) = tab.filter(|&i| self.tabs[i].session.as_deref() != Some(v.sid.as_str()) && self.info(&self.tabs[i].session).is_some()) {
-                drop(v);
-                self.open_log(i, ctx);
-                return self.log_window(ctx);
-            }
-            let state = tab.map(|i| self.tabs[i].state);
-            let title = tab.map(|i| self.tab_title(&self.tabs[i]));
-            if v.state != state || title.as_ref().is_some_and(|t| *t != v.title) {
-                v.state = state;
-                v.title = title.unwrap_or_else(|| v.title.clone());
-                ctx.request_repaint_of(log_viewport(false));
-            }
-            let detail = v.detail.and_then(|i| v.log.rows.get(i)).map(|r| format!("{} · {}", log_mark(r, &v.pal).0, v.title));
-            (format!("Log · {}", v.title), detail)
+    /// Keeps the log on its tab: another tab picked (or its own gone) closes it, a /clear there moves it to the tab's
+    /// new session.
+    fn log_follow(&mut self, ctx: &egui::Context) {
+        let Some(v) = &self.log_view else { return };
+        let Some(i) = self.sel.filter(|&i| self.tabs.get(i).is_some_and(|t| t.id == v.tab)) else {
+            return self.drop_log_view();
         };
-        // the lock is let go first: with embedded viewports (screenshots) egui draws them right here
-        let window = |title: String, size: [f32; 2]| {
-            egui::ViewportBuilder::default().with_title(title).with_app_id("claude-sessions").with_inner_size(size).with_min_inner_size([420.0, 280.0])
-        };
-        let s = shared.clone();
-        ctx.show_viewport_deferred(log_viewport(false), window(title, [920.0, 720.0]), move |ui, _| log_list(ui, &s));
-        if let Some(t) = detail_title {
-            ctx.show_viewport_deferred(log_viewport(true), window(t, [760.0, 620.0]), move |ui, _| log_detail(ui, &shared));
+        if self.tabs[i].session.as_deref() != Some(v.sid.as_str()) && self.info(&self.tabs[i].session).is_some() {
+            self.open_log(i, ctx);
         }
     }
 
@@ -2805,7 +2751,7 @@ impl App {
     /// the tray's dot for tabs that wait. Returns when asked back (the tray, a second start, a clicked
     /// notification): true to make the window again, false to quit.
     pub fn wait_hidden(&mut self) -> bool {
-        // the log windows went with the window; they don't come back with it
+        // the log went with the window; it doesn't come back with it
         self.drop_log_view();
         // what the window held (its GPU device, egui's caches) is free now
         crate::mem::give_back();
@@ -2919,6 +2865,57 @@ impl App {
                 None => self.kill_ask = Some(k),
             }
         }
+    }
+
+    /// The selected tab's terminal (or a hint with no tab), and files dropped on it pasted as their paths.
+    fn term_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(self.tpal.bg)).show(ui, |ui| {
+            let font = theme::mono(self.term_font);
+            let bold = theme::mono_bold(self.term_font);
+            match self.sel {
+                Some(s) if s < self.tabs.len() => {
+                    let tpal = &self.tpal;
+                    let rect = self.tabs[s].term.ui(ui, &font, &bold, tpal, self.term_thicken).rect;
+                    if !self.tabs[s].loaded {
+                        if self.tabs[s].term.has_text() {
+                            self.tabs[s].loaded = true;
+                        } else {
+                            self.loading(ui, rect, &self.tabs[s], &font);
+                        }
+                    }
+                }
+                _ => {
+                    let r = ui.max_rect();
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, k("Pick a session on the left, or Ctrl+Shift+T for a new one"), FontId::proportional(14.0), pal.fg_dim);
+                }
+            }
+            // files dropped from the file manager → their paths, quoted, into the terminal
+            let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+            if hovering {
+                let r = ui.max_rect().shrink(12.0);
+                ui.painter().rect_filled(r, 10.0, alpha(pal.accent, 0.14));
+                ui.painter().rect_stroke(r, 10.0, Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Drop to paste the path into the terminal", FontId::proportional(16.0), pal.fg_strong);
+            }
+            let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().to_string()).collect());
+            if !dropped.is_empty() {
+                if let Some(s) = self.sel {
+                    let quoted: Vec<String> = dropped.iter().map(|p| format!("'{}'", p.replace('\'', "'\\''"))).collect();
+                    self.tabs[s].term.paste(&(quoted.join(" ") + " "));
+                    self.tabs[s].term.focus_next = true;
+                }
+            }
+        });
+    }
+
+    /// A dialog of the app's is open (it takes Esc).
+    fn dialog_open(&self) -> bool {
+        self.new_dlg.is_some() || self.icon_pick.is_some() || self.close_ask.is_some() || self.kill_ask.is_some() || self.quit_ask
+    }
+
+    /// The log is shown in place of tab `i`'s terminal (log_follow keeps it on the selected tab).
+    fn log_covers(&self, i: usize) -> bool {
+        self.log_view.as_ref().is_some_and(|v| self.tabs.get(i).is_some_and(|t| t.id == v.tab))
     }
 
     fn refocus_terminal(&mut self) {
@@ -3042,9 +3039,10 @@ impl App {
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+        let log_tab = self.log_view.as_ref().map(|v| v.tab);
         for (i, t) in self.tabs.iter_mut().enumerate() {
             t.term.drain_events(ctx, &self.tpal);
-            t.term.set_shown(window_shown && self.sel == Some(i));
+            t.term.set_shown(window_shown && self.sel == Some(i) && log_tab != Some(t.id));
         }
         self.hook_events(ctx);
         // a click on a tab's notification: that tab, in front
@@ -3052,6 +3050,7 @@ impl App {
             if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
                 self.sel = Some(i);
                 self.tabs[i].attention = false;
+                self.drop_log_view();
                 self.refocus_terminal();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -3107,7 +3106,7 @@ impl App {
                 None => {}
             }
         }
-        if let Some(s) = self.sel {
+        if let Some(s) = self.sel.filter(|&s| !self.log_covers(s)) {
             if ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
                 self.tabs[s].attention = false;
             }
@@ -3139,43 +3138,21 @@ impl App {
                 .frame(egui::Frame::new().fill(pal.bg_side))
                 .show(ui, |ui| self.tree(ui, &mut acts));
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(self.tpal.bg)).show(ui, |ui| {
-            let font = theme::mono(self.term_font);
-            let bold = theme::mono_bold(self.term_font);
-            match self.sel {
-                Some(s) if s < self.tabs.len() => {
-                    let tpal = &self.tpal;
-                    let rect = self.tabs[s].term.ui(ui, &font, &bold, tpal, self.term_thicken).rect;
-                    if !self.tabs[s].loaded {
-                        if self.tabs[s].term.has_text() {
-                            self.tabs[s].loaded = true;
-                        } else {
-                            self.loading(ui, rect, &self.tabs[s], &font);
-                        }
-                    }
-                }
-                _ => {
-                    let r = ui.max_rect();
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, k("Pick a session on the left, or Ctrl+Shift+T for a new one"), FontId::proportional(14.0), pal.fg_dim);
-                }
+        self.log_follow(&ctx);
+        // log_follow keeps the log on the selected tab
+        let log_tab = self.sel.filter(|_| self.log_view.is_some()).map(|s| (self.tab_title(&self.tabs[s]), self.tabs[s].state));
+        if let (Some(v), Some((title, state))) = (self.log_view.as_mut(), log_tab) {
+            let mut close = false;
+            let esc_free = self.esc_free;
+            egui::CentralPanel::default().frame(log_frame(&pal)).show(ui, |ui| close = log_list(ui, v, &title, Some(state), &pal, esc_free));
+            log_detail(&ctx, v, &title, &pal);
+            if close {
+                self.drop_log_view();
+                self.refocus_terminal();
             }
-            // files dropped from the file manager → their paths, quoted, into the terminal
-            let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-            if hovering {
-                let r = ui.max_rect().shrink(12.0);
-                ui.painter().rect_filled(r, 10.0, alpha(pal.accent, 0.14));
-                ui.painter().rect_stroke(r, 10.0, Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Drop to paste the path into the terminal", FontId::proportional(16.0), pal.fg_strong);
-            }
-            let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().to_string()).collect());
-            if !dropped.is_empty() {
-                if let Some(s) = self.sel {
-                    let quoted: Vec<String> = dropped.iter().map(|p| format!("'{}'", p.replace('\'', "'\\''"))).collect();
-                    self.tabs[s].term.paste(&(quoted.join(" ") + " "));
-                    self.tabs[s].term.focus_next = true;
-                }
-            }
-        });
+        } else {
+            self.term_panel(ui, &ctx, &pal);
+        }
         self.new_dialog(&ctx, &mut acts);
         self.icon_picker(&ctx);
         self.confirm_dialogs(&ctx);
@@ -3192,8 +3169,9 @@ impl App {
             }
         }
         self.apply(&ctx, acts);
-        // after apply: a Log click points the windows at its session in this same pass
-        self.log_window(&ctx);
+        // what held Esc as this frame ended (a focused field, an open menu, a dialog): the next Esc is theirs, not
+        // the log's. egui lets a field or a menu go on Esc before anything is drawn, so the next frame can't tell.
+        self.esc_free = ctx.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(&ctx) && !self.dialog_open();
 
         if let Some(shot) = &mut self.shot {
             shot.frame += 1;
@@ -3238,7 +3216,7 @@ mod rule_tests {
     #[test]
     fn sources_follow_the_rules() {
         let rules = [
-            (["show_viewport", "_immediate"].concat(), "an immediate viewport is drawn in every frame of the main window, hidden or not: use show_viewport_deferred (see log_window)"),
+            (["show_", "viewport"].concat(), "the app has one window (TRE shows one window of a desk at a time, and the main one hidden stood still): draw inside it, as the log does (log_list, log_detail)"),
             (["Blocking::", "no_window"].concat(), "this program has a window: read on a thread from cs::Blocking::spawn (see read_log)"),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -3269,7 +3247,7 @@ mod rule_tests {
 mod log_reader_tests {
     use super::*;
 
-    /// The tray keeps egui's Context, and with it the view, so the reader must end when told, not when dropped.
+    /// The log closed (Close, Esc, another tab, the tray), its reader ends when told.
     #[test]
     fn the_reader_leaves_one_copy_and_stops_when_told() {
         let path = std::env::temp_dir().join(format!("csa-reader-{}", std::process::id()));
@@ -3286,5 +3264,76 @@ mod log_reader_tests {
         r.stop.send(()).unwrap();
         wait(&|| r.thread.is_finished(), "the reader still runs after stop");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The log's frames take the slot every frame: a reader that kept it locked through its one-second wait (nothing
+    /// new to copy) held the whole UI thread up to a second a frame, and scrolling the log stood still.
+    #[test]
+    fn the_reader_never_holds_the_slot_while_it_waits() {
+        let path = std::env::temp_dir().join(format!("csa-hold-{}", std::process::id()));
+        std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n").unwrap();
+        let r = read_log(path.to_string_lossy().into(), egui::Context::default());
+        let t = std::time::Instant::now();
+        while r.slot.lock().unwrap().take().is_none() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "no copy came");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // its second pass finds nothing new and waits a second: the slot stays free all along
+        std::thread::sleep(std::time::Duration::from_millis(1300));
+        let held = (0..10).filter(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            r.slot.try_lock().is_err()
+        });
+        let held = held.count();
+        let _ = r.stop.send(());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(held, 0, "the reader held the slot while it waited");
+    }
+
+    /// Esc goes to the topmost: the View more popup first, then the log (which would else close under it); one held
+    /// by a field, a menu or a dialog (App::esc_free) is theirs.
+    #[test]
+    fn esc_closes_the_popup_then_the_log() {
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let path = Gone(std::env::temp_dir().join(format!("csa-esc-{}", std::process::id())));
+        std::fs::write(&path.0, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n").unwrap();
+        let reader = read_log(path.0.to_string_lossy().into(), egui::Context::default());
+        let t = std::time::Instant::now();
+        while reader.slot.lock().unwrap().is_none() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "no copy came");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut v = LogView {
+            tab: 1, sid: "s".into(), path: path.0.to_string_lossy().into(), log: cs::log::Log::default(), loaded: false, err: None,
+            reader, to_end: true, detail: None, detail_top: false, demo_detail: false,
+        };
+        let (ctx, pal) = (egui::Context::default(), Palette::default());
+        let frame = |v: &mut LogView, esc: bool, free: bool| {
+            let events = if esc { vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }] } else { vec![] };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0))), events, ..Default::default() };
+            let mut closed = false;
+            // FullOutput's textures must be taken: a debug build panics on unapplied deltas
+            ctx.run_ui(input, |ui| {
+                closed = log_list(ui, v, "t", None, &pal, free);
+                log_detail(ui.ctx(), v, "t", &pal);
+            })
+            .textures_delta
+            .clear();
+            closed
+        };
+        frame(&mut v, false, true);
+        assert!(v.loaded, "the log took no copy");
+        (v.detail, v.detail_top) = (Some(0), true);
+        frame(&mut v, false, true);
+        assert!(!frame(&mut v, true, true), "Esc for the popup closed the log under it");
+        assert!(v.detail.is_none(), "Esc left the popup open");
+        assert!(!frame(&mut v, true, false), "Esc held by a field, a menu or a dialog closed the log");
+        assert!(frame(&mut v, true, true), "Esc with nothing open left the log open");
+        let _ = v.reader.stop.send(());
     }
 }

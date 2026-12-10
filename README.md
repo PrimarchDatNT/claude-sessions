@@ -64,10 +64,11 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   the selected tab's details show it too. and RECENT (every other session,
   from the `cs` index; ● = open in a claude outside the app). Flutter-style connector lines. The selected tab shows its
   details inline: model, prompts, start, size, ctx bar, id/pid, buttons /compact · Log · New session · Folder · Close.
-  Log opens the session's log in a window of its own, read from its transcript (no model call, no tokens): each
+  Log shows the session's log in place of its terminal, read from its transcript (no model call, no tokens): each
   request with its number, time and a status dot (running, agents working, answered, interrupted), the first line of
   Claude's last reply under it, the messages typed mid-turn (+) and the `! commands` run (!); View more shows the
-  whole request and reply in a second window. It follows the session while it runs (reads only what was appended, every second).
+  whole request and reply in a popup over it. It follows the session while it runs (reads only what was appended,
+  every second). Close or Esc (the popup's first), or a click on any tab, brings the terminal back.
   The ctx bar and the ctx colors (here and in `cs`) measure against the session's auto-compact window, as Claude
   Code resolves it: CLAUDE_CODE_AUTO_COMPACT_WINDOW, else `autoCompactWindow` (per model in `modelSettings`, or
   for all) in the managed, project and user settings, else the window Claude Code tuned for the model when you took
