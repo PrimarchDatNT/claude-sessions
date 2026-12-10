@@ -160,9 +160,7 @@ struct LogView {
     log: cs::log::Log,
     loaded: bool,
     err: Option<String>,
-    reader: std::sync::mpsc::Receiver<(cs::log::Log, Option<String>)>,
-    /// dropped with the view: the reader thread ends
-    _stop: std::sync::mpsc::Sender<()>,
+    reader: LogReader,
     /// scroll to the newest row on the next frame (egui keeps a scroll area's position from the last open)
     to_end: bool,
     /// the row shown whole in the detail window ("View more"), and that window to scroll back to its top
@@ -178,22 +176,14 @@ struct LogView {
 }
 
 impl LogView {
-    /// Takes the newest copy its reader sent.
+    /// Takes the newest copy its reader left.
     fn poll(&mut self, ctx: &egui::Context) {
-        let mut got = None;
-        loop {
-            match self.reader.try_recv() {
-                Ok(x) => got = Some(x),
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    if got.is_none() && self.err.is_none() {
-                        self.err = Some(format!("reading {} failed", cs::tilde(&self.path)));
-                    }
-                    break;
-                }
+        let Some((log, err)) = self.reader.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            if self.reader.thread.is_finished() && self.err.is_none() {
+                self.err = Some(format!("reading {} failed", cs::tilde(&self.path)));
             }
-        }
-        let Some((log, err)) = got else { return };
+            return;
+        };
         // another file, read again from the start: the old row numbers mean nothing
         let reset = self.loaded && log.resets != self.log.resets;
         let first = !self.loaded;
@@ -225,14 +215,22 @@ fn drop_idle_preedits(events: &mut Vec<egui::Event>, composing: bool) {
     }
 }
 
-/// The log windows' reader: a thread of its own owns the Log, reads what Claude appends once a second, and sends a
-/// copy after each change. The first read of a big transcript takes a second or more when the disk cache is cold
-/// (70 ms for 50 MB warm). One copy waits at most: a hidden window draws nothing and takes none, so a newer one is
-/// sent once it took that. It ends when the view drops `stop`.
-fn read_log(path: String, ctx: egui::Context) -> (std::sync::mpsc::Receiver<(cs::log::Log, Option<String>)>, std::sync::mpsc::Sender<()>) {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+/// The log windows' reader: a thread of its own owns the Log, reads what Claude appends once a second, and leaves a
+/// copy in `slot` after each change. The first read of a big transcript takes a second or more when the disk cache is
+/// cold (70 ms for 50 MB warm). It copies only into an empty slot: a hidden window takes none, and the newest state
+/// goes in once it took the last. It runs until `stop` gets a message or is dropped. Dropping the view isn't enough:
+/// the thread holds the egui Context, whose deferred windows hold the view, so App::drop_log_view sends it.
+struct LogReader {
+    slot: std::sync::Arc<std::sync::Mutex<Option<(cs::log::Log, Option<String>)>>>,
+    stop: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+fn read_log(path: String, ctx: egui::Context) -> LogReader {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
-    cs::Blocking::spawn(move |b| {
+    let out = slot.clone();
+    let thread = cs::Blocking::spawn(move |b| {
         let (mut log, mut last_err, mut unsent) = (cs::log::Log::default(), None, true);
         loop {
             let (new, err) = match log.update(b, std::path::Path::new(&path)) {
@@ -240,15 +238,12 @@ fn read_log(path: String, ctx: egui::Context) -> (std::sync::mpsc::Receiver<(cs:
                 Err(e) => (false, Some(format!("can't read {}: {e}", cs::tilde(&path)))),
             };
             unsent |= new || err != last_err;
-            if unsent {
-                match tx.try_send((log.clone(), err.clone())) {
-                    Ok(()) => {
-                        unsent = false;
-                        ctx.request_repaint_of(log_viewport(false));
-                    }
-                    Err(std::sync::mpsc::TrySendError::Full(_)) => {}
-                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
-                }
+            let mut s = out.lock().unwrap_or_else(|e| e.into_inner());
+            if unsent && s.is_none() {
+                *s = Some((log.clone(), err.clone()));
+                unsent = false;
+                drop(s);
+                ctx.request_repaint_of(log_viewport(false));
             }
             last_err = err;
             if !matches!(stopped.recv_timeout(std::time::Duration::from_secs(1)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
@@ -256,7 +251,7 @@ fn read_log(path: String, ctx: egui::Context) -> (std::sync::mpsc::Receiver<(cs:
             }
         }
     });
-    (rx, stop)
+    LogReader { slot, stop, thread }
 }
 
 fn log_lock(s: &SharedLog) -> std::sync::MutexGuard<'_, LogView> {
@@ -2561,14 +2556,22 @@ impl App {
             ctx.send_viewport_cmd_to(log_viewport(false), egui::ViewportCommand::Focus);
             return;
         }
-        let (reader, stop) = read_log(path.clone(), ctx.clone());
+        let reader = read_log(path.clone(), ctx.clone());
         let demo_detail = self.demo && std::env::var_os("CSA_LOG_OPEN").is_some();
         let view = LogView {
-            tab, title, sid, path, log: cs::log::Log::default(), loaded: false, err: None, reader, _stop: stop,
+            tab, title, sid, path, log: cs::log::Log::default(), loaded: false, err: None, reader,
             to_end: true, detail: None, detail_top: false, state, pal: self.pal, closed: false, demo_detail,
         };
+        self.drop_log_view();
         self.log_view = Some(std::sync::Arc::new(std::sync::Mutex::new(view)));
         ctx.request_repaint_of(log_viewport(false));
+    }
+
+    /// Stops the view's reader and lets the view go (its windows close on the next frame).
+    fn drop_log_view(&mut self) {
+        if let Some(v) = self.log_view.take() {
+            let _ = log_lock(&v).reader.stop.send(());
+        }
     }
 
     /// Keeps the log windows (log_list, log_detail) open while their view lives, and tells them their tab's state.
@@ -2578,7 +2581,7 @@ impl App {
             let mut v = log_lock(&shared);
             if v.closed {
                 drop(v);
-                self.log_view = None;
+                self.drop_log_view();
                 return;
             }
             let tab = self.tabs.iter().position(|t| t.id == v.tab);
@@ -2803,7 +2806,7 @@ impl App {
     /// notification): true to make the window again, false to quit.
     pub fn wait_hidden(&mut self) -> bool {
         // the log windows went with the window; they don't come back with it
-        self.log_view = None;
+        self.drop_log_view();
         // what the window held (its GPU device, egui's caches) is free now
         crate::mem::give_back();
         crate::tray::set_window(None);
@@ -3259,5 +3262,29 @@ mod rule_tests {
         let mut e = events();
         drop_idle_preedits(&mut e, true);
         assert_eq!(e.len(), 2, "one that ends a composition goes through");
+    }
+}
+
+#[cfg(test)]
+mod log_reader_tests {
+    use super::*;
+
+    /// The tray keeps egui's Context, and with it the view, so the reader must end when told, not when dropped.
+    #[test]
+    fn the_reader_leaves_one_copy_and_stops_when_told() {
+        let path = std::env::temp_dir().join(format!("csa-reader-{}", std::process::id()));
+        std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n").unwrap();
+        let r = read_log(path.to_string_lossy().into(), egui::Context::default());
+        let t = std::time::Instant::now();
+        let wait = |done: &dyn Fn() -> bool, what: &str| {
+            while !done() {
+                assert!(t.elapsed() < std::time::Duration::from_secs(5), "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        wait(&|| r.slot.lock().unwrap().as_ref().is_some_and(|(log, _)| log.requests() == 1), "the first copy");
+        r.stop.send(()).unwrap();
+        wait(&|| r.thread.is_finished(), "the reader still runs after stop");
+        let _ = std::fs::remove_file(&path);
     }
 }

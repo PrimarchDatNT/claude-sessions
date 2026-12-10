@@ -15,7 +15,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub mod folders;
 pub mod log;
 
-/// Permission to read a lot: every transcript (load_sessions) or a whole one (log::Log::update), seconds when the
+/// Permission to read a lot: every transcript (load_sessions) or a whole one (scan, log::Log::update), seconds when the
 /// disk cache is cold. A window's UI thread never holds one: `spawn` makes it inside the thread it starts, and it
 /// can't be sent to another thread. Reads on the UI thread froze the window twice (the session rescans, the Log
 /// window's first read); without a token they don't compile.
@@ -223,7 +223,7 @@ pub fn ctx_after_compact(post: u64, overhead: u64) -> u64 {
     post + if overhead > 0 { overhead } else { TYPICAL_OVERHEAD }
 }
 
-pub fn scan(path: &Path, info: &mut Info) -> std::io::Result<()> {
+pub fn scan(_: &Blocking, path: &Path, info: &mut Info) -> std::io::Result<()> {
     let mut f = File::open(path)?;
     f.seek(SeekFrom::Start(info.scanned))?;
     let mut r = BufReader::with_capacity(1 << 20, f);
@@ -351,7 +351,7 @@ pub fn cache_path() -> PathBuf {
     home().join(".cache/cs/index.json")
 }
 
-pub fn load_sessions(_: &Blocking) -> Vec<Info> {
+pub fn load_sessions(b: &Blocking) -> Vec<Info> {
     let root = home().join(".claude/projects");
     let loaded: Option<Cache> = fs::read(cache_path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
     // written back only when something changed: the app rescans every few seconds
@@ -382,7 +382,7 @@ pub fn load_sessions(_: &Blocking) -> Vec<Info> {
             };
             info.id = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
             if info.size != size || info.mtime != mtime {
-                let _ = scan(&p, &mut info);
+                let _ = scan(b, &p, &mut info);
                 info.size = size;
                 info.mtime = mtime;
                 dirty = true;
