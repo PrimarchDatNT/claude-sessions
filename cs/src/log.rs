@@ -161,7 +161,7 @@ fn user_row(e: &Value) -> Option<Typed> {
 }
 
 /// What the person typed on this transcript line, if anything. The session list counts and names requests with
-/// it, so its numbers match the Log window's.
+/// it, so its numbers match the log's.
 pub fn typed(line: &[u8]) -> Option<Typed> {
     // tool results are most of the bytes: skipped before parsing
     let has = |p: &[u8]| memchr::memmem::find(line, p).is_some();
@@ -171,7 +171,7 @@ pub fn typed(line: &[u8]) -> Option<Typed> {
     user_row(&serde_json::from_slice::<Value>(line).ok()?)
 }
 
-/// A transcript read so far. `update` reads what was appended since the last call, so a log window can follow a
+/// A transcript read so far. `update` reads what was appended since the last call, so the log can follow a
 /// running session without reading the whole file again.
 #[derive(Default, Clone)]
 pub struct Log {

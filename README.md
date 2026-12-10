@@ -168,7 +168,7 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
 
 Build: `cargo build --release` (~/.local/bin/claude-sessions is a symlink). Tests: `cargo test --release`.
 Screenshot check without touching real sessions: `CSA_SCREENSHOT=out.png CSA_SIZE=1440x900 claude-sessions` (demo tabs;
-`CSA_ASK=quit` or `close` draws the confirmation; `CSA_LOG=1 [CSA_LOG_OPEN=1]` the first tab's log [and its last row's
+`CSA_ASK=quit` or `close` draws the confirmation; `CSA_LOG=1 [CSA_LOG_OPEN=1]` the selected demo tab's log (`CSA_SEL`) [and its last row's
 View more], inside the main window).
 Trying the keeper beside the running app: a separate `XDG_RUNTIME_DIR` (or `CSA_PTYD_DIR`) and `HOME` give a separate
 keeper and tab list; `CSA_CLAUDE=cmd` replaces claude; `CSA_RESTART_FILE=path` restarts (tabs kept) when that file appears.

@@ -33,7 +33,7 @@ impl Blocking {
     }
 }
 
-/// 2: prompts counts requests as the Log window does (it counted last-prompt lines, which Claude Code repeats)
+/// 2: prompts counts requests as the log does (it counted last-prompt lines, which Claude Code repeats)
 pub const CACHE_VERSION: u32 = 2;
 
 /// The tab a claude runs in, for its hooks (`claude-sessions hook`): set by the app on each tab it spawns.
@@ -980,7 +980,7 @@ mod registry_tests {
 mod prompt_tests {
     use super::*;
 
-    /// The session list counts and names the person's requests as the Log window lists them. Claude Code writes
+    /// The session list counts and names the person's requests as the log lists them. Claude Code writes
     /// last-prompt lines again and again, and wraps commands, pastes and reminders in tags.
     #[test]
     fn the_list_counts_requests_as_the_log_does() {

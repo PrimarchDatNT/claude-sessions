@@ -2275,11 +2275,12 @@ mod paint_tests {
             let bytes = step(i);
             parser.advance(&mut *term.term.lock(), bytes.as_bytes());
             let t0 = Instant::now();
-            let out = ctx.run_ui(input(), |ui| {
+            let mut out = ctx.run_ui(input(), |ui| {
                 egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
                     term.ui(ui, &font, &bold, &pal, thicken);
                 });
             });
+            out.textures_delta.clear();
             let t1 = Instant::now();
             let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
             let t2 = Instant::now();
@@ -2318,12 +2319,15 @@ mod paint_tests {
         let (font, bold) = (crate::theme::mono(13.5), crate::theme::mono_bold(13.5));
         let pal = Palette::default();
         let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))), ..Default::default() };
+        // FullOutput's textures must be taken: a debug build panics on unapplied deltas
         let frame = |term: &mut Terminal| {
-            ctx.run_ui(input(), |ui| {
+            let mut out = ctx.run_ui(input(), |ui| {
                 egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
                     term.ui(ui, &font, &bold, &pal, true);
                 });
-            })
+            });
+            out.textures_delta.clear();
+            out
         };
         let mut parser: Processor = Processor::new();
         frame(&mut term);
@@ -2355,11 +2359,13 @@ mod paint_tests {
         let mut frame = |term: &mut Terminal, events: Vec<egui::Event>| {
             time += 0.05;
             let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
                     term.ui(ui, &font, &bold, &pal, false);
                 });
-            });
+            })
+            .textures_delta
+            .clear();
         };
         frame(&mut term, vec![]);
         let mut parser: Processor = Processor::new();
@@ -2411,11 +2417,13 @@ mod paint_tests {
             time += 0.05;
             let events = std::iter::once(egui::Event::ModifiersChanged(modifiers)).chain(events).collect();
             let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
                     term.ui(ui, &font, &bold, &pal, false);
                 });
-            });
+            })
+            .textures_delta
+            .clear();
         };
         let none = egui::Modifiers::NONE;
         frame(&mut term, vec![], none);

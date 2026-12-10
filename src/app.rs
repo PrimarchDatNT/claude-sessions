@@ -166,6 +166,8 @@ struct LogView {
     detail_top: bool,
     /// screenshots (CSA_LOG_OPEN): the last row in the popup once read
     demo_detail: bool,
+    /// an Esc press was the log's: it closes on that Esc's release (log_list)
+    esc_armed: bool,
 }
 
 impl LogView {
@@ -599,7 +601,7 @@ impl App {
         }
         if demo {
             app.demo_tabs(&cc.egui_ctx);
-            // screenshots of the session log: CSA_LOG=1 (the first demo tab's real session file, read only);
+            // screenshots of the session log: CSA_LOG=1 (the selected demo tab's real session file, read only; CSA_SEL);
             // CSA_LOG_OPEN=1 shows its last row in the View more popup
             if std::env::var_os("CSA_LOG").is_some() && !app.tabs.is_empty() {
                 let i = app.sel.unwrap_or(0);
@@ -746,8 +748,11 @@ impl App {
     fn open(&mut self, ctx: &egui::Context, cwd: String, resume: Option<String>, select: bool) {
         if let Some(id) = &resume {
             if let Some(i) = self.tabs.iter().position(|t| t.session.as_deref() == Some(id)) {
-                self.sel = Some(i);
-                self.drop_log_view();
+                if select {
+                    self.sel = Some(i);
+                    self.drop_log_view();
+                    self.tabs[i].term.focus_next = true;
+                }
                 return;
             }
         }
@@ -1104,7 +1109,9 @@ impl App {
                 Act::Log(i) => {
                     self.open_log(i, ctx);
                     // the terminal under the log isn't drawn: nothing holds the keyboard, and Esc is the log's
-                    ctx.memory_mut(|m| m.stop_text_input());
+                    if self.log_covers(i) {
+                        ctx.memory_mut(|m| m.stop_text_input());
+                    }
                 }
                 Act::Compact(i) => {
                     if let Some(t) = self.tabs.get_mut(i) {
@@ -1273,10 +1280,29 @@ fn log_frame(pal: &Palette) -> egui::Frame {
 /// status dot, under it the first line of Claude's last reply; the messages typed mid-turn (+) and the `! commands`
 /// run (!). Follows the file (polls once a second); opens at the latest. "View more" shows a row whole in a popup.
 /// Returns true when it closes: Close, or Esc while its View more popup is closed and nothing else held Esc
-/// (`esc_free`: a focused field, a menu, a dialog, as the last frame ended).
+/// (`esc_free`: a focused field, a menu, a dialog, as the last frame ended). Esc closes it once released: while held,
+/// its repeats would go to the terminal that comes back, and interrupt Claude.
 fn log_list(ui: &mut egui::Ui, v: &mut LogView, title: &str, state: Option<State>, pal: &Palette, esc_free: bool) -> bool {
     v.poll();
-    let mut close = esc_free && v.detail.is_none() && ui.input(|i| i.key_pressed(Key::Escape));
+    // The log's Esc: pressed and released with nothing else holding Esc in between, and the window focused throughout.
+    // A popup, a menu or a dialog that came during the hold, and took its repeats, keeps it; a release after the
+    // window lost focus (lost, faked by X11 as it leaves, or another app's key) closes nothing.
+    let free = esc_free && v.detail.is_none();
+    if !free {
+        v.esc_armed = false;
+    }
+    // in order: a frame can hold one Esc's release and the next one's press, and closes only with Esc up
+    let mut close = false;
+    ui.input(|i| {
+        for e in &i.events {
+            match e {
+                egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, .. } => (v.esc_armed, close) = (free, false),
+                egui::Event::Key { key: Key::Escape, pressed: false, .. } => close = std::mem::take(&mut v.esc_armed),
+                egui::Event::WindowFocused(false) => v.esc_armed = false,
+                _ => {}
+            }
+        }
+    });
     let current = v.log.current();
     let n = v.log.requests();
     let sub = if !v.loaded { "Reading the session file…".to_string() } else { format!("{n} request{} · newest at the bottom", if n == 1 { "" } else { "s" }) };
@@ -2535,7 +2561,7 @@ impl App {
         self.drop_log_view();
         self.log_view = Some(LogView {
             tab, sid, path, log: cs::log::Log::default(), loaded: false, err: None, reader,
-            to_end: true, detail: None, detail_top: false, demo_detail,
+            to_end: true, detail: None, detail_top: false, demo_detail, esc_armed: false,
         });
     }
 
@@ -3148,7 +3174,10 @@ impl App {
             log_detail(&ctx, v, &title, &pal);
             if close {
                 self.drop_log_view();
-                self.refocus_terminal();
+                // a dialog opened meanwhile keeps the keyboard (its focused button)
+                if !self.dialog_open() {
+                    self.refocus_terminal();
+                }
             }
         } else {
             self.term_panel(ui, &ctx, &pal);
@@ -3250,9 +3279,9 @@ mod log_reader_tests {
     /// The log closed (Close, Esc, another tab, the tray), its reader ends when told.
     #[test]
     fn the_reader_leaves_one_copy_and_stops_when_told() {
-        let path = std::env::temp_dir().join(format!("csa-reader-{}", std::process::id()));
-        std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n").unwrap();
-        let r = read_log(path.to_string_lossy().into(), egui::Context::default());
+        let path = Gone(std::env::temp_dir().join(format!("csa-reader-{}", std::process::id())));
+        std::fs::write(&path.0, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n").unwrap();
+        let r = read_log(path.0.to_string_lossy().into(), egui::Context::default());
         let t = std::time::Instant::now();
         let wait = |done: &dyn Fn() -> bool, what: &str| {
             while !done() {
@@ -3263,16 +3292,23 @@ mod log_reader_tests {
         wait(&|| r.slot.lock().unwrap().as_ref().is_some_and(|(log, _)| log.requests() == 1), "the first copy");
         r.stop.send(()).unwrap();
         wait(&|| r.thread.is_finished(), "the reader still runs after stop");
-        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A test's temp file, removed even when the test fails.
+    struct Gone(std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 
     /// The log's frames take the slot every frame: a reader that kept it locked through its one-second wait (nothing
     /// new to copy) held the whole UI thread up to a second a frame, and scrolling the log stood still.
     #[test]
     fn the_reader_never_holds_the_slot_while_it_waits() {
-        let path = std::env::temp_dir().join(format!("csa-hold-{}", std::process::id()));
-        std::fs::write(&path, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n").unwrap();
-        let r = read_log(path.to_string_lossy().into(), egui::Context::default());
+        let path = Gone(std::env::temp_dir().join(format!("csa-hold-{}", std::process::id())));
+        std::fs::write(&path.0, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n").unwrap();
+        let r = read_log(path.0.to_string_lossy().into(), egui::Context::default());
         let t = std::time::Instant::now();
         while r.slot.lock().unwrap().take().is_none() {
             assert!(t.elapsed() < std::time::Duration::from_secs(5), "no copy came");
@@ -3286,20 +3322,14 @@ mod log_reader_tests {
         });
         let held = held.count();
         let _ = r.stop.send(());
-        let _ = std::fs::remove_file(&path);
         assert_eq!(held, 0, "the reader held the slot while it waited");
     }
 
     /// Esc goes to the topmost: the View more popup first, then the log (which would else close under it); one held
-    /// by a field, a menu or a dialog (App::esc_free) is theirs.
+    /// by a field, a menu or a dialog (App::esc_free) is theirs. The log closes on the release: a held Esc's repeats
+    /// would else reach the terminal back in its place, and interrupt Claude.
     #[test]
     fn esc_closes_the_popup_then_the_log() {
-        struct Gone(std::path::PathBuf);
-        impl Drop for Gone {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
         let path = Gone(std::env::temp_dir().join(format!("csa-esc-{}", std::process::id())));
         std::fs::write(&path.0, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n").unwrap();
         let reader = read_log(path.0.to_string_lossy().into(), egui::Context::default());
@@ -3310,11 +3340,12 @@ mod log_reader_tests {
         }
         let mut v = LogView {
             tab: 1, sid: "s".into(), path: path.0.to_string_lossy().into(), log: cs::log::Log::default(), loaded: false, err: None,
-            reader, to_end: true, detail: None, detail_top: false, demo_detail: false,
+            reader, to_end: true, detail: None, detail_top: false, demo_detail: false, esc_armed: false,
         };
         let (ctx, pal) = (egui::Context::default(), Palette::default());
-        let frame = |v: &mut LogView, esc: bool, free: bool| {
-            let events = if esc { vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }] } else { vec![] };
+        // egui itself tells a held key's repeats: a press while the key is still down
+        let esc = |pressed| egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        let frame = |v: &mut LogView, events: Vec<egui::Event>, free: bool| {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0))), events, ..Default::default() };
             let mut closed = false;
             // FullOutput's textures must be taken: a debug build panics on unapplied deltas
@@ -3326,14 +3357,41 @@ mod log_reader_tests {
             .clear();
             closed
         };
-        frame(&mut v, false, true);
+        frame(&mut v, vec![], true);
         assert!(v.loaded, "the log took no copy");
         (v.detail, v.detail_top) = (Some(0), true);
-        frame(&mut v, false, true);
-        assert!(!frame(&mut v, true, true), "Esc for the popup closed the log under it");
+        frame(&mut v, vec![], true);
+        assert!(!frame(&mut v, vec![esc(true)], true), "Esc for the popup closed the log under it");
         assert!(v.detail.is_none(), "Esc left the popup open");
-        assert!(!frame(&mut v, true, false), "Esc held by a field, a menu or a dialog closed the log");
-        assert!(frame(&mut v, true, true), "Esc with nothing open left the log open");
+        assert!(!frame(&mut v, vec![esc(true)], true), "Esc held on the popup closed the log too");
+        assert!(!frame(&mut v, vec![esc(false)], true), "the popup's Esc, released, closed the log");
+        assert!(!frame(&mut v, vec![esc(true), esc(false)], false), "Esc held by a field, a menu or a dialog closed the log");
+        assert!(!frame(&mut v, vec![esc(true)], true), "the log closed with Esc still down: its repeats would reach the terminal");
+        assert!(!frame(&mut v, vec![esc(true)], true), "a held Esc's repeat closed the log");
+        // armed, then View more opened while Esc is held: the repeats close the popup, the release leaves the log
+        (v.detail, v.detail_top) = (Some(0), true);
+        frame(&mut v, vec![], true);
+        assert!(!frame(&mut v, vec![esc(true)], true), "a held Esc's repeat closed the log");
+        assert!(v.detail.is_none(), "this test expects egui's Modal to close on a held Esc's repeat");
+        assert!(!frame(&mut v, vec![esc(false)], true), "an Esc held while View more came and went closed the log on its release");
+        // an arm whose release was lost (focus went to another window mid-press): the popup's own Esc leaves the log
+        assert!(!frame(&mut v, vec![esc(true)], true), "Esc with nothing open closed the log on its press");
+        frame(&mut v, vec![egui::Event::WindowFocused(false)], true);
+        assert!(!frame(&mut v, vec![esc(false)], true), "an Esc released after the window lost focus closed the log");
+        (v.detail, v.detail_top) = (Some(0), true);
+        frame(&mut v, vec![], true);
+        assert!(!frame(&mut v, vec![esc(true)], true));
+        assert!(v.detail.is_none(), "Esc left the popup open");
+        assert!(!frame(&mut v, vec![esc(false)], true), "an Esc pressed before the window lost focus closed the log under the popup");
+        // one frame with Esc #1's release and Esc #2's press: closed only once #2 is up
+        assert!(!frame(&mut v, vec![esc(true)], true));
+        assert!(!frame(&mut v, vec![esc(false), esc(true)], true), "the log closed with the next Esc still down");
+        // a dialog came during the hold, and a repeat closed it: the release leaves the log
+        assert!(!frame(&mut v, vec![esc(true)], false));
+        assert!(!frame(&mut v, vec![esc(true)], true));
+        assert!(!frame(&mut v, vec![esc(false)], true), "an Esc held while a dialog came and went closed the log on its release");
+        assert!(!frame(&mut v, vec![esc(true)], true));
+        assert!(frame(&mut v, vec![esc(false)], true), "Esc with nothing open, released, left the log open");
         let _ = v.reader.stop.send(());
     }
 }
