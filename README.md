@@ -63,7 +63,11 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   Running from Claude Code's own busy status (~/.claude/sessions/<pid>.json). Hover a tab for its background list;
   the selected tab's details show it too. and RECENT (every other session,
   from the `cs` index; ● = open in a claude outside the app). Flutter-style connector lines. The selected tab shows its
-  details inline: model, prompts, start, size, ctx bar, id/pid, buttons /compact · New session · Folder · Close.
+  details inline: model, prompts, start, size, ctx bar, id/pid, buttons /compact · Log · New session · Folder · Close.
+  Log opens the session's log in a window of its own, read from its transcript (no model call, no tokens): each
+  request with its number, time and a status dot (running, agents working, answered, interrupted), the first line of
+  Claude's last reply under it, the messages typed mid-turn (+) and the `! commands` run (!); View more shows the
+  whole request and reply in a second window. It follows the session while it runs (reads only what was appended, every second).
   The ctx bar and the ctx colors (here and in `cs`) measure against the session's auto-compact window, as Claude
   Code resolves it: CLAUDE_CODE_AUTO_COMPACT_WINDOW, else `autoCompactWindow` (per model in `modelSettings`, or
   for all) in the managed, project and user settings, else the window Claude Code tuned for the model when you took
@@ -163,7 +167,8 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
 
 Build: `cargo build --release` (~/.local/bin/claude-sessions is a symlink). Tests: `cargo test --release`.
 Screenshot check without touching real sessions: `CSA_SCREENSHOT=out.png CSA_SIZE=1440x900 claude-sessions` (demo tabs;
-`CSA_ASK=quit` or `close` draws the confirmation).
+`CSA_ASK=quit` or `close` draws the confirmation; `CSA_LOG=1 [CSA_LOG_OPEN=1]` the first tab's log [and its last row's
+View more], inside the main window).
 Trying the keeper beside the running app: a separate `XDG_RUNTIME_DIR` (or `CSA_PTYD_DIR`) and `HOME` give a separate
 keeper and tab list; `CSA_CLAUDE=cmd` replaces claude; `CSA_RESTART_FILE=path` restarts (tabs kept) when that file appears.
 
