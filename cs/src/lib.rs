@@ -15,14 +15,36 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub mod folders;
 pub mod log;
 
+/// Permission to read a lot: every transcript (load_sessions) or a whole one (log::Log::update), seconds when the
+/// disk cache is cold. A window's UI thread never holds one: `spawn` makes it inside the thread it starts, and it
+/// can't be sent to another thread. Reads on the UI thread froze the window twice (the session rescans, the Log
+/// window's first read); without a token they don't compile.
+pub struct Blocking(std::marker::PhantomData<*const ()>);
+
+impl Blocking {
+    /// Runs `f` on a thread of its own, with the permission.
+    pub fn spawn<T: Send + 'static>(f: impl FnOnce(&Blocking) -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+        std::thread::spawn(move || f(&Blocking(std::marker::PhantomData)))
+    }
+
+    /// For a program that draws no window (the cs TUI) and tests: their thread may wait.
+    pub fn no_window() -> Blocking {
+        Blocking(std::marker::PhantomData)
+    }
+}
+
 /// 2: prompts counts requests as the Log window does (it counted last-prompt lines, which Claude Code repeats)
 pub const CACHE_VERSION: u32 = 2;
 
-/// Claude Code marks every process it starts (CLAUDECODE, CLAUDE_CODE_SESSION_ID, CLAUDE_CODE_CHILD_SESSION,
-/// its messaging socket…). When this program was started from inside a Claude session, each claude it opens
-/// would inherit them and run as that session's child: transcript saving off, the parent's session id.
+/// The tab a claude runs in, for its hooks (`claude-sessions hook`): set by the app on each tab it spawns.
+pub const ENV_TAB: &str = "CLAUDE_SESSIONS_TAB";
+
+/// What a claude started from here must not inherit. Claude Code marks every process it starts (CLAUDECODE,
+/// CLAUDE_CODE_SESSION_ID, CLAUDE_CODE_CHILD_SESSION, its messaging socket…): a claude that inherits them runs as
+/// that session's child (transcript saving off, the parent's session id). ENV_TAB names a tab: a claude that
+/// inherits it reports to that tab (a `cs` window opened from a tab's shell would take the tab over).
 pub fn is_parent_claude_var(name: &str) -> bool {
-    name == "CLAUDECODE" || name == "CLAUDE_PID" || name == "CLAUDE_EFFORT" || name.starts_with("CLAUDE_CODE_")
+    name == "CLAUDECODE" || name == "CLAUDE_PID" || name == "CLAUDE_EFFORT" || name.starts_with("CLAUDE_CODE_") || name == ENV_TAB
 }
 
 /// Drops those markers from this process's environment. Call first thing in main, before any thread starts.
@@ -329,7 +351,7 @@ pub fn cache_path() -> PathBuf {
     home().join(".cache/cs/index.json")
 }
 
-pub fn load_sessions() -> Vec<Info> {
+pub fn load_sessions(_: &Blocking) -> Vec<Info> {
     let root = home().join(".claude/projects");
     let loaded: Option<Cache> = fs::read(cache_path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
     // written back only when something changed: the app rescans every few seconds
@@ -988,7 +1010,7 @@ mod prompt_tests {
         let path = std::env::temp_dir().join(format!("cs-prompt-test-{}", std::process::id()));
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         let mut log = log::Log::default();
-        log.update(&path).unwrap();
+        log.update(&Blocking::no_window(), &path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!((info.prompts, log.requests()), (3, 3));
         assert_eq!(info.first_prompt.as_deref(), Some("fix the build"));

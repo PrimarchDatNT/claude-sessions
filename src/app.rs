@@ -156,12 +156,13 @@ struct LogView {
     title: String,
     sid: String,
     path: String,
+    /// the newest copy from its reader (read_log), and whether one came yet
     log: cs::log::Log,
+    loaded: bool,
     err: Option<String>,
-    /// when the file was last looked at
-    checked: std::time::Instant,
-    /// the first read, on a thread of its own: a big transcript read cold takes a second or more
-    reading: Option<std::sync::mpsc::Receiver<(cs::log::Log, Option<String>)>>,
+    reader: std::sync::mpsc::Receiver<(cs::log::Log, Option<String>)>,
+    /// dropped with the view: the reader thread ends
+    _stop: std::sync::mpsc::Sender<()>,
     /// scroll to the newest row on the next frame (egui keeps a scroll area's position from the last open)
     to_end: bool,
     /// the row shown whole in the detail window ("View more"), and that window to scroll back to its top
@@ -177,44 +178,37 @@ struct LogView {
 }
 
 impl LogView {
-    /// Takes the first read when it is in; after it, reads what was appended, once a second.
+    /// Takes the newest copy its reader sent.
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.reading {
-            match rx.try_recv() {
-                Ok((log, err)) => {
-                    (self.log, self.err, self.reading) = (log, err, None);
-                    self.checked = std::time::Instant::now();
-                    if self.demo_detail {
-                        self.detail = self.log.rows.len().checked_sub(1);
-                        ctx.request_repaint_of(egui::ViewportId::ROOT);
-                    }
-                }
+        let mut got = None;
+        loop {
+            match self.reader.try_recv() {
+                Ok(x) => got = Some(x),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.reading = None;
-                    self.err = Some(format!("reading {} failed", cs::tilde(&self.path)));
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        } else if self.checked.elapsed() >= std::time::Duration::from_secs(1) {
-            self.checked = std::time::Instant::now();
-            let resets = self.log.resets;
-            match self.log.update(std::path::Path::new(&self.path)) {
-                Ok(new) => {
-                    self.err = None;
-                    // the detail window may show the request being answered
-                    if new {
-                        ctx.request_repaint_of(log_viewport(true));
+                    if got.is_none() && self.err.is_none() {
+                        self.err = Some(format!("reading {} failed", cs::tilde(&self.path)));
                     }
+                    break;
                 }
-                Err(e) => self.err = Some(format!("can't read {}: {e}", cs::tilde(&self.path))),
-            }
-            if self.log.resets != resets {
-                // another file, read again from the start: the old row numbers mean nothing
-                self.detail = None;
-                self.to_end = true;
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         }
+        let Some((log, err)) = got else { return };
+        // another file, read again from the start: the old row numbers mean nothing
+        let reset = self.loaded && log.resets != self.log.resets;
+        let first = !self.loaded;
+        (self.log, self.err, self.loaded) = (log, err, true);
+        if first && self.demo_detail {
+            self.detail = self.log.rows.len().checked_sub(1);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        if reset {
+            self.detail = None;
+            self.to_end = true;
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        // the detail window may show the request being answered
+        ctx.request_repaint_of(log_viewport(true));
     }
 
     /// The main window drops it on its next frame, and the windows with it.
@@ -222,6 +216,47 @@ impl LogView {
         self.closed = true;
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
+}
+
+/// See App::raw_input_hook: KWin's empty preedits, meaningless while nothing is being composed.
+fn drop_idle_preedits(events: &mut Vec<egui::Event>, composing: bool) {
+    if !composing {
+        events.retain(|e| !matches!(e, egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) if text.is_empty()));
+    }
+}
+
+/// The log windows' reader: a thread of its own owns the Log, reads what Claude appends once a second, and sends a
+/// copy after each change. The first read of a big transcript takes a second or more when the disk cache is cold
+/// (70 ms for 50 MB warm). One copy waits at most: a hidden window draws nothing and takes none, so a newer one is
+/// sent once it took that. It ends when the view drops `stop`.
+fn read_log(path: String, ctx: egui::Context) -> (std::sync::mpsc::Receiver<(cs::log::Log, Option<String>)>, std::sync::mpsc::Sender<()>) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    cs::Blocking::spawn(move |b| {
+        let (mut log, mut last_err, mut unsent) = (cs::log::Log::default(), None, true);
+        loop {
+            let (new, err) = match log.update(b, std::path::Path::new(&path)) {
+                Ok(new) => (new, None),
+                Err(e) => (false, Some(format!("can't read {}: {e}", cs::tilde(&path)))),
+            };
+            unsent |= new || err != last_err;
+            if unsent {
+                match tx.try_send((log.clone(), err.clone())) {
+                    Ok(()) => {
+                        unsent = false;
+                        ctx.request_repaint_of(log_viewport(false));
+                    }
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                }
+            }
+            last_err = err;
+            if !matches!(stopped.recv_timeout(std::time::Duration::from_secs(1)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                return;
+            }
+        }
+    });
+    (rx, stop)
 }
 
 fn log_lock(s: &SharedLog) -> std::sync::MutexGuard<'_, LogView> {
@@ -395,8 +430,8 @@ struct Scan {
     busy: HashMap<String, (bool, u64)>,
 }
 
-fn scan() -> Scan {
-    let sessions = cs::load_sessions();
+fn scan(b: &cs::Blocking) -> Scan {
+    let sessions = cs::load_sessions(b);
     let running = cs::running(&sessions);
     let busy = running.iter().filter_map(|(path, pid)| Some((path.clone(), cs::claude_busy(*pid)?))).collect();
     Scan { sessions, running, busy }
@@ -658,17 +693,17 @@ impl App {
         app
     }
 
-    /// at startup, so the first frame already has the list
+    /// at startup, so the first frame already has the list: the window waits for it (no frame yet to freeze)
     fn rescan(&mut self) {
-        self.apply_scan(scan());
+        self.apply_scan(cs::Blocking::spawn(scan).join().expect("the session scan panicked"));
     }
 
     /// later rescans run off the UI thread; the result arrives in logic()
     fn rescan_in_background(&mut self, ctx: &egui::Context) {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(scan());
+        cs::Blocking::spawn(move |b| {
+            let _ = tx.send(scan(b));
             ctx.request_repaint();
         });
         self.scanning = Some(rx);
@@ -1263,8 +1298,8 @@ fn log_list(ui: &mut egui::Ui, shared: &SharedLog) {
     let ctx = ui.ctx().clone();
     let mut guard = log_lock(shared);
     let v = &mut *guard;
+    // its reader and the main window ask for a frame when something changed
     v.poll(&ctx);
-    ctx.request_repaint_after(std::time::Duration::from_secs(1));
     if log_closing(ui) {
         v.close(&ctx);
     }
@@ -1273,7 +1308,7 @@ fn log_list(ui: &mut egui::Ui, shared: &SharedLog) {
     let mut clicked = None;
     egui::CentralPanel::default().frame(log_frame(&pal)).show(ui, |ui| {
         let n = v.log.requests();
-        let sub = if v.reading.is_some() { "Reading the session file…".to_string() } else { format!("{n} request{} · newest at the bottom", if n == 1 { "" } else { "s" }) };
+        let sub = if !v.loaded { "Reading the session file…".to_string() } else { format!("{n} request{} · newest at the bottom", if n == 1 { "" } else { "s" }) };
         ui.label(egui::RichText::new(&v.title).size(15.0).color(pal.fg_strong));
         ui.label(egui::RichText::new(sub).size(12.0).color(pal.fg_muted));
         if let Some(err) = &v.err {
@@ -1283,7 +1318,7 @@ fn log_list(ui: &mut egui::Ui, shared: &SharedLog) {
         let gap = 8.0;
         ui.spacing_mut().item_spacing.y = gap;
         let mut area = egui::ScrollArea::vertical().max_height(ui.available_height() - 34.0).stick_to_bottom(true).auto_shrink([false, false]);
-        if v.to_end && v.reading.is_none() && !v.log.rows.is_empty() {
+        if v.to_end && v.loaded && !v.log.rows.is_empty() {
             area = area.vertical_scroll_offset(v.log.rows.len() as f32 * (LOG_ROW_H + gap));
             v.to_end = false;
         }
@@ -2516,9 +2551,7 @@ impl App {
         }
     }
 
-    /// Opens (or points) the log windows at the tab's session; already showing it, brings them to the front. The
-    /// file is read on a thread (70 ms for 50 MB
-    /// warm, over a second for 160 MB cold); after that only what Claude appends.
+    /// Opens (or points) the log windows at the tab's session; already showing it, brings them to the front.
     fn open_log(&mut self, i: usize, ctx: &egui::Context) {
         let Some(t) = self.tabs.get(i) else { return };
         let (title, tab, state) = (self.tab_title(t), t.id, Some(t.state));
@@ -2528,17 +2561,10 @@ impl App {
             ctx.send_viewport_cmd_to(log_viewport(false), egui::ViewportCommand::Focus);
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (file, c) = (path.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let mut log = cs::log::Log::default();
-            let err = log.update(std::path::Path::new(&file)).err().map(|e| format!("can't read {}: {e}", cs::tilde(&file)));
-            let _ = tx.send((log, err));
-            c.request_repaint_of(log_viewport(false));
-        });
+        let (reader, stop) = read_log(path.clone(), ctx.clone());
         let demo_detail = self.demo && std::env::var_os("CSA_LOG_OPEN").is_some();
         let view = LogView {
-            tab, title, sid, path, log: cs::log::Log::default(), err: None, checked: std::time::Instant::now(), reading: Some(rx),
+            tab, title, sid, path, log: cs::log::Log::default(), loaded: false, err: None, reader, _stop: stop,
             to_end: true, detail: None, detail_top: false, state, pal: self.pal, closed: false, demo_detail,
         };
         self.log_view = Some(std::sync::Arc::new(std::sync::Mutex::new(view)));
@@ -2910,9 +2936,7 @@ impl eframe::App for App {
     /// loop (~15 % of a core with nothing on screen changing). An empty preedit means nothing while no tab is
     /// composing, so it's dropped before egui sees it; one that ends a composition still goes through.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        if !self.tabs.iter().any(|t| t.term.composing()) {
-            raw_input.events.retain(|e| !matches!(e, egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) if text.is_empty()));
-        }
+        drop_idle_preedits(&mut raw_input.events, self.tabs.iter().any(|t| t.term.composing()));
     }
 
     /// Runs before every ui() and also while the window is hidden (covered, minimized, another Space on macOS),
@@ -3200,5 +3224,40 @@ mod tests {
         assert_eq!(super::model_name("claude-opus-5-5"), "Opus 5.5");
         assert_eq!(super::model_name("claude-sonnet-5-20261101"), "Sonnet 5");
         assert_eq!(super::model_name("claude-haiku-5-5"), "Haiku 5.5");
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    /// Rules in CLAUDE.md that the compiler doesn't check: a pattern, and what to write instead.
+    #[test]
+    fn sources_follow_the_rules() {
+        let rules = [
+            (["show_viewport", "_immediate"].concat(), "an immediate viewport is drawn in every frame of the main window, hidden or not: use show_viewport_deferred (see log_window)"),
+            (["Blocking::", "no_window"].concat(), "this program has a window: read on a thread from cs::Blocking::spawn (see read_log)"),
+        ];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for e in std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "rs")) {
+            let src = std::fs::read_to_string(e.path()).unwrap();
+            for (pat, fix) in &rules {
+                if let Some(n) = src.lines().position(|l| l.contains(pat.as_str())) {
+                    panic!("{}:{}: {pat}: {fix}", e.path().display(), n + 1);
+                }
+            }
+        }
+    }
+
+    /// The Wayland loop of 82c2648: an empty preedit while nothing is composed must not reach egui.
+    #[test]
+    fn empty_preedits_are_dropped_unless_composing() {
+        let events = || vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None }), egui::Event::Text("a".into())];
+        let mut e = events();
+        drop_idle_preedits(&mut e, false);
+        assert_eq!(e, vec![egui::Event::Text("a".into())]);
+        let mut e = events();
+        drop_idle_preedits(&mut e, true);
+        assert_eq!(e.len(), 2, "one that ends a composition goes through");
     }
 }

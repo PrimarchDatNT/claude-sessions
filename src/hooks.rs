@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-pub const ENV_TAB: &str = "CLAUDE_SESSIONS_TAB";
+pub const ENV_TAB: &str = cs::ENV_TAB;
 const EVENTS: [&str; 5] = ["UserPromptSubmit", "Stop", "Notification", "SessionStart", "SessionEnd"];
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -119,13 +119,17 @@ pub fn run_hook() {
 /// (the tab then shows that short-lived session, often as "New session"). Only the tab's own claude counts.
 fn nested_claude() -> bool {
     // SAFETY: getppid has no failure mode.
-    let mut pid = unsafe { libc::getppid() };
+    nested(unsafe { libc::getppid() }, proc_info)
+}
+
+/// Whether `pid` and its ancestors hold two claudes; `info` gives a process's (parent, is it claude).
+fn nested(mut pid: libc::pid_t, info: impl Fn(libc::pid_t) -> Option<(libc::pid_t, bool)>) -> bool {
     let mut claudes = 0;
     for _ in 0..64 {
         if pid <= 1 {
             break;
         }
-        let Some((parent, is_claude)) = proc_info(pid) else { break };
+        let Some((parent, is_claude)) = info(pid) else { break };
         if is_claude {
             claudes += 1;
             if claudes == 2 {
@@ -336,5 +340,23 @@ mod tail_tests {
         fs::write(&place, "999999").unwrap();
         assert!(Tail::open(path, Some(place), true).poll().is_empty());
         let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod nested_tests {
+    use super::*;
+
+    /// A `claude -p` that the tab's claude runs with its Bash tool inherits CLAUDE_SESSIONS_TAB: its hooks must not
+    /// take the tab over (they did, before e71dac8).
+    #[test]
+    fn a_claude_started_by_the_tabs_claude_is_nested() {
+        // tab shell 10 → claude 11 → bash 12 → claude -p 13; each claude runs its hooks through sh (14, 15)
+        let tree = std::collections::HashMap::from([(10, (1, false)), (11, (10, true)), (12, (11, false)), (13, (12, true)), (14, (13, false)), (15, (11, false))]);
+        let info = |pid| tree.get(&pid).copied();
+        assert!(nested(14, info), "the hook of claude -p");
+        assert!(!nested(15, info), "the hook of the tab's own claude");
+        let native = std::path::PathBuf::from("/home/u/.local/share/claude/versions/2.1.341");
+        assert!(is_claude("2.1.341", Some(native)) && is_claude("claude", None) && !is_claude("bash", Some("/usr/bin/bash".into())));
     }
 }

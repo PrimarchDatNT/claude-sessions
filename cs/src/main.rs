@@ -369,7 +369,7 @@ fn run_ui(all: Vec<Info>) -> std::io::Result<Option<String>> {
             KeyCode::Char('r') => {
                 let q = app.query.clone();
                 let group = app.group;
-                app = App::new(load_sessions());
+                app = App::new(load_sessions(&Blocking::no_window()));
                 app.query = q;
                 app.group = group;
                 app.refilter();
@@ -421,7 +421,7 @@ fn main() {
         );
         return;
     }
-    let all = load_sessions();
+    let all = load_sessions(&Blocking::no_window());
     if args.iter().any(|a| a == "--list") {
         list(&all);
         return;

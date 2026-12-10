@@ -173,7 +173,7 @@ pub fn typed(line: &[u8]) -> Option<Typed> {
 
 /// A transcript read so far. `update` reads what was appended since the last call, so a log window can follow a
 /// running session without reading the whole file again.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Log {
     pub rows: Vec<Row>,
     n: u32,
@@ -199,7 +199,7 @@ impl Log {
     /// Reads the lines appended to the transcript since the last call (all of them the first time); a line still
     /// being written waits for the next call. Ok(false): nothing new. A file shorter than what was read is another
     /// file: it is read again from the start (`resets` counts up, the rows' indexes change).
-    pub fn update(&mut self, path: &Path) -> std::io::Result<bool> {
+    pub fn update(&mut self, _: &crate::Blocking, path: &Path) -> std::io::Result<bool> {
         let mut f = std::fs::File::open(path)?;
         let len = f.metadata()?.len();
         if len < self.offset {
@@ -308,7 +308,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("cs-log-test-{}-{k}", std::process::id()));
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         let mut log = Log::default();
-        log.update(&path).unwrap();
+        log.update(&crate::Blocking::no_window(), &path).unwrap();
         let _ = std::fs::remove_file(&path);
         log.rows
     }
@@ -361,13 +361,13 @@ mod tests {
         let path = std::env::temp_dir().join(format!("cs-log-grow-{}", std::process::id()));
         std::fs::write(&path, format!("{ASK}\n{}", &SAY1[..30])).unwrap(); // the reply is half written
         let mut log = Log::default();
-        assert!(log.update(&path).unwrap());
+        assert!(log.update(&crate::Blocking::no_window(), &path).unwrap());
         assert_eq!((log.rows.len(), log.rows[0].reply.as_deref()), (1, None));
         std::fs::write(&path, format!("{ASK}\n{SAY1}\n{BANG}")).unwrap(); // whole, though its newline isn't there yet
-        assert!(log.update(&path).unwrap());
+        assert!(log.update(&crate::Blocking::no_window(), &path).unwrap());
         assert_eq!(log.rows[0].reply.as_deref(), Some("Đang làm."));
         assert_eq!((log.rows.len(), log.current()), (2, Some(1)));
-        assert!(!log.update(&path).unwrap());
+        assert!(!log.update(&crate::Blocking::no_window(), &path).unwrap());
         let _ = std::fs::remove_file(&path);
     }
 

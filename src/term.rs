@@ -2152,10 +2152,10 @@ mod konsole_tests {
 
     #[test]
     fn parent_claude_markers_are_recognized() {
-        for k in ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_PID", "CLAUDE_EFFORT"] {
+        for k in ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_SESSIONS_TAB"] {
             assert!(cs::is_parent_claude_var(k), "{k}");
         }
-        for k in ["CLAUDE_SESSIONS_TAB", "PATH", "ANTHROPIC_MODEL"] {
+        for k in ["PATH", "ANTHROPIC_MODEL", "CLAUDE_CONFIG_DIR"] {
             assert!(!cs::is_parent_claude_var(k), "{k}");
         }
     }
