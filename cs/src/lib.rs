@@ -15,7 +15,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub mod folders;
 pub mod log;
 
-pub const CACHE_VERSION: u32 = 1;
+/// 2: prompts counts requests as the Log window does (it counted last-prompt lines, which Claude Code repeats)
+pub const CACHE_VERSION: u32 = 2;
 
 /// Claude Code marks every process it starts (CLAUDECODE, CLAUDE_CODE_SESSION_ID, CLAUDE_CODE_CHILD_SESSION,
 /// its messaging socket…). When this program was started from inside a Claude session, each claude it opens
@@ -93,14 +94,10 @@ pub fn json_num_at(line: &[u8], key: &[u8]) -> u64 {
     }
 }
 
+/// Claude Code's lastPrompt is the text as typed (no tags around it: none of 19,500 lines had one, December 2026);
+/// what the person typed is decided in `log::user_row`, not here.
 pub fn clean_prompt(s: &str) -> Option<String> {
-    let t = s.trim();
-    if t.is_empty() || t.starts_with("<command-") || t.starts_with("<local-command") || t.starts_with("Caveat:")
-        || t.starts_with("<system-reminder>") || t.starts_with("[Request interrupted")
-    {
-        return None;
-    }
-    Some(t.split_whitespace().collect::<Vec<_>>().join(" "))
+    Some(s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty())
 }
 
 pub fn handle_line(line: &[u8], info: &mut Info) {
@@ -144,7 +141,6 @@ pub fn handle_line(line: &[u8], info: &mut Info) {
     if has(b"\"type\":\"last-prompt\"") {
         if let Some(t) = json_string_at(line, b"\"lastPrompt\":").and_then(|s| clean_prompt(&s)) {
             info.last_prompt = Some(t);
-            info.prompts += 1;
         }
         return;
     }
@@ -182,9 +178,11 @@ pub fn handle_line(line: &[u8], info: &mut Info) {
         }
         return;
     }
-    if info.first_prompt.is_none() && has(b"\"type\":\"user\"") && !has(b"\"tool_use_id\"") && !has(b"\"isMeta\":true") {
-        if let Some(c) = json_string_at(line, b"\"content\":").and_then(|s| clean_prompt(&s)) {
-            info.first_prompt = Some(c);
+    if let Some(t) = log::typed(line).filter(|t| t.kind == log::Kind::Ask) {
+        info.prompts += 1;
+        // a slash command makes a poor title
+        if info.first_prompt.is_none() && !t.command {
+            info.first_prompt = Some(t.text);
         }
     }
 }
@@ -953,5 +951,60 @@ mod registry_tests {
         assert_eq!(parse_registry(j, Some(1796402193 + 3600)), None);
         assert_eq!(parse_registry(br#"{"pid":1}"#, None), None);
         assert_eq!(parse_registry(b"not json", None), None);
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    /// The session list counts and names the person's requests as the Log window lists them. Claude Code writes
+    /// last-prompt lines again and again, and wraps commands, pastes and reminders in tags.
+    #[test]
+    fn the_list_counts_requests_as_the_log_does() {
+        let lines = [
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>Caveat: x</local-command-caveat>"}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"<command-name>/model</command-name>\n<command-args>opus</command-args>"}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"<bash-input>ls</bash-input>"}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"<system-reminder>notes</system-reminder>\nfix the build"}}"#,
+            r#"{"type":"last-prompt","lastPrompt":"fix the build"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"x","content":"ok"}]}}"#,
+            r#"{"type":"last-prompt","lastPrompt":"fix the build"}"#,
+            r#"{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"<task-notification>done</task-notification>"}}"#,
+            r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation."}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"<pasted_content>a b c</pasted_content>\nxem lỗi này"}}"#,
+            r#"{"type":"last-prompt","lastPrompt":"xem lỗi này"}"#,
+            r#"{"type":"last-prompt","lastPrompt":"xem lỗi này"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"y","type":"tool_result","content":"[Request interrupted by user for tool use]"}]}}"#,
+            r#"{"type":"user","isSidechain":true,"message":{"role":"user","content":"a subagent's brief"}}"#,
+            r#"{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"typed mid-turn"}}"#,
+            r#"{"type":"user","message":{"role":"user","content":"<system-reminder>r</system-reminder>[Request interrupted by user]"}}"#,
+        ];
+        let mut info = Info::default();
+        for l in lines {
+            handle_line(l.as_bytes(), &mut info);
+        }
+        let path = std::env::temp_dir().join(format!("cs-prompt-test-{}", std::process::id()));
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let mut log = log::Log::default();
+        log.update(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((info.prompts, log.requests()), (3, 3));
+        assert_eq!(info.first_prompt.as_deref(), Some("fix the build"));
+        assert_eq!(info.last_prompt.as_deref(), Some("xem lỗi này"));
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_that_starts_with_a_path_is_not_a_slash_command() {
+        let mut info = Info::default();
+        handle_line(r#"{"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"}}"#.as_bytes(), &mut info);
+        handle_line(r#"{"type":"user","message":{"role":"user","content":"/home/me/a.html xem giúp"}}"#.as_bytes(), &mut info);
+        assert_eq!((info.prompts, info.first_prompt.as_deref()), (2, Some("/home/me/a.html xem giúp")));
     }
 }

@@ -107,9 +107,25 @@ fn clean(text: &str) -> String {
     squash(&t)
 }
 
-/// What a user line holds: a request, a `! command`, or nothing that is the person's words.
-fn user_row(e: &Value) -> Option<(Kind, String)> {
-    if e.get("isMeta").and_then(Value::as_bool) == Some(true) || e.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
+/// What the person typed on a transcript line
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Typed {
+    /// Ask (slash commands included) or Bang
+    pub kind: Kind,
+    pub text: String,
+    /// a slash command: /compact, /model opus …
+    pub command: bool,
+}
+
+/// Claude Code's mark that the person stopped the turn (Esc), in text with its <system-reminder> blocks dropped
+fn is_interrupt(text: &str) -> bool {
+    text.trim_start().starts_with("[Request interrupted")
+}
+
+/// The one rule for what a line holds that the person typed: a request, a `! command`, or nothing.
+fn user_row(e: &Value) -> Option<Typed> {
+    let flag = |k: &str| e.get(k).and_then(Value::as_bool) == Some(true);
+    if e.get("type").and_then(Value::as_str) != Some("user") || flag("isSidechain") || flag("isMeta") || flag("isCompactSummary") {
         return None;
     }
     if !matches!(e.pointer("/origin/kind").and_then(Value::as_str), None | Some("human")) {
@@ -124,18 +140,35 @@ fn user_row(e: &Value) -> Option<(Kind, String)> {
     // Claude Code may put a <system-reminder> part before what was typed
     let text = drop_blocks(&text_of(content), "system-reminder", "");
     let t = text.trim();
+    if is_interrupt(t) {
+        return None;
+    }
+    let typed = |kind, text, command| Some(Typed { kind, text, command });
     // the tags open the message; a prompt that only mentions them stays a prompt
     if let Some(cmd) = t.starts_with("<bash-input>").then(|| between(t, "<bash-input>", "</bash-input>")).flatten() {
-        return Some((Kind::Bang, squash(cmd)));
+        return typed(Kind::Bang, squash(cmd), false);
     }
     if let Some(name) = t.starts_with("<command-").then(|| between(t, "<command-name>", "</command-name>")).flatten() {
-        // a slash command: /compact, /model …, with its arguments
         let args = between(t, "<command-args>", "</command-args>").unwrap_or("");
-        return Some((Kind::Ask, squash(&format!("{name} {args}"))));
+        return typed(Kind::Ask, squash(&format!("{name} {args}")), true);
     }
     let t = clean(t);
     const NOT_WORDS: [&str; 6] = ["<task-notification", "<local-command", "<bash-", "<command-", "Caveat:", "This session is being continued"];
-    (!t.is_empty() && !NOT_WORDS.iter().any(|p| t.starts_with(p))).then_some((Kind::Ask, t))
+    if t.is_empty() || NOT_WORDS.iter().any(|p| t.starts_with(p)) {
+        return None;
+    }
+    typed(Kind::Ask, t, false)
+}
+
+/// What the person typed on this transcript line, if anything. The session list counts and names requests with
+/// it, so its numbers match the Log window's.
+pub fn typed(line: &[u8]) -> Option<Typed> {
+    // tool results are most of the bytes: skipped before parsing
+    let has = |p: &[u8]| memchr::memmem::find(line, p).is_some();
+    if !has(b"\"type\":\"user\"") || has(b"\"role\":\"user\",\"content\":[{\"tool_use_id\"") {
+        return None;
+    }
+    user_row(&serde_json::from_slice::<Value>(line).ok()?)
 }
 
 /// A transcript read so far. `update` reads what was appended since the last call, so a log window can follow a
@@ -246,13 +279,13 @@ impl Log {
             }
             Some("user") => {
                 let raw = e.pointer("/message/content").map(text_of).unwrap_or_default();
-                if raw.trim_start().starts_with("[Request interrupted") {
+                if is_interrupt(&drop_blocks(&raw, "system-reminder", "")) {
                     if let Some(i) = self.owner {
                         self.rows[i].interrupted = true;
                     }
                     return;
                 }
-                if let Some((k, text)) = user_row(&e) {
+                if let Some(Typed { kind: k, text, .. }) = user_row(&e) {
                     if k == Kind::Ask {
                         self.n += 1;
                     }

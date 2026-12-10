@@ -2215,7 +2215,7 @@ impl App {
                         let small = |t: String, c: Color32| egui::Label::new(egui::RichText::new(t).size(11.5).color(c)).truncate();
                         if let Some(s) = info {
                             let model = model_name(s.model.as_deref().unwrap_or("?"));
-                            ui.add(small(format!("{model} · {} prompts · {:.1} MB", s.prompts, s.size as f64 / 1e6), pal.fg_muted));
+                            ui.add(small(format!("{model} · {} request{} · {:.1} MB", s.prompts, if s.prompts == 1 { "" } else { "s" }, s.size as f64 / 1e6), pal.fg_muted));
                             // context bar; id, pid and the hint live in its tooltip
                             let (bar, bar_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
                             let window = if s.window == 0 { cs::FULL_CONTEXT } else { s.window };

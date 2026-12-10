@@ -169,7 +169,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         let run = app.running.get(&s.path).map(|p| format!(" · OPEN (pid {p})")).unwrap_or_default();
         let model = s.model.as_deref().unwrap_or("?").trim_start_matches("claude-");
         lines.push(Line::from(Span::styled(
-            format!(" {} · {} prompts · since {} · {} · ctx {} · {:.1} MB · {}{}", tilde(s.cwd.as_deref().unwrap_or("?")), s.prompts,
+            format!(" {} · {} request{} · since {} · {} · ctx {} · {:.1} MB · {}{}", tilde(s.cwd.as_deref().unwrap_or("?")), s.prompts, if s.prompts == 1 { "" } else { "s" },
                     local(&s.first_ts), model, format!("{} / {}", kfmt(s.ctx), tokens_short(s.window.max(1))), s.size as f64 / 1e6, &s.id[..8.min(s.id.len())], run),
             Style::default().fg(Color::DarkGray),
         )));
