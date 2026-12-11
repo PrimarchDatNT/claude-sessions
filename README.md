@@ -79,8 +79,9 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   background shells, monitors, workflows), read from the session's transcript (src/subtasks.rs, cs/src/tasks.rs; no
   hook, no model call). Under the tab's row, a line says how many run and how many are done, then one row per task
   (status mark, kind, description, how long it ran); an agent started by an agent sits under that one. Listed: the
-  tasks running now and those of the latest request; unfolded while one runs (a click on the line folds or unfolds
-  them); "N earlier" lists 20 more of the earlier requests' tasks a click, newest first. A task begins at its tool
+  tasks running now and those of the latest request, the running ones first, then newest first; unfolded while one
+  runs (a click on the line folds or unfolds them); "N earlier" lists 20 more of the earlier requests' tasks a click,
+  in the same order. A task begins at its tool
   call (or, for a command that ran past its timeout, when it went to the background) and ends at its
   <task-notification>, at Claude's TaskStop, or for a foreground agent at its result; SendMessage starts an agent
   again. One still running when its claude went away (exited, restarted: a task begun before the claude now running

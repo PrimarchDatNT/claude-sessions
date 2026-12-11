@@ -126,14 +126,59 @@ impl List {
         }
     }
 
-    /// What the tree lists under a session: the tasks running now and those of its latest request, in the order they
-    /// started; and how many earlier ones that leaves out.
+    /// What the tree lists under a session: the tasks running now and those of its latest request, in the order of
+    /// `arrange`; and how many earlier ones that leaves out.
     pub fn shown(&self, claude: Option<u64>) -> (Vec<usize>, usize) {
-        let shown: Vec<usize> = (0..self.tasks.len())
+        let mut shown: Vec<usize> = (0..self.tasks.len())
             .filter(|&i| self.tasks[i].request == self.requests || self.now(i, claude) == Status::Running)
             .collect();
         let earlier = self.tasks.len() - shown.len();
+        self.arrange(&mut shown, claude);
         (shown, earlier)
+    }
+
+    /// Puts the tasks `idx` names in the order the tree lists them: the running ones first, then the rest, each newest
+    /// first (by when it started). A nested agent stays right under the listed agent that started it, ordered the same
+    /// way among the others that agent started.
+    pub fn arrange(&self, idx: &mut Vec<usize>, claude: Option<u64>) {
+        use std::cmp::Reverse;
+        let set = std::mem::take(idx);
+        let n = set.len();
+        let parent: Vec<Option<usize>> = (0..n)
+            .map(|j| {
+                let p = self.tasks[set[j]].parent.as_deref().filter(|p| !p.is_empty())?;
+                (0..n).find(|&q| q != j && self.tasks[set[q]].id == p)
+            })
+            .collect();
+        // running first, then the latest start; the later in the list when two began at once
+        let keys: Vec<(bool, Reverse<u64>, Reverse<usize>)> =
+            set.iter().map(|&k| (self.now(k, claude) != Status::Running, Reverse(ms(&self.tasks[k].started)), Reverse(k))).collect();
+        let sorted = |mut v: Vec<usize>| {
+            v.sort_by_key(|&j| keys[j]);
+            v
+        };
+        let mut kids: Vec<Vec<usize>> = vec![vec![]; n];
+        for j in 0..n {
+            if let Some(p) = parent[j] {
+                kids[p].push(j);
+            }
+        }
+        let kids: Vec<Vec<usize>> = kids.into_iter().map(sorted).collect();
+        fn visit(j: usize, kids: &[Vec<usize>], seen: &mut [bool], set: &[usize], out: &mut Vec<usize>) {
+            if std::mem::replace(&mut seen[j], true) {
+                return;
+            }
+            out.push(set[j]);
+            for &c in &kids[j] {
+                visit(c, kids, seen, set, out);
+            }
+        }
+        let mut seen = vec![false; n];
+        for r in sorted((0..n).filter(|&j| parent[j].is_none()).collect()) {
+            visit(r, &kids, &mut seen, &set, idx);
+        }
+        // a cycle of parents (never seen, but kept rather than lost)
+        idx.extend((0..n).filter(|&j| !seen[j]).map(|j| set[j]));
     }
 
     pub fn find(&self, tool_use: &str) -> Option<usize> {
@@ -1024,6 +1069,49 @@ mod tests {
         assert_eq!(t.list.now(1, Some(ms("2026-12-09T13:00:00Z"))), Status::Lost);
         assert_eq!(t.list.now(1, None), Status::Lost);
         assert_eq!(t.list.now(0, None), Status::Done);
+    }
+
+    #[test]
+    fn running_first_then_newest_first() {
+        // the agent finished, the two shells still run: the shell started last on top
+        let t = read(&[ASK1, AGENT, AGENT_RES, SHELL, SHELL_RES, PLAIN, MOVED, NOTIF_Q]);
+        assert_eq!(t.list.shown(Some(ms("2026-12-09T10:00:00Z"))), (vec![2, 1, 0], 0));
+        // its claude restarted: nothing runs, newest first
+        assert_eq!(t.list.shown(Some(ms("2026-12-09T13:00:00Z"))), (vec![2, 1, 0], 0));
+    }
+
+    #[test]
+    fn a_nested_agent_stays_under_its_agent() {
+        let task = |id: &str, parent: Option<&str>, started: &str, status: Status| Task {
+            kind: Kind::Agent,
+            id: id.into(),
+            tool_use: format!("toolu_{id}"),
+            title: id.into(),
+            detail: String::new(),
+            model: None,
+            request: 1,
+            started: format!("2026-12-09T11:{started}:00Z"),
+            ended: None,
+            status,
+            summary: None,
+            result: None,
+            output: None,
+            parent: parent.map(Into::into),
+        };
+        let list = List {
+            tasks: vec![
+                task("a", None, "00", Status::Done),
+                task("a1", Some("a"), "01", Status::Done),
+                task("b", None, "02", Status::Running),
+                task("b2", Some("b"), "04", Status::Running),
+                task("b1", Some("b"), "05", Status::Running),
+                task("c", None, "03", Status::Done),
+            ],
+            requests: 1,
+        };
+        let (shown, _) = list.shown(Some(ms("2026-12-09T10:00:00Z")));
+        let ids: Vec<&str> = shown.iter().map(|&k| list.tasks[k].id.as_str()).collect();
+        assert_eq!(ids, ["b", "b1", "b2", "c", "a", "a1"]);
     }
 
     #[test]

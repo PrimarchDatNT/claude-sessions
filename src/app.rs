@@ -2275,8 +2275,9 @@ impl App {
     }
 
     /// Tab `i`'s sub tasks under its row (src/subtasks.rs): a line saying what runs and what is done (a click folds the
-    /// rest), one row per task (a click shows it in place of the terminal), a nested agent under the agent that started
-    /// it, and "N earlier" for the tasks of earlier requests (a click lists 20 more of them, newest first). Lists the
+    /// rest), one row per task (a click shows it in place of the terminal; the running ones first, then newest first), a
+    /// nested agent under the agent that started it, and "N earlier" for the tasks of earlier requests (a click lists 20
+    /// more of them, newest first). Lists the
     /// tasks running now and those of the latest request, unfolded while one runs; the selected tab also gets the line
     /// when only earlier ones are left.
     /// `icon_x`, `icon_bottom`: the tab's icon, where the connector starts. Returns the bottom of the last line, None
@@ -2293,7 +2294,7 @@ impl App {
         if more > 0 {
             let older: Vec<usize> = (0..list.tasks.len()).filter(|k| !shown.contains(k)).collect();
             shown.extend_from_slice(&older[older.len() - more..]);
-            shown.sort_unstable();
+            list.arrange(&mut shown, claude);
         }
         let left = earlier - more;
         if shown.is_empty() && (earlier == 0 || !selected) {
