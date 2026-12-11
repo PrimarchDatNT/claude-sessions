@@ -6,6 +6,7 @@ use crate::hooks::{ENV_TAB, Tail};
 use crate::term::{self, Terminal};
 use crate::theme::{self, Palette, alpha};
 use cs::Info;
+use cs::tasks::Status;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Rect, Sense, Stroke, pos2, vec2};
 use eframe::emath::GuiRounding as _;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,11 @@ const LINE_X: f32 = 18.0; // vertical connector, under the section caret
 const DIVIDER_H: f32 = 13.0;
 const ROW_X: f32 = 32.0; // icon column
 const ICON: f32 = 34.0;
+/// a tab's sub tasks under its row: the line saying what runs (and "N earlier"), and each task's row
+const SUB_HEAD_H: f32 = 22.0;
+const SUB_ROW_H: f32 = 24.0;
+/// earlier sub tasks listed per click on "N earlier"
+const MORE: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 enum State {
@@ -173,7 +179,7 @@ struct LogView {
 impl LogView {
     /// Takes the newest copy its reader left.
     fn poll(&mut self) {
-        let Some((log, err)) = self.reader.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let Some((log, err)) = self.reader.take() else {
             if self.reader.thread.is_finished() && self.err.is_none() {
                 self.err = Some(format!("reading {} failed", cs::tilde(&self.path)));
             }
@@ -200,53 +206,17 @@ fn drop_idle_preedits(events: &mut Vec<egui::Event>, composing: bool) {
     }
 }
 
-/// The log's reader: a thread of its own owns the Log, reads what Claude appends once a second, and leaves a copy in
-/// `slot` after each change. The first read of a big transcript takes a second or more when the disk cache is cold
-/// (70 ms for 50 MB warm). It copies only into an empty slot: the log takes one only while drawn, and the newest state
-/// goes in once it took the last. It runs until `stop` gets a message (App::drop_log_view) or is dropped.
-struct LogReader {
-    slot: std::sync::Arc<std::sync::Mutex<Option<(cs::log::Log, Option<String>)>>>,
-    stop: std::sync::mpsc::Sender<()>,
-    thread: std::thread::JoinHandle<()>,
-}
+/// The log's reader (src/reader.rs): a thread of its own owns the Log, reads what Claude appends once a second, and
+/// leaves a copy in its slot after each change. It runs until `stop` gets a message (App::drop_log_view) or is dropped.
+type LogReader = crate::reader::Reader<cs::log::Log>;
 
 fn read_log(path: String, ctx: egui::Context) -> LogReader {
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let (stop, stopped) = std::sync::mpsc::channel::<()>();
-    let out = slot.clone();
-    let thread = cs::Blocking::spawn(move |b| {
-        let (mut log, mut last_err, mut unsent) = (cs::log::Log::default(), None, true);
-        loop {
-            let (new, err) = match log.update(b, std::path::Path::new(&path)) {
-                Ok(new) => (new, None),
-                Err(e) => (false, Some(format!("can't read {}: {e}", cs::tilde(&path)))),
-            };
-            unsent |= new || err != last_err;
-            // locked for the copy alone, never through the wait below: the log takes the slot every frame
-            let sent = unsent && {
-                let mut s = out.lock().unwrap_or_else(|e| e.into_inner());
-                let empty = s.is_none();
-                if empty {
-                    *s = Some((log.clone(), err.clone()));
-                }
-                empty
-            };
-            if sent {
-                unsent = false;
-                ctx.request_repaint();
-            }
-            last_err = err;
-            if !matches!(stopped.recv_timeout(std::time::Duration::from_secs(1)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
-                return;
-            }
-        }
-    });
-    LogReader { slot, stop, thread }
+    crate::reader::read(path, ctx, cs::log::Log::update)
 }
 
 /// a log row's height: two lines (the request, the reply's first line). Every row is as tall, so only the rows on
 /// screen are laid out: the log costs the same with 20 requests or 2000.
-const LOG_ROW_H: f32 = 40.0;
+pub(crate) const LOG_ROW_H: f32 = 40.0;
 
 struct IconPick {
     key: String,
@@ -326,6 +296,12 @@ enum Act {
     Unpin(String),
     /// quit for real (the tray's Quit, Ctrl+Shift+Q), not just close the window
     Quit,
+    /// one of a tab's sub tasks in place of its terminal: the tab, and the call that started the task
+    Task(usize, String),
+    /// a tab's sub tasks (its id) unfolded or folded (which lists its earlier ones no more)
+    SubFold(u64, bool),
+    /// how many of a tab's earlier sub tasks (its id) to list too
+    SubMore(u64, usize),
 }
 
 pub struct App {
@@ -377,6 +353,21 @@ pub struct App {
     icons: crate::icons::Icons,
     icon_pick: Option<IconPick>,
     log_view: Option<LogView>,
+    /// one of a tab's sub tasks in place of its terminal (src/subtasks.rs), as the log is; the two never show at once
+    task_view: Option<crate::subtasks::TaskView>,
+    /// every open tab's sub tasks, read on a thread of its own
+    watch: crate::subtasks::Watch,
+    /// when the claude running each session started (session path → ms, Claude Code's registry): a task begun
+    /// before is no longer running
+    claude_started: HashMap<String, u64>,
+    /// a tab's sub tasks unfolded (true) or folded (false) by hand, by tab id; else unfolded while one runs
+    sub_open: HashMap<u64, bool>,
+    /// how many of a tab's earlier sub tasks (earlier requests', newest first) are listed too, by tab id
+    sub_more: HashMap<u64, usize>,
+    /// screenshots of the demo tabs' real sub tasks, read as the app reads them (CSA_TASKS=real), not made up
+    real_tasks: bool,
+    /// screenshots: the task to show once the selected tab's list is in (CSA_TASK=N)
+    demo_task: Option<usize>,
     /// nothing held Esc when the last frame ended: an Esc now closes the log (log_list)
     esc_free: bool,
     last_icon_check: f64,
@@ -407,13 +398,16 @@ struct Scan {
     sessions: Vec<Info>,
     running: HashMap<String, u32>,
     busy: HashMap<String, (bool, u64)>,
+    /// session path → when the claude running it started (ms)
+    started: HashMap<String, u64>,
 }
 
 fn scan(b: &cs::Blocking) -> Scan {
     let sessions = cs::load_sessions(b);
     let running = cs::running(&sessions);
     let busy = running.iter().filter_map(|(path, pid)| Some((path.clone(), cs::claude_busy(*pid)?))).collect();
-    Scan { sessions, running, busy }
+    let started = running.iter().filter_map(|(path, pid)| Some((path.clone(), cs::claude_started(*pid)?))).collect();
+    Scan { sessions, running, busy, started }
 }
 
 fn home() -> String {
@@ -561,6 +555,13 @@ impl App {
             icons: crate::icons::Icons::new(!demo),
             icon_pick: None,
             log_view: None,
+            task_view: None,
+            watch: crate::subtasks::Watch::new(&cc.egui_ctx, !demo || std::env::var("CSA_TASKS").as_deref() == Ok("real")),
+            claude_started: HashMap::new(),
+            sub_open: HashMap::new(),
+            sub_more: HashMap::new(),
+            real_tasks: std::env::var("CSA_TASKS").as_deref() == Ok("real"),
+            demo_task: None,
             esc_free: true,
             last_icon_check: 0.0,
             last_launch_check: 0.0,
@@ -601,6 +602,17 @@ impl App {
         }
         if demo {
             app.demo_tabs(&cc.egui_ctx);
+            // screenshots of a sub task in place of the terminal: CSA_TASK=N (the Nth task listed under the selected
+            // demo tab, from 0; CSA_SEL); CSA_TASK_OPEN=1 shows its last step in the View more popup
+            app.demo_task = std::env::var("CSA_TASK").ok().and_then(|v| v.parse::<usize>().ok());
+            // CSA_SUB_MORE=N: the selected demo tab's sub tasks unfolded, with N of its earlier ones
+            if let (Some(n), Some(t)) = (std::env::var("CSA_SUB_MORE").ok().and_then(|v| v.parse::<usize>().ok()), app.sel.and_then(|i| app.tabs.get(i))) {
+                let id = t.id;
+                app.sub_open.insert(id, true);
+                if n > 0 {
+                    app.sub_more.insert(id, n);
+                }
+            }
             // screenshots of the session log: CSA_LOG=1 (the selected demo tab's real session file, read only; CSA_SEL);
             // CSA_LOG_OPEN=1 shows its last row in the View more popup
             if std::env::var_os("CSA_LOG").is_some() && !app.tabs.is_empty() {
@@ -691,8 +703,9 @@ impl App {
     }
 
     fn apply_scan(&mut self, scan: Scan) {
-        let Scan { sessions, running, busy } = scan;
+        let Scan { sessions, running, busy, started } = scan;
         self.sessions = sessions;
+        self.claude_started = started;
         self.claudes = running.iter().map(|(path, pid)| (*pid, path.clone())).collect();
         let open: Vec<&str> = self.tabs.iter().filter_map(|t| t.session.as_deref()).collect();
         self.elsewhere = running.into_iter().filter(|(path, _)| !open.iter().any(|id| path.contains(id))).collect();
@@ -750,7 +763,7 @@ impl App {
             if let Some(i) = self.tabs.iter().position(|t| t.session.as_deref() == Some(id)) {
                 if select {
                     self.sel = Some(i);
-                    self.drop_log_view();
+                    self.drop_panes();
                     self.tabs[i].term.focus_next = true;
                 }
                 return;
@@ -960,7 +973,7 @@ impl App {
                 continue;
             }
             let Some(i) = self.tabs.iter().position(|t| t.id == ev.tab) else { continue };
-            let visible = focused && self.sel == Some(i) && !self.log_covers(i);
+            let visible = focused && self.sel == Some(i) && !self.covered(i);
             let mut alert = None;
             {
                 let t = &mut self.tabs[i];
@@ -1032,7 +1045,7 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         // read the terminal before entering egui's input lock: never lock a terminal inside an egui closure
-        let plain_shell = self.sel.filter(|&s| !self.tabs[s].term.alt_screen() && !self.log_covers(s));
+        let plain_shell = self.sel.filter(|&s| !self.tabs[s].term.alt_screen() && !self.covered(s));
         let mut scroll = None;
         ctx.input_mut(|i| {
             if hit(i, Key::T) {
@@ -1101,8 +1114,8 @@ impl App {
                     if i < self.tabs.len() {
                         self.sel = Some(i);
                         self.tabs[i].term.focus_next = true;
-                        // its terminal, also when it is the tab whose log was shown
-                        self.drop_log_view();
+                        // its terminal, also when it is the tab whose log (or a task) was shown
+                        self.drop_panes();
                     }
                 }
                 Act::Close(i) => self.request_close(i),
@@ -1130,6 +1143,28 @@ impl App {
                 Act::PickIcon(key, title, cwd) => self.icon_pick = Some(IconPick { key, title, cwd, query: String::new() }),
                 Act::Unpin(key) => self.icons.pin(&key, None),
                 Act::Quit => self.quit_for_real(ctx),
+                Act::Task(i, tool_use) => {
+                    if i < self.tabs.len() {
+                        self.sel = Some(i);
+                        self.open_task(i, tool_use);
+                        // the terminal under it isn't drawn: nothing holds the keyboard, and Esc is the view's
+                        ctx.memory_mut(|m| m.stop_text_input());
+                    }
+                }
+                Act::SubFold(id, open) => {
+                    self.sub_open.insert(id, open);
+                    if !open {
+                        self.sub_more.remove(&id);
+                    }
+                }
+                Act::SubMore(id, n) => {
+                    if n == 0 {
+                        self.sub_more.remove(&id);
+                    } else {
+                        self.sub_more.insert(id, n);
+                        self.sub_open.insert(id, true);
+                    }
+                }
                 Act::ToggleTree => {
                     self.ui.tree_hidden = !self.ui.tree_hidden;
                     self.save_ui();
@@ -1179,6 +1214,10 @@ impl App {
                     2 => vec![task("subagent", "Review the diff"), task("subagent", "Check the docs"), task("workflow", "review-changes")],
                     _ => vec![],
                 };
+                // sub tasks of every look, with files of their own (src/subtasks.rs)
+                if let Some(path) = self.info(&sid).map(|s| s.path.clone()).filter(|_| !self.real_tasks) {
+                    self.watch.lists.insert(path, crate::subtasks::demo_list(k));
+                }
                 self.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, stopped_ms: 0 });
             }
         }
@@ -1217,7 +1256,7 @@ fn log_mark(r: &cs::log::Row, pal: &Palette) -> (String, Color32) {
     }
 }
 
-fn log_dot(ui: &mut egui::Ui, rect: Rect, c: Color32, filled: bool) {
+pub(crate) fn log_dot(ui: &mut egui::Ui, rect: Rect, c: Color32, filled: bool) {
     if filled {
         ui.painter().circle_filled(rect.center(), 4.0, c);
     } else {
@@ -1284,25 +1323,7 @@ fn log_frame(pal: &Palette) -> egui::Frame {
 /// its repeats would go to the terminal that comes back, and interrupt Claude.
 fn log_list(ui: &mut egui::Ui, v: &mut LogView, title: &str, state: Option<State>, pal: &Palette, esc_free: bool) -> bool {
     v.poll();
-    // The log's Esc: pressed and released with nothing else holding Esc in between, and the window focused throughout.
-    // A popup, a menu or a dialog that came during the hold, and took its repeats, keeps it; a release after the
-    // window lost focus (lost, faked by X11 as it leaves, or another app's key) closes nothing.
-    let free = esc_free && v.detail.is_none();
-    if !free {
-        v.esc_armed = false;
-    }
-    // in order: a frame can hold one Esc's release and the next one's press, and closes only with Esc up
-    let mut close = false;
-    ui.input(|i| {
-        for e in &i.events {
-            match e {
-                egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, .. } => (v.esc_armed, close) = (free, false),
-                egui::Event::Key { key: Key::Escape, pressed: false, .. } => close = std::mem::take(&mut v.esc_armed),
-                egui::Event::WindowFocused(false) => v.esc_armed = false,
-                _ => {}
-            }
-        }
-    });
+    let mut close = esc_release(ui, &mut v.esc_armed, esc_free && v.detail.is_none());
     let current = v.log.current();
     let n = v.log.requests();
     let sub = if !v.loaded { "Reading the session file…".to_string() } else { format!("{n} request{} · newest at the bottom", if n == 1 { "" } else { "s" }) };
@@ -1345,6 +1366,30 @@ fn log_list(ui: &mut egui::Ui, v: &mut LogView, title: &str, state: Option<State
     if let Some(i) = clicked {
         (v.detail, v.detail_top) = (Some(i), true);
     }
+    close
+}
+
+/// Esc for a view in place of the terminal (the log, a task): it closes on an Esc pressed and released with nothing else
+/// holding Esc in between (`free`: no popup of its own, and nothing else held Esc as the last frame ended), and the
+/// window focused throughout. A popup, a menu or a dialog that came during the hold, and took its repeats, keeps it; a
+/// release after the window lost focus (lost, faked by X11 as it leaves, or another app's key) closes nothing. On the
+/// release, never the press: a held Esc's repeats would reach the terminal back in its place, and interrupt Claude.
+pub(crate) fn esc_release(ui: &egui::Ui, armed: &mut bool, free: bool) -> bool {
+    if !free {
+        *armed = false;
+    }
+    // in order: a frame can hold one Esc's release and the next one's press, and closes only with Esc up
+    let mut close = false;
+    ui.input(|i| {
+        for e in &i.events {
+            match e {
+                egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, .. } => (*armed, close) = (free, false),
+                egui::Event::Key { key: Key::Escape, pressed: false, .. } => close = std::mem::take(armed),
+                egui::Event::WindowFocused(false) => *armed = false,
+                _ => {}
+            }
+        }
+    });
     close
 }
 
@@ -2130,8 +2175,13 @@ impl App {
                         acts.push(Act::Close(i));
                     }
                 });
+                let icon_x = row_rect.left() + ROW_X + ICON / 2.0 + 2.0;
+                let sub_bottom = self.sub_rows(ui, i, icon_x, row_rect.center().y + ICON / 2.0, selected, acts);
                 if selected {
-                    let bg = row_bg(row_rect);
+                    let mut bg = row_bg(row_rect);
+                    if let Some(b) = sub_bottom {
+                        bg.max.y = bg.max.y.max(b + 2.0);
+                    }
                     let bottom = self.details(ui, i, bg, sid, pid, &cwd, acts);
                     let r = Rect::from_min_max(bg.min, pos2(bg.right(), bottom));
                     let stroke = Stroke::new(1.0, alpha(pal.accent, 0.65));
@@ -2222,6 +2272,151 @@ impl App {
             self.connectors(ui, top, &mids);
             ui.add_space(12.0);
         });
+    }
+
+    /// Tab `i`'s sub tasks under its row (src/subtasks.rs): a line saying what runs and what is done (a click folds the
+    /// rest), one row per task (a click shows it in place of the terminal), a nested agent under the agent that started
+    /// it, and "N earlier" for the tasks of earlier requests (a click lists 20 more of them, newest first). Lists the
+    /// tasks running now and those of the latest request, unfolded while one runs; the selected tab also gets the line
+    /// when only earlier ones are left.
+    /// `icon_x`, `icon_bottom`: the tab's icon, where the connector starts. Returns the bottom of the last line, None
+    /// when there is nothing to list.
+    fn sub_rows(&self, ui: &mut egui::Ui, i: usize, icon_x: f32, icon_bottom: f32, selected: bool, acts: &mut Vec<Act>) -> Option<f32> {
+        use crate::subtasks as st;
+        let pal = self.pal;
+        let id = self.tabs[i].id;
+        let claude = self.claude_since(i);
+        let (list, _) = self.sub_list(i)?;
+        let (mut shown, earlier) = list.shown(claude);
+        // the newest `more` of the earlier ones too, in their place
+        let more = self.sub_more.get(&id).copied().unwrap_or(0).min(earlier);
+        if more > 0 {
+            let older: Vec<usize> = (0..list.tasks.len()).filter(|k| !shown.contains(k)).collect();
+            shown.extend_from_slice(&older[older.len() - more..]);
+            shown.sort_unstable();
+        }
+        let left = earlier - more;
+        if shown.is_empty() && (earlier == 0 || !selected) {
+            return None;
+        }
+        let status: Vec<Status> = shown.iter().map(|&k| list.now(k, claude)).collect();
+        let count = |s: Status| status.iter().filter(|&&x| x == s).count();
+        let running = count(Status::Running);
+        let open = !shown.is_empty() && self.sub_open.get(&id).copied().unwrap_or(running > 0);
+        let x0 = icon_x + 14.0;
+        let right = ui.max_rect().right() - 8.0;
+        let width = ui.available_width();
+        let mut mids = vec![];
+        let small = |ui: &egui::Ui, t: &str, size: f32, c: Color32, max: f32| elided(ui, t, FontId::proportional(size), c, max.max(0.0));
+
+        // what runs and what is done; a click folds the rest
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, SUB_HEAD_H), Sense::click());
+        let mid = rect.center().y;
+        if resp.hovered() {
+            ui.painter().rect_filled(Rect::from_min_max(pos2(x0 - 6.0, rect.top() + 1.0), pos2(right, rect.bottom() - 1.0)), 6.0, Color32::from_white_alpha(10));
+        }
+        let mut parts = vec![];
+        for (s, word) in [(Status::Running, "running"), (Status::Done, "done"), (Status::Failed, "failed"), (Status::Stopped, "stopped"), (Status::Lost, "ended with its claude")] {
+            let n = count(s);
+            if n > 0 {
+                parts.push(format!("{n} {word}"));
+            }
+        }
+        let head = if shown.is_empty() {
+            format!("{earlier} earlier task{}", if earlier == 1 { "" } else { "s" })
+        } else {
+            format!("{} task{} · {}", shown.len(), if shown.len() == 1 { "" } else { "s" }, parts.join(" · "))
+        };
+        // the caret: ▸ folded, ▾ unfolded
+        let c = pos2(x0 + 5.0, mid);
+        let tri = if open { vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.5)] } else { vec![c + vec2(-2.0, -3.5), c + vec2(2.5, 0.0), c + vec2(-2.0, 3.5)] };
+        ui.painter().add(egui::Shape::convex_polygon(tri, pal.fg_muted, Stroke::NONE));
+        let hc = if running > 0 { pal.bg_work } else { pal.fg_muted };
+        let g = small(ui, &head, 11.5, hc, right - x0 - 18.0);
+        ui.painter().galley(pos2(x0 + 16.0, mid - g.size().y / 2.0), g, hc);
+        let tip = if shown.is_empty() { "Show this session's earlier sub tasks" } else if open { "Fold the sub tasks" } else { "Show the sub tasks: subagents, background shells, monitors, workflows" };
+        if resp.on_hover_text(tip).clicked() {
+            acts.push(if shown.is_empty() { Act::SubMore(id, MORE) } else { Act::SubFold(id, !open) });
+        }
+        mids.push(mid);
+        let mut bottom = rect.bottom();
+
+        if open {
+            for (n, &k) in shown.iter().enumerate() {
+                let t = &list.tasks[k];
+                let s = status[n];
+                let depth = list.depth(k) as f32;
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, SUB_ROW_H), Sense::click());
+                let mid = rect.center().y;
+                let x = x0 + depth * 14.0;
+                let p = ui.painter();
+                let viewing = self.task_view.as_ref().is_some_and(|v| v.tab == id && v.tool_use == t.tool_use);
+                let bg = Rect::from_min_max(pos2(x0 - 6.0, rect.top() + 1.0), pos2(right, rect.bottom() - 1.0));
+                if viewing {
+                    p.rect_filled(bg, 6.0, alpha(pal.accent, 0.20));
+                } else if resp.hovered() {
+                    p.rect_filled(bg, 6.0, Color32::from_white_alpha(10));
+                }
+                if depth > 0.0 {
+                    // an elbow from the agent that started it
+                    let px = x - 9.0;
+                    p.line_segment([pos2(px, rect.top() - 2.0), pos2(px, mid)], Stroke::new(1.0, pal.guide));
+                    p.line_segment([pos2(px, mid), pos2(x - 1.0, mid)], Stroke::new(1.0, pal.guide));
+                }
+                st::paint_status(p, pos2(x + 5.0, mid), s, &pal);
+                let mut rx = right - 4.0;
+                if let Some(d) = st::duration(t, s) {
+                    let g = small(ui, &d, 11.0, pal.fg_dim, 80.0);
+                    rx -= g.size().x;
+                    ui.painter().galley(pos2(rx, mid - g.size().y / 2.0), g, pal.fg_dim);
+                    rx -= 8.0;
+                }
+                let kg = small(ui, t.kind.label(), 10.5, pal.fg_dim, 60.0);
+                let kx = x + 15.0;
+                let kw = kg.size().x;
+                ui.painter().galley(pos2(kx, mid - kg.size().y / 2.0 + 0.5), kg, pal.fg_dim);
+                let tc = if s == Status::Running { pal.fg } else { pal.fg_muted };
+                let tg = small(ui, &t.title, 12.5, tc, rx - (kx + kw + 6.0));
+                ui.painter().galley(pos2(kx + kw + 6.0, mid - tg.size().y / 2.0), tg, tc);
+                let resp = resp.on_hover_text(st::tip(t, s));
+                if resp.clicked() {
+                    acts.push(Act::Task(i, t.tool_use.clone()));
+                }
+                if depth == 0.0 {
+                    mids.push(mid);
+                }
+                bottom = rect.bottom();
+            }
+            if earlier > 0 {
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, SUB_HEAD_H), Sense::click());
+                let mid = rect.center().y;
+                if resp.hovered() {
+                    ui.painter().rect_filled(Rect::from_min_max(pos2(x0 - 6.0, rect.top() + 1.0), pos2(right, rect.bottom() - 1.0)), 6.0, Color32::from_white_alpha(10));
+                }
+                let label = match left {
+                    0 => "Only the latest request's".to_string(),
+                    n if n <= MORE => format!("{n} earlier"),
+                    n => format!("{n} earlier · show {MORE} more"),
+                };
+                let g = small(ui, &label, 11.5, pal.accent, right - x0 - 18.0);
+                ui.painter().galley(pos2(x0 + 16.0, mid - g.size().y / 2.0), g, pal.accent);
+                let tip = if left == 0 { "List only the tasks running now and the latest request's" } else { "List earlier requests' tasks too, newest first" };
+                if resp.on_hover_text(tip).clicked() {
+                    acts.push(Act::SubMore(id, if left == 0 { 0 } else { more + MORE }));
+                }
+                mids.push(mid);
+                bottom = rect.bottom();
+            }
+        }
+        // from the tab's icon down to each line
+        let p = ui.painter();
+        let last = *mids.last()?;
+        p.line_segment([pos2(icon_x, icon_bottom + 2.0), pos2(icon_x, last)], Stroke::new(1.0, pal.guide));
+        for y in mids {
+            p.line_segment([pos2(icon_x, y), pos2(x0 - 3.0, y)], Stroke::new(1.0, pal.guide));
+        }
+        ui.add_space(ROW_GAP);
+        Some(bottom)
     }
 
     /// The selected tab's details, under its row in the same card (`bg` = the row's box; the caller paints the
@@ -2558,6 +2753,7 @@ impl App {
         let (sid, path) = (s.id.clone(), s.path.clone());
         let reader = read_log(path.clone(), ctx.clone());
         let demo_detail = self.demo && std::env::var_os("CSA_LOG_OPEN").is_some();
+        self.drop_task_view();
         self.drop_log_view();
         self.log_view = Some(LogView {
             tab, sid, path, log: cs::log::Log::default(), loaded: false, err: None, reader,
@@ -2570,6 +2766,57 @@ impl App {
         if let Some(v) = self.log_view.take() {
             let _ = v.reader.stop.send(());
         }
+    }
+
+    /// The log or a task, whichever shows in place of a terminal, goes: the terminal again.
+    fn drop_panes(&mut self) {
+        self.drop_log_view();
+        self.drop_task_view();
+    }
+
+    /// Shows one of tab `i`'s sub tasks in place of its terminal (the log goes); already showing it, nothing changes.
+    fn open_task(&mut self, i: usize, tool_use: String) {
+        let Some(t) = self.tabs.get(i) else { return };
+        let Some(path) = self.info(&t.session).map(|s| s.path.clone()) else { return };
+        if self.task_view.as_ref().is_some_and(|v| v.tab == t.id && v.tool_use == tool_use) {
+            return;
+        }
+        let id = t.id;
+        self.drop_panes();
+        let demo_detail = self.demo && std::env::var_os("CSA_TASK_OPEN").is_some();
+        self.task_view = Some(crate::subtasks::TaskView::new(id, path, tool_use, demo_detail));
+    }
+
+    fn drop_task_view(&mut self) {
+        if let Some(mut v) = self.task_view.take() {
+            v.stop();
+        }
+    }
+
+    /// Keeps the task view on its tab: another tab picked, its own gone, or its session changed (/clear) closes it.
+    fn task_follow(&mut self) {
+        let Some(v) = &self.task_view else { return };
+        let here = self.sel.and_then(|i| self.tabs.get(i)).is_some_and(|t| t.id == v.tab && self.info(&t.session).is_some_and(|s| s.path == v.session));
+        if !here {
+            self.drop_task_view();
+        }
+    }
+
+    /// When the claude running tab `i`'s session started (ms): a task begun before it is no longer running. 0 while the
+    /// hooks say Claude works and the scan hasn't found its claude yet; None when no claude runs the session.
+    fn claude_since(&self, i: usize) -> Option<u64> {
+        if self.demo && !self.real_tasks {
+            return Some(0);
+        }
+        let t = self.tabs.get(i)?;
+        let started = self.info(&t.session).and_then(|s| self.claude_started.get(&s.path).copied());
+        started.or((matches!(t.state, State::Running | State::Background)).then_some(0))
+    }
+
+    /// Tab `i`'s sub tasks, and its session's transcript they were read from
+    fn sub_list(&self, i: usize) -> Option<(&cs::tasks::List, &str)> {
+        let path = self.info(&self.tabs.get(i)?.session)?.path.as_str();
+        Some((self.watch.lists.get(path)?, path))
     }
 
     /// Keeps the log on its tab: another tab picked (or its own gone) closes it, a /clear there moves it to the tab's
@@ -2777,8 +3024,8 @@ impl App {
     /// the tray's dot for tabs that wait. Returns when asked back (the tray, a second start, a clicked
     /// notification): true to make the window again, false to quit.
     pub fn wait_hidden(&mut self) -> bool {
-        // the log went with the window; it doesn't come back with it
-        self.drop_log_view();
+        // the log (or a task) went with the window; it doesn't come back with it
+        self.drop_panes();
         // what the window held (its GPU device, egui's caches) is free now
         crate::mem::give_back();
         crate::tray::set_window(None);
@@ -2944,6 +3191,11 @@ impl App {
         self.log_view.as_ref().is_some_and(|v| self.tabs.get(i).is_some_and(|t| t.id == v.tab))
     }
 
+    /// The log or a task is shown in place of tab `i`'s terminal.
+    fn covered(&self, i: usize) -> bool {
+        self.log_covers(i) || self.task_view.as_ref().is_some_and(|v| self.tabs.get(i).is_some_and(|t| t.id == v.tab))
+    }
+
     fn refocus_terminal(&mut self) {
         if let Some(t) = self.sel.and_then(|s| self.tabs.get_mut(s)) {
             t.term.focus_next = true;
@@ -3065,18 +3317,37 @@ impl App {
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
-        let log_tab = self.log_view.as_ref().map(|v| v.tab);
+        let covered_tab = self.log_view.as_ref().map(|v| v.tab).or(self.task_view.as_ref().map(|v| v.tab));
         for (i, t) in self.tabs.iter_mut().enumerate() {
             t.term.drain_events(ctx, &self.tpal);
-            t.term.set_shown(window_shown && self.sel == Some(i) && log_tab != Some(t.id));
+            t.term.set_shown(window_shown && self.sel == Some(i) && covered_tab != Some(t.id));
         }
+        // the open tabs' sub tasks: read while the tree shows them (or a task is shown)
+        self.watch.poll();
+        // screenshots: the Nth task listed under the selected tab (else the Nth newest), once its list is in
+        if let (Some(n), Some(i)) = (self.demo_task, self.sel) {
+            let claude = self.claude_since(i);
+            let pick = self.sub_list(i).map(|(l, _)| {
+                let shown = l.shown(claude).0;
+                let k = if shown.is_empty() { l.tasks.len().checked_sub(n + 1) } else { shown.get(n).copied() };
+                k.map(|k| l.tasks[k].tool_use.clone())
+            });
+            if let Some(pick) = pick {
+                self.demo_task = None;
+                if let Some(tool_use) = pick {
+                    self.open_task(i, tool_use);
+                }
+            }
+        }
+        let paths: Vec<String> = self.tabs.iter().filter_map(|t| self.info(&t.session).map(|s| s.path.clone())).collect();
+        self.watch.want(paths, window_shown && (!self.ui.tree_hidden || self.task_view.is_some()));
         self.hook_events(ctx);
         // a click on a tab's notification: that tab, in front
         for id in crate::notify::take_clicked() {
             if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
                 self.sel = Some(i);
                 self.tabs[i].attention = false;
-                self.drop_log_view();
+                self.drop_panes();
                 self.refocus_terminal();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -3132,7 +3403,7 @@ impl App {
                 None => {}
             }
         }
-        if let Some(s) = self.sel.filter(|&s| !self.log_covers(s)) {
+        if let Some(s) = self.sel.filter(|&s| !self.covered(s)) {
             if ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
                 self.tabs[s].attention = false;
             }
@@ -3165,9 +3436,34 @@ impl App {
                 .show(ui, |ui| self.tree(ui, &mut acts));
         }
         self.log_follow(&ctx);
+        self.task_follow();
         // log_follow keeps the log on the selected tab
         let log_tab = self.sel.filter(|_| self.log_view.is_some()).map(|s| (self.tab_title(&self.tabs[s]), self.tabs[s].state));
-        if let (Some(v), Some((title, state))) = (self.log_view.as_mut(), log_tab) {
+        // task_follow keeps the task view on the selected tab
+        let task_tab = self.sel.filter(|_| self.task_view.is_some()).map(|s| {
+            let found = self.task_view.as_ref().and_then(|v| {
+                let (l, _) = self.sub_list(s)?;
+                let k = l.find(&v.tool_use)?;
+                Some((l.tasks[k].clone(), l.now(k, self.claude_since(s))))
+            });
+            (self.tab_title(&self.tabs[s]), found)
+        });
+        if let (Some(v), Some((title, found))) = (self.task_view.as_mut(), task_tab) {
+            let mut close = false;
+            let esc_free = self.esc_free;
+            let (task, status) = match &found {
+                Some((t, st)) => (Some(t), *st),
+                None => (None, Status::Lost),
+            };
+            egui::CentralPanel::default().frame(log_frame(&pal)).show(ui, |ui| close = crate::subtasks::pane(ui, v, task, status, &title, &pal, esc_free));
+            crate::subtasks::popup(&ctx, v, &pal);
+            if close {
+                self.drop_task_view();
+                if !self.dialog_open() {
+                    self.refocus_terminal();
+                }
+            }
+        } else if let (Some(v), Some((title, state))) = (self.log_view.as_mut(), log_tab) {
             let mut close = false;
             let esc_free = self.esc_free;
             egui::CentralPanel::default().frame(log_frame(&pal)).show(ui, |ui| close = log_list(ui, v, &title, Some(state), &pal, esc_free));

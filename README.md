@@ -75,6 +75,25 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   its lower window (or "auto"), else the full 1M. Right after a compaction (/compact or auto) the bar drops to the
   compacted size, Claude Code's postTokens plus what the system prompt and tools added after the session's previous
   compaction (else a typical 55k), until the next reply gives the real figure.
+- Sub tasks under a tab: the work its Claude started beside the turn, as Claude Code's /tasks lists it (subagents,
+  background shells, monitors, workflows), read from the session's transcript (src/subtasks.rs, cs/src/tasks.rs; no
+  hook, no model call). Under the tab's row, a line says how many run and how many are done, then one row per task
+  (status mark, kind, description, how long it ran); an agent started by an agent sits under that one. Listed: the
+  tasks running now and those of the latest request; unfolded while one runs (a click on the line folds or unfolds
+  them); "N earlier" lists 20 more of the earlier requests' tasks a click, newest first. A task begins at its tool
+  call (or, for a command that ran past its timeout, when it went to the background) and ends at its
+  <task-notification>, at Claude's TaskStop, or for a foreground agent at its result; SendMessage starts an agent
+  again. One still running when its claude went away (exited, restarted: a task begun before the claude now running
+  the session started) shows as ended with its claude. One thread reads every open tab's transcript, what was
+  appended once a second, and only while the tree (or a task) is on screen; the first read of a 1.5 GB transcript
+  takes ~0.3 s warm. A click on a task shows it in place of the terminal, as the log does, following it: an agent's
+  steps from its own transcript (`<session>/subagents/agent-<id>.jsonl`: what it was asked, each tool call with what
+  it was given and the first line of what came back, what it said; View more shows a step whole), a shell's or a
+  monitor's output from the file Claude Code writes it to (its last 192 KB, colors dropped, a line rewritten with \r
+  as it ended; macOS clears those files in /tmp at restart). Close or Esc (the popup's first), or a click on any tab,
+  brings the terminal back. Screenshots: `CSA_TASK=N [CSA_TASK_OPEN=1]` (made-up tasks with files of their own),
+  `CSA_TASKS=real` (the demo tabs' real tasks), `CSA_SUB_MORE=N`; a real transcript's tasks and the time to read them:
+  `CS_TASKS_FILE=<session>.jsonl cargo test --release -p cs real_transcript -- --ignored --nocapture`.
 - New session (the + button, Ctrl+Shift+T): type a folder, with suggestions under the field. A path completes from the disk
   (`~/Pro` lists `~/Projects/`; Tab or a click goes inside it and lists its folders, hidden ones once you type a
   `.`), a word matches recent session folders and the folders in home; ↑↓ pick a row, Enter opens it (or the typed

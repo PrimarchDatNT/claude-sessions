@@ -7,6 +7,9 @@
 //!   CSA_NEW="~/Pro" [CSA_NEW_SEL=1]: with the New session dialog open, that typed in its field (and that row picked).
 //!   CSA_LOG=1 [CSA_LOG_OPEN=1]: the selected demo tab's session log (its real file, only read) in place of its
 //!   terminal [with its last row in the View more popup].
+//!   CSA_TASK=N [CSA_TASK_OPEN=1]: the Nth sub task listed under the selected demo tab in place of its terminal [with
+//!   its last step in the View more popup]. CSA_TASKS=real: the demo tabs' real sub tasks, read from their transcripts.
+//!   CSA_SUB_MORE=N: the selected tab's sub tasks unfolded, N of the earlier ones listed too.
 
 mod app;
 mod hooks;
@@ -14,6 +17,8 @@ mod icons;
 mod mem;
 mod notify;
 mod ptyd;
+mod reader;
+mod subtasks;
 mod sysmon;
 mod term;
 mod theme;

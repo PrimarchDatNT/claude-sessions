@@ -14,6 +14,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub mod folders;
 pub mod log;
+pub mod tasks;
 
 /// Permission to read a lot: every transcript (load_sessions) or a whole one (scan, log::Log::update), seconds when the
 /// disk cache is cold. A window's UI thread never holds one: `spawn` makes it inside the thread it starts, and it
@@ -811,6 +812,18 @@ pub fn claude_busy(pid: u32) -> Option<(bool, u64)> {
     }
     let e: Entry = serde_json::from_slice(&fs::read(home().join(format!(".claude/sessions/{pid}.json"))).ok()?).ok()?;
     (!e.status.is_empty()).then(|| (e.status == "busy", e.status_updated_at))
+}
+
+/// When a running claude started (ms), from its own registry (~/.claude/sessions/<pid>.json): a background task begun
+/// before it was the claude before's (a restart, a resume), which took it along when it went.
+pub fn claude_started(pid: u32) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(rename = "startedAt", default)]
+        started_at: u64,
+    }
+    let e: Entry = serde_json::from_slice(&fs::read(home().join(format!(".claude/sessions/{pid}.json"))).ok()?).ok()?;
+    (e.started_at > 0).then_some(e.started_at)
 }
 
 fn registered_session(pid: u32, start: Option<u64>) -> Option<String> {
