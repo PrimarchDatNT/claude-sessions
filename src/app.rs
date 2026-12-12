@@ -25,7 +25,7 @@ const ICON: f32 = 34.0;
 const SUB_HEAD_H: f32 = 22.0;
 const SUB_ROW_H: f32 = 24.0;
 /// earlier sub tasks listed per click on "N earlier"
-const MORE: usize = 20;
+const MORE: usize = 10;
 
 #[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 enum State {
@@ -101,6 +101,9 @@ struct Saved {
     tab: u64,
     #[serde(default)]
     sid: Option<u64>,
+    /// Claude started at least once in this tab (a fresh "New session" tab is `false`: nothing to resume)
+    #[serde(default)]
+    seen: bool,
 }
 
 /// A tab's own state across a restart (with its screen, in the keeper's snapshot): what the hooks had said.
@@ -666,6 +669,14 @@ impl App {
             for s in saved {
                 if let Some(i) = s.sid.and_then(|sid| kept.iter().position(|a| a.sid == sid)) {
                     let a = kept.remove(i);
+                    // a fresh "New session" tab (Claude never started): drop its shell instead of bringing
+                    // it back — it would show every launch, only to be closed by hand
+                    if s.session.is_none() && !s.seen {
+                        if let Some(k) = &app.keeper {
+                            k.close(a.sid);
+                        }
+                        continue;
+                    }
                     app.take_back(&cc.egui_ctx, a, Some(s));
                 } else if s.session.is_some() && Path::new(&s.cwd).is_dir() {
                     app.open(&cc.egui_ctx, s.cwd, s.session, false);
@@ -750,7 +761,7 @@ impl App {
         if self.demo {
             return;
         }
-        let saved: Vec<Saved> = self.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid }).collect();
+        let saved: Vec<Saved> = self.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid, seen: t.claude_seen }).collect();
         let path = state_file();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         if let Ok(b) = serde_json::to_vec_pretty(&saved) {
@@ -2275,8 +2286,8 @@ impl App {
     }
 
     /// Tab `i`'s sub tasks under its row (src/subtasks.rs): a line saying what runs and what is done (a click folds the
-    /// rest), one row per task (a click shows it in place of the terminal; the running ones first, then newest first), a
-    /// nested agent under the agent that started it, and "N earlier" for the tasks of earlier requests (a click lists 20
+    /// rest), one row per task (a click shows it in place of the terminal), newest first, a nested agent under the
+    /// agent that started it, and "N earlier" for the tasks of earlier requests (a click lists 10
     /// more of them, newest first). Lists the
     /// tasks running now and those of the latest request, unfolded while one runs; the selected tab also gets the line
     /// when only earlier ones are left.

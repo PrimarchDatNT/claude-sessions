@@ -137,10 +137,10 @@ impl List {
         (shown, earlier)
     }
 
-    /// Puts the tasks `idx` names in the order the tree lists them: the running ones first, then the rest, each newest
-    /// first (by when it started). A nested agent stays right under the listed agent that started it, ordered the same
-    /// way among the others that agent started.
-    pub fn arrange(&self, idx: &mut Vec<usize>, claude: Option<u64>) {
+    /// Puts the tasks `idx` names in the order the tree lists them: newest first (by when it started); two that
+    /// began at once keep their transcript order. A nested agent stays right under the listed agent that started
+    /// it, ordered the same way among the others that agent started.
+    pub fn arrange(&self, idx: &mut Vec<usize>, _claude: Option<u64>) {
         use std::cmp::Reverse;
         let set = std::mem::take(idx);
         let n = set.len();
@@ -150,9 +150,9 @@ impl List {
                 (0..n).find(|&q| q != j && self.tasks[set[q]].id == p)
             })
             .collect();
-        // running first, then the latest start; the later in the list when two began at once
-        let keys: Vec<(bool, Reverse<u64>, Reverse<usize>)> =
-            set.iter().map(|&k| (self.now(k, claude) != Status::Running, Reverse(ms(&self.tasks[k].started)), Reverse(k))).collect();
+        // newest start first; the later in the list when two began at once
+        let keys: Vec<(Reverse<u64>, Reverse<usize>)> =
+            set.iter().map(|&k| (Reverse(ms(&self.tasks[k].started)), Reverse(k))).collect();
         let sorted = |mut v: Vec<usize>| {
             v.sort_by_key(|&j| keys[j]);
             v
@@ -1072,12 +1072,36 @@ mod tests {
     }
 
     #[test]
-    fn running_first_then_newest_first() {
-        // the agent finished, the two shells still run: the shell started last on top
+    fn newest_first_even_when_an_older_one_still_runs() {
+        // the agent finished, the two shells still run: newest first (a running shell no longer jumps the line)
         let t = read(&[ASK1, AGENT, AGENT_RES, SHELL, SHELL_RES, PLAIN, MOVED, NOTIF_Q]);
         assert_eq!(t.list.shown(Some(ms("2026-12-09T10:00:00Z"))), (vec![2, 1, 0], 0));
         // its claude restarted: nothing runs, newest first
         assert_eq!(t.list.shown(Some(ms("2026-12-09T13:00:00Z"))), (vec![2, 1, 0], 0));
+        // an old shell still running stays under newer finished tasks
+        let task = |id: &str, started: &str, status: Status| Task {
+            kind: Kind::Shell,
+            id: id.into(),
+            tool_use: format!("toolu_{id}"),
+            title: id.into(),
+            detail: String::new(),
+            model: None,
+            request: 1,
+            started: format!("2026-12-09T11:{started}:00Z"),
+            ended: None,
+            status,
+            summary: None,
+            result: None,
+            output: None,
+            parent: None,
+        };
+        let list = List {
+            tasks: vec![task("old-run", "00", Status::Running), task("new-done", "01", Status::Done)],
+            requests: 1,
+        };
+        let (shown, _) = list.shown(Some(ms("2026-12-09T10:00:00Z")));
+        let ids: Vec<&str> = shown.iter().map(|&k| list.tasks[k].id.as_str()).collect();
+        assert_eq!(ids, ["new-done", "old-run"]);
     }
 
     #[test]
@@ -1111,7 +1135,7 @@ mod tests {
         };
         let (shown, _) = list.shown(Some(ms("2026-12-09T10:00:00Z")));
         let ids: Vec<&str> = shown.iter().map(|&k| list.tasks[k].id.as_str()).collect();
-        assert_eq!(ids, ["b", "b1", "b2", "c", "a", "a1"]);
+        assert_eq!(ids, ["c", "b", "b1", "b2", "a", "a1"]);
     }
 
     #[test]
