@@ -10,9 +10,12 @@
 //!   CSA_TASK=N [CSA_TASK_OPEN=1]: the Nth sub task listed under the selected demo tab in place of its terminal [with
 //!   its last step in the View more popup]. CSA_TASKS=real: the demo tabs' real sub tasks, read from their transcripts.
 //!   CSA_SUB_MORE=N: the selected tab's sub tasks unfolded, N of the earlier ones listed too.
+//!   CSA_PICK="query" [CSA_PICK_TAB=all [CSA_PICK_CAT=apps|folders|devices|files|status]]: the first tab's Change icon
+//!   dialog with that typed [on its All icons tab, one category].
 
 mod app;
 mod hooks;
+mod icon_grid;
 mod icons;
 mod mem;
 mod notify;

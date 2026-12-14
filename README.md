@@ -192,10 +192,18 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   lists what would stop. Enter confirms, Esc cancels; Waiting and idle tabs close at once.
 - Window size, position (where the system allows it: not on Wayland) and the tree's width come back on the next start
   (~/.local/state/claude-sessions/window.ron); screenshot and test runs (CSA_SCREENSHOT/SIZE/DEMO/OPEN) leave it alone.
-- Icons: Papirus, loaded from the installed theme. Order: icon pinned to the session (right-click → Change icon…, saved in
-  ~/.local/state/claude-sessions/icon-pins.json) → [[project]] files in its dir → [[topic]] words in its title (whole words,
-  no diacritics needed) → [[place]] by location → default. Rules: ~/.config/claude-sessions/icons.toml (written with the
-  defaults on first run; saved edits are picked up within ~2 s; a file that doesn't parse keeps the old rules).
+- Icons: Papirus, loaded from the installed theme. Every clue about a session is a candidate and the strongest wins:
+  an icon pinned to the session (right-click → Change icon…, saved in ~/.local/state/claude-sessions/icon-pins.json) →
+  a [[topic]] rule on its title (whole words or phrases, no diacritics needed, "TVRound11" read as "tv round 11"), then
+  an installed app's name in it ("KDE", "Slack", no rule needed; common words such as "code" or "zoom" never count) →
+  a pin on another session of the same project (git root or project folder; icon-pin-dirs.json): pin one, the rest
+  follow → a [[topic]] rule or app name on the folder's name (~/StudioProjects/password-manager → password) → the
+  [[project]] type, from marker files up to the git root → a `general = true` topic ("repo", "rust", "claude") →
+  [[place]] by location → default. Change icon… shows the session's candidates with why (hover), and an All icons tab:
+  every installed icon (one per picture, its other names on hover; by category; folder colors hidden unless asked),
+  filtered as you type, drawn only once scrolled into view. Rules: ~/.config/claude-sessions/icons.toml (written with
+  the defaults on first run; saved edits are picked up within ~2 s; a file that doesn't parse keeps the old rules; a
+  file still holding the first defaults gets the new ones, the old kept as icons.toml.v1).
 
 Build: `cargo build --release` (~/.local/bin/claude-sessions is a symlink). Tests: `cargo test --release`.
 Screenshot check without touching real sessions: `CSA_SCREENSHOT=out.png CSA_SIZE=1440x900 claude-sessions` (demo tabs;

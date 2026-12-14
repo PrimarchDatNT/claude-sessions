@@ -10,6 +10,8 @@ chrono = "0.4.45"
 cs = { version = "0.1.0", path = "cs" }
 eframe = { version = "0.37", features = ["persistence"] }
 egui_extras = { version = "0.37", features = ["svg", "file"] }
+# the icon picker rasterizes SVGs on its own threads (src/icon_grid.rs); the version egui_extras uses
+resvg = { version = "0.45.1", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2.191"
 # the PTY keeper (src/ptyd.rs): alacritty's event loop polls our PTY type with these; both already in the tree
