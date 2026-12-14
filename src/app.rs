@@ -277,15 +277,22 @@ struct NewDlg {
 enum Picked {
     Folder(String),
     Cancelled,
-    /// no picker to run (Linux without kdialog or zenity)
+    /// no picker to run (Linux without a desktop portal, kdialog or zenity)
     Unavailable,
 }
 
 /// Runs the system's folder picker starting at `start`, on a thread of its own (it waits for the user), and
-/// sends back what was picked: macOS `choose folder` (osascript), elsewhere kdialog or zenity.
+/// sends back what was picked: macOS `choose folder` (osascript), elsewhere the desktop portal's (the dialog of
+/// Plasma, GNOME, or of the session's portal.conf, as in TRE), else kdialog or zenity.
 fn pick_folder(start: String, ctx: egui::Context) -> std::sync::mpsc::Receiver<Picked> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        #[cfg(not(target_os = "macos"))]
+        if let Some(picked) = portal::pick_folder(&start) {
+            let _ = tx.send(picked);
+            ctx.request_repaint();
+            return;
+        }
         let run = |cmd: &str, args: &[String]| std::process::Command::new(cmd).args(args).output();
         let out = if cfg!(target_os = "macos") {
             let start = start.replace('\\', "\\\\").replace('"', "\\\"");
@@ -307,6 +314,89 @@ fn pick_folder(start: String, ctx: egui::Context) -> std::sync::mpsc::Receiver<P
         ctx.request_repaint();
     });
     rx
+}
+
+/// org.freedesktop.portal.FileChooser: the folder picker of whatever desktop runs, kdialog or zenity not needed
+#[cfg(not(target_os = "macos"))]
+mod portal {
+    use super::Picked;
+    use std::collections::HashMap;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+    const DESKTOP: &str = "org.freedesktop.portal.Desktop";
+
+    /// None when there is no portal to ask (or it failed before showing anything): the caller tries kdialog and zenity
+    pub fn pick_folder(start: &str) -> Option<Picked> {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let bus = zbus::blocking::Connection::session().ok()?;
+        // the Request's path follows from our bus name and the token: listen on it before asking, or a fast
+        // answer would come before the listener
+        let token = format!("claude_sessions_{}_{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let sender = bus.unique_name()?.as_str().trim_start_matches(':').replace('.', "_");
+        let path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+        let proxy = |path: &str, iface: &'static str| {
+            zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&bus)
+                .destination(DESKTOP)
+                .and_then(|b| b.path(path.to_string()))
+                .and_then(|b| b.interface(iface))
+                .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
+                .and_then(|b| b.build())
+                .ok()
+        };
+        let mut responses = proxy(&path, "org.freedesktop.portal.Request")?.receive_signal("Response").ok()?;
+        let mut folder = start.as_bytes().to_vec();
+        folder.push(0);
+        let options: HashMap<&str, Value> = HashMap::from([
+            ("handle_token", Value::from(token.as_str())),
+            ("directory", Value::from(true)),
+            ("modal", Value::from(true)),
+            ("current_folder", Value::from(folder)),
+        ]);
+        let chooser = proxy("/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser")?;
+        let _: OwnedObjectPath = chooser.call("OpenFile", &("", "Folder for the new Claude session", options)).ok()?;
+        let (code, results): (u32, HashMap<String, OwnedValue>) = responses.next()?.body().deserialize().ok()?;
+        match code {
+            0 => {
+                let uris: Vec<String> = results.get("uris").and_then(|v| v.try_clone().ok()).and_then(|v| v.try_into().ok()).unwrap_or_default();
+                Some(uris.first().and_then(|u| file_path(u)).map_or(Picked::Cancelled, Picked::Folder))
+            }
+            1 => Some(Picked::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// file:///home/me/My%20Folder → /home/me/My Folder
+    pub(super) fn file_path(uri: &str) -> Option<String> {
+        let rest = uri.strip_prefix("file://")?;
+        let rest = &rest[rest.find('/')?..];
+        let (mut out, b) = (Vec::with_capacity(rest.len()), rest.as_bytes());
+        let mut i = 0;
+        while i < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+                (b'%', Some(h), Some(l)) => {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                }
+                (c, ..) => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8(out).ok()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn portal_uris_become_paths() {
+            assert_eq!(super::file_path("file:///home/me/My%20Folder").as_deref(), Some("/home/me/My Folder"));
+            assert_eq!(super::file_path("file:///home/me/D%E1%BB%B1%20%C3%A1n").as_deref(), Some("/home/me/Dự án"));
+            assert_eq!(super::file_path("file://localhost/tmp/x").as_deref(), Some("/tmp/x"));
+            assert_eq!(super::file_path("/tmp/x"), None);
+        }
+    }
 }
 
 struct Shot {
@@ -3282,7 +3372,7 @@ impl App {
                 Ok(Picked::Cancelled) | Err(std::sync::mpsc::TryRecvError::Disconnected) => dlg.browse = None,
                 Ok(Picked::Unavailable) => {
                     dlg.browse = None;
-                    self.toast("no folder picker: install kdialog or zenity".into(), ctx);
+                    self.toast("no folder picker: no desktop portal, kdialog or zenity".into(), ctx);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
