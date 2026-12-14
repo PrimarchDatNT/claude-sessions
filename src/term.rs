@@ -353,7 +353,7 @@ mod claude_click_tests {
     fn claude_jump_to_bottom_by_click_and_by_key() {
         let (Ok(id), Ok(cwd)) = (std::env::var("CSA_CLICK_SESSION"), std::env::var("CSA_CLICK_CWD")) else { return };
         let ctx = egui::Context::default();
-        let t = Terminal::spawn(&ctx, "claude", &["--resume".into(), id], &cwd, HashMap::new()).unwrap();
+        let mut t = Terminal::spawn(&ctx, "claude", &["--resume".into(), id], &cwd, HashMap::new()).unwrap();
         // short, so even a short conversation scrolls
         t.term.lock().resize(Size { cols: 100, lines: 16 });
         let _ = t.sender.send(Msg::Resize(WindowSize { num_lines: 16, num_cols: 100, cell_width: 8, cell_height: 16 }));
@@ -397,14 +397,14 @@ mod claude_click_tests {
         let (Ok(id), Ok(cwd)) = (std::env::var("CSA_CLICK_SESSION"), std::env::var("CSA_CLICK_CWD")) else { return };
         let ctx = egui::Context::default();
         let env = HashMap::from([("WAYLAND_DISPLAY".to_string(), String::new())]);
-        let t = Terminal::spawn(&ctx, "claude", &["--resume".into(), id], &cwd, env).unwrap();
+        let mut t = Terminal::spawn(&ctx, "claude", &["--resume".into(), id], &cwd, env).unwrap();
         t.term.lock().resize(Size { cols: 100, lines: 16 });
         let _ = t.sender.send(Msg::Resize(WindowSize { num_lines: 16, num_cols: 100, cell_width: 8, cell_height: 16 }));
         std::thread::sleep(Duration::from_secs(8));
         assert!(find(&t, "trust this folder").is_none(), "{cwd} isn't trusted yet: open claude there once and trust it");
         let mode = *t.term.lock().mode();
         assert!(drags_to_program(mode), "Claude's mouse mode is not \"full\": {mode:?}\n{}", t.screen_text());
-        let drag = |rows: &[usize], hold_ms: u64| {
+        let drag = |t: &mut Terminal, rows: &[usize], hold_ms: u64| {
             t.write(left_button_bytes(mode, Button::Press, 20, rows[0], false).unwrap());
             for &r in &rows[1..] {
                 std::thread::sleep(Duration::from_millis(100));
@@ -419,13 +419,13 @@ mod claude_click_tests {
         // up: from the middle to the top row, held there
         let before = t.screen_text();
         println!("--- before:\n{}", before.trim_end());
-        let held = drag(&[6, 3, 1], 1500);
+        let held = drag(&mut t, &[6, 3, 1], 1500);
         println!("--- held at the top:\n{}", held.trim_end());
         assert_ne!(before, held, "dragging to the top didn't scroll");
         println!("--- released:\n{}", t.screen_text().trim_end());
         // down: a fresh drag in the scrolled-up view, to the last row, held there
         let before = t.screen_text();
-        let held = drag(&[6, 10, 16], 1500);
+        let held = drag(&mut t, &[6, 10, 16], 1500);
         println!("--- held at the bottom:\n{}", held.trim_end());
         assert_ne!(before, held, "dragging to the bottom didn't scroll");
     }
@@ -1011,7 +1011,7 @@ impl Terminal {
         (t.grid().columns(), t.grid().screen_lines(), ansi_snapshot(&t))
     }
 
-    pub fn write(&self, bytes: impl Into<Vec<u8>>) {
+    pub fn write(&mut self, bytes: impl Into<Vec<u8>>) {
         let bytes: Vec<u8> = bytes.into();
         if !bytes.is_empty() {
             Notifier(self.sender.clone()).notify(bytes);
@@ -1019,7 +1019,7 @@ impl Terminal {
     }
 
     /// Type text as if pasted (bracketed when the app asked for it), e.g. dropped file paths.
-    pub fn paste(&self, text: &str) {
+    pub fn paste(&mut self, text: &str) {
         let mode = *self.term.lock().mode();
         if mode.contains(TermMode::BRACKETED_PASTE) {
             self.write(format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")));
@@ -1029,7 +1029,7 @@ impl Terminal {
     }
 
     /// Whether this terminal is on screen (selected tab of a visible window): only then does output ask for frames.
-    pub fn set_shown(&self, shown: bool) {
+    pub fn set_shown(&mut self, shown: bool) {
         self.shown.store(shown, Ordering::Relaxed);
     }
 
@@ -1595,7 +1595,7 @@ impl Terminal {
         self.term.lock().mode().contains(TermMode::ALT_SCREEN)
     }
 
-    pub fn scroll(&self, s: Scroll) {
+    pub fn scroll(&mut self, s: Scroll) {
         self.term.lock().scroll_display(s);
     }
 }

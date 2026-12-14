@@ -524,6 +524,29 @@ pub struct App {
     shot: Option<Shot>,
 }
 
+/// A part of the model that changes through a shared reference (a channel's receiver takes a message with `&self`,
+/// the PTY keeper starts and closes sessions with `&self`): only `&mut` reaches it, so drawing, which holds the
+/// model shared, can't take a scan or close a session (CLAUDE.md).
+struct Owned<T>(T);
+
+impl<T> Owned<T> {
+    fn get(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl Owned<Option<&'static crate::ptyd::Client>> {
+    /// the tabs run in a keeper (they outlive the app)
+    fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// the keeper's process (the process list says whose it is)
+    fn pid(&self) -> Option<u32> {
+        self.0.map(|k| k.pid())
+    }
+}
+
 /// What the app knows and runs (see App::m).
 struct Model {
     pal: Palette,
@@ -533,13 +556,13 @@ struct Model {
     last_scan: f64,
     /// a rescan running on its own thread (reading every session file and the process table can take a
     /// while, e.g. after a cold start): its sessions and the claudes running them
-    scanning: Option<std::sync::mpsc::Receiver<Scan>>,
+    scanning: Owned<Option<std::sync::mpsc::Receiver<Scan>>>,
     /// the count on the app's icon: tabs that finished or need you while you weren't looking
     badge: usize,
     tabs: Vec<Tab>,
     next_id: u64,
     /// the PTY keeper the tabs run in, so they outlive the app (None in demo and test runs, or without one)
-    keeper: Option<&'static crate::ptyd::Client>,
+    keeper: Owned<Option<&'static crate::ptyd::Client>>,
     /// a new build replaced the binary: the status bar offers to restart into it, sessions kept
     update_ready: bool,
     /// the window was closed to the tray: the app goes on without it (`wait_hidden`)
@@ -687,7 +710,7 @@ impl Model {
         if p.pid == std::process::id() {
             return Some(Whose { label: "this app".into(), note: String::new(), tab: None, this_app: true });
         }
-        if self.keeper.is_some_and(|k| k.pid() == p.pid) {
+        if self.keeper.pid() == Some(p.pid) {
             let note = "It holds the tabs' terminals so they outlive a restart of the app.".into();
             return Some(Whose { label: "this app · session keeper".into(), note, tab: None, this_app: true });
         }
@@ -2568,11 +2591,11 @@ impl App {
                 sessions: vec![],
                 elsewhere: HashMap::new(),
                 last_scan: -100.0,
-                scanning: None,
+                scanning: Owned(None),
                 badge: 0,
                 tabs: vec![],
                 next_id: 1,
-                keeper: None,
+                keeper: Owned(None),
                 update_ready: false,
                 hiding: false,
                 gave_back: 0.0,
@@ -2748,11 +2771,11 @@ impl App {
             app.m.demo = true; // before open(): it saves tabs.json, which a test must not touch
             app.open(&cc.egui_ctx, dir.to_string(), resume, true);
         } else {
-            app.m.keeper = crate::ptyd::client();
+            *app.m.keeper.get() = crate::ptyd::client();
             let saved: Vec<Saved> = std::fs::read(state_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
             // the sessions the app before left running (a restart for an update, a crash) come back as they were;
             // the other saved tabs are resumed as before
-            let mut kept = app.m.keeper.and_then(|k| k.adopt().map_err(|e| eprintln!("claude-sessions: adopting sessions: {e}")).ok()).unwrap_or_default();
+            let mut kept = app.m.keeper.get().and_then(|k| k.adopt().map_err(|e| eprintln!("claude-sessions: adopting sessions: {e}")).ok()).unwrap_or_default();
             app.m.next_id = kept.iter().map(|a| a.tab).chain(saved.iter().map(|s| s.tab)).max().unwrap_or(0) + 1;
             for s in saved {
                 if let Some(i) = s.sid.and_then(|sid| kept.iter().position(|a| a.sid == sid)) {
@@ -2760,7 +2783,7 @@ impl App {
                     // a fresh "New session" tab (Claude never started): drop its shell instead of bringing
                     // it back — it would show every launch, only to be closed by hand
                     if s.session.is_none() && !s.seen {
-                        if let Some(k) = &app.m.keeper {
+                        if let Some(k) = *app.m.keeper.get() {
                             k.close(a.sid);
                         }
                         continue;
@@ -2798,7 +2821,7 @@ impl App {
             let _ = tx.send(scan(b));
             ctx.request_repaint();
         });
-        self.m.scanning = Some(rx);
+        *self.m.scanning.get() = Some(rx);
     }
 
     fn apply_scan(&mut self, scan: Scan) {
@@ -2861,7 +2884,7 @@ impl App {
         }
         let (shell, args) = shell_for(&cmd);
         // in the keeper, so the session outlives the app; inside the app when there's none (or it failed)
-        let spawned = match self.m.keeper.map(|k| Terminal::spawn_kept(k, id, ctx, &shell, &args, &cwd, env.clone())) {
+        let spawned = match self.m.keeper.get().map(|k| Terminal::spawn_kept(k, id, ctx, &shell, &args, &cwd, env.clone())) {
             Some(Ok((term, sid))) => Ok((term, Some(sid))),
             other => {
                 if let Some(Err(e)) = other {
@@ -2905,8 +2928,8 @@ impl App {
     }
 
     /// A tab kept by the keeper ends when the keeper hangs it up: dropping the terminal only lets go of it.
-    fn hang_up(&self, i: usize) {
-        if let (Some(k), Some(sid)) = (self.m.keeper, self.m.tabs.get(i).and_then(|t| t.sid)) {
+    fn hang_up(&mut self, i: usize) {
+        if let (Some(k), Some(sid)) = (*self.m.keeper.get(), self.m.tabs.get(i).and_then(|t| t.sid)) {
             k.close(sid);
         }
     }
@@ -2920,7 +2943,7 @@ impl App {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("claude-sessions: couldn't take session {} back: {e}", a.sid);
-                if let Some(k) = self.m.keeper {
+                if let Some(k) = *self.m.keeper.get() {
                     k.close(a.sid);
                 }
                 return;
@@ -3235,7 +3258,7 @@ impl App {
                 Act::Restart => self.restart(ctx),
                 Act::Rescan => self.m.last_scan = -100.0,
                 Act::Scroll(s, dir) => {
-                    if let Some(t) = self.m.tabs.get(s) {
+                    if let Some(t) = self.m.tabs.get_mut(s) {
                         t.term.scroll(dir);
                         ctx.request_repaint();
                     }
@@ -3939,7 +3962,7 @@ impl App {
         let gone: HashSet<&str> = done.iter().map(|e| e.id.as_str()).collect();
         self.m.sessions.retain(|s| !gone.contains(s.id.as_str()));
         // a scan already under way read the folders before: its list would bring the rows back
-        self.m.scanning = None;
+        *self.m.scanning.get() = None;
         self.m.last_scan = -100.0;
         if !failed.is_empty() {
             self.v.toast(format!("Not deleted: {}", failed.join(" · ")), ctx);
@@ -3962,7 +3985,7 @@ impl App {
         } else {
             self.v.toast(format!("Not restored: {}", failed.join(" · ")), ctx);
         }
-        self.m.scanning = None;
+        *self.m.scanning.get() = None;
         self.m.last_scan = -100.0;
     }
 
@@ -4105,18 +4128,16 @@ impl App {
             self.m.gave_back = now;
             crate::mem::give_back();
         }
-        if let Some(rx) = &self.m.scanning {
-            match rx.try_recv() {
-                Ok(scan) => {
-                    self.m.scanning = None;
-                    self.apply_scan(scan);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.m.scanning = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        match self.m.scanning.get().as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(scan)) => {
+                *self.m.scanning.get() = None;
+                self.apply_scan(scan);
             }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => *self.m.scanning.get() = None,
+            _ => {}
         }
         // one at a time; a rescan asked for meanwhile (last_scan reset) starts when this one is in
-        if !self.m.hiding && self.m.scanning.is_none() && now - self.m.last_scan > 3.0 {
+        if !self.m.hiding && self.m.scanning.get().is_none() && now - self.m.last_scan > 3.0 {
             self.m.last_scan = now;
             self.rescan_in_background(ctx);
             self.m.update_ready = self.m.keeper.is_some() && crate::ptyd::exe_changed();
@@ -4246,7 +4267,8 @@ impl App {
         self.close_untrusted(ctx);
         // tabs whose shell exited (`exit`, or the terminal died) go away
         let before = self.m.tabs.len();
-        for i in (0..self.m.tabs.len()).filter(|&i| self.m.tabs[i].term.exited) {
+        let exited: Vec<usize> = (0..self.m.tabs.len()).filter(|&i| self.m.tabs[i].term.exited).collect();
+        for i in exited {
             self.hang_up(i);
         }
         self.m.tabs.retain(|t| !t.term.exited);
@@ -4444,51 +4466,90 @@ mod rule_tests {
     use super::*;
 
     /// Rules in CLAUDE.md that the compiler doesn't check: a pattern, and what to write instead.
+    /// Top-level fns of a source file: name → its lines (from "fn name" to the next "}"), with line numbers.
+    fn free_fns(src: &str) -> HashMap<String, Vec<(usize, &str)>> {
+        let mut fns: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
+        let mut cur: Option<String> = None;
+        for (n, l) in src.lines().enumerate() {
+            if let Some(rest) = l.strip_prefix("fn ").or_else(|| l.strip_prefix("pub fn ")) {
+                cur = Some(rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect());
+            }
+            if let Some(name) = &cur {
+                fns.entry(name.clone()).or_default().push((n + 1, l));
+            }
+            if l == "}" {
+                cur = None;
+            }
+        }
+        fns
+    }
+
+    /// The lines of each top-level block of `src` whose first line is `head`, up to its "}".
+    fn blocks<'a>(src: &'a str, head: &str) -> Vec<(usize, &'a str)> {
+        let lines: Vec<(usize, &str)> = src.lines().enumerate().map(|(n, l)| (n + 1, l)).collect();
+        let mut out = vec![];
+        for i in lines.iter().enumerate().filter(|(_, (_, l))| *l == head).map(|(i, _)| i) {
+            out.extend(lines[i..].iter().take_while(|(_, l)| *l != "}").copied());
+        }
+        assert!(!out.is_empty(), "no `{head}`: update this test");
+        out
+    }
+
+    fn source(file: &str) -> String {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap()
+    }
+
     /// Drawing only records what the person did, as an Act; `apply` (after the frame is drawn) and `tick` change the
     /// tabs, the sessions' files, processes and pins. The compiler holds most of it: the drawing is `impl Draw`, which
-    /// holds the Model shared. This test keeps it so (Draw's model stays shared, the panels and dialogs stay in Draw)
-    /// and looks for what a shared reference lets through: a terminal written to or scrolled, a file, a process. It
-    /// reads Draw, View and Model, and App::draw with the App methods it calls (`apply` excluded); the terminal's
-    /// widget (term_panel) takes the terminal's own input.
+    /// holds the Model shared, and what changes through a shared reference takes `&mut` anyway or sits in `Owned`
+    /// (the_model_changes_only_through_mut). This test keeps Draw so (its model shared, the panels and dialogs in
+    /// it) and looks for what no reference is needed for: the trash, a kill, a launch, the keeper, the Acts' own
+    /// methods. It reads Draw, View and Model, App::draw with the App methods it calls (`apply` excluded), the
+    /// free fns they call (the log's list and popup), and the task view and the All icons tab.
     #[test]
     fn drawing_only_records_acts() {
-        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app.rs")).unwrap();
-        let lines: Vec<(usize, &str)> = src.lines().enumerate().map(|(n, l)| (n + 1, l)).collect();
-        // a top-level block's lines: from its first line to the next "}"
-        let block = |head: &str| -> Vec<(usize, &str)> {
-            let Some(i) = lines.iter().position(|(_, l)| *l == head) else { panic!("no `{head}` in app.rs: update this test") };
-            lines[i..].iter().take_while(|(_, l)| *l != "}").copied().collect()
-        };
+        let src = source("src/app.rs");
         assert!(
             src.contains("struct Draw<'a> {\n    m: &'a Model,\n    v: &'a mut View,\n}"),
             "Draw holds the model shared (m: &'a Model), so the compiler stops drawing that changes it"
         );
-        let draw = block("impl Draw<'_> {");
+        let draw = blocks(&src, "impl Draw<'_> {");
         for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "processes"] {
             assert!(draw.iter().any(|(_, l)| l.starts_with(&format!("    fn {f}("))), "{f} isn't drawn in impl Draw any more");
         }
         // App's methods: from "    fn name" to the next "    }" (impl blocks are indented 4)
-        let mut bodies: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
+        let mut methods: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
         let mut cur: Option<String> = None;
-        for &(n, l) in &lines {
+        for (n, l) in src.lines().enumerate() {
             if let Some(rest) = l.strip_prefix("    fn ").or_else(|| l.strip_prefix("    pub fn ")) {
                 cur = Some(rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect());
             }
             if let Some(name) = &cur {
-                bodies.entry(name.clone()).or_default().push((n, l));
+                methods.entry(name.clone()).or_default().push((n + 1, l));
             }
             if l == "    }" {
                 cur = None;
             }
         }
-        let calls = |l: &str| -> Vec<String> {
+        // the names called on a line: `self.name(` (methods) and `name(` / `path::name(` (free fns)
+        let calls = |l: &str, on_self: bool| -> Vec<String> {
+            let b = l.as_bytes();
             let mut v = vec![];
-            let mut rest = l;
-            while let Some(i) = rest.find("self.") {
-                rest = &rest[i + 5..];
-                let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-                if rest[id.len()..].starts_with('(') {
-                    v.push(id);
+            let mut i = 0;
+            while i < b.len() {
+                if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                    let start = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                        i += 1;
+                    }
+                    let called = i < b.len() && b[i] == b'(';
+                    let after_self = start >= 5 && &b[start - 5..start] == b"self.";
+                    let method = start >= 1 && b[start - 1] == b'.';
+                    if called && (if on_self { after_self } else { !method }) {
+                        v.push(l[start..i].to_string());
+                    }
+                } else {
+                    i += 1;
                 }
             }
             v
@@ -4500,17 +4561,37 @@ mod rule_tests {
             if f == "apply" || !seen.insert(f.clone()) {
                 continue;
             }
-            for (_, l) in bodies.get(&f).into_iter().flatten() {
-                todo.extend(calls(l));
+            for (_, l) in methods.get(&f).into_iter().flatten() {
+                todo.extend(calls(l, true));
             }
         }
         assert!(seen.contains("d") && seen.contains("term_panel"), "App::draw no longer lends Draw the model (fn d) or draws the terminal (term_panel): update this test");
+        let (subtasks, icon_grid) = (source("src/subtasks.rs"), source("src/icon_grid.rs"));
         let mut read: Vec<(String, usize, &str)> = vec![];
         for (what, head) in [("Draw", "impl Draw<'_> {"), ("View", "impl View {"), ("Model", "impl Model {")] {
-            read.extend(block(head).into_iter().map(|(n, l)| (what.to_string(), n, l)));
+            read.extend(blocks(&src, head).into_iter().map(|(n, l)| (what.to_string(), n, l)));
         }
         for f in &seen {
-            read.extend(bodies[f].iter().map(|&(n, l)| (format!("App::{f}"), n, l)));
+            read.extend(methods[f].iter().map(|&(n, l)| (format!("App::{f}"), n, l)));
+        }
+        read.extend(blocks(&icon_grid, "impl AllTab {").into_iter().map(|(n, l)| ("icon_grid.rs AllTab".to_string(), n, l)));
+        // the free fns all that calls, in app.rs and the task view's subtasks.rs
+        let free: Vec<(&str, HashMap<String, Vec<(usize, &str)>>)> = vec![("app.rs", free_fns(&src)), ("subtasks.rs", free_fns(&subtasks))];
+        let mut todo: Vec<String> = read.iter().flat_map(|(_, _, l)| calls(l, false)).collect();
+        let mut seen_free: HashSet<String> = HashSet::new();
+        while let Some(f) = todo.pop() {
+            if !seen_free.insert(f.clone()) {
+                continue;
+            }
+            for (file, fns) in &free {
+                for &(n, l) in fns.get(&f).into_iter().flatten() {
+                    read.push((format!("{file} fn {f}"), n, l));
+                    todo.extend(calls(l, false));
+                }
+            }
+        }
+        for f in ["log_list", "log_detail", "pane", "popup"] {
+            assert!(seen_free.contains(f), "the log or the task view isn't drawn by {f} any more: update this test");
         }
         let effects = [
             ("self.open(", "push Act::Open"),
@@ -4530,23 +4611,63 @@ mod rule_tests {
             ("cs::trash::purge(", "leave it to tick"),
             ("term::launch(", "push Act::OpenDir or Act::EditIconRules"),
             ("last_scan =", "push Act::Rescan"),
-            // a terminal changes through a shared reference: only its own widget feeds it
-            ("term.write(", "the terminal's widget (term_panel), or an Act"),
-            ("term.paste(", "the terminal's widget (term_panel), or an Act"),
-            ("term.scroll(", "push Act::Scroll"),
-            ("term.set_shown(", "leave it to tick"),
+            ("ptyd::", "the keeper is the model's (Model::keeper): push an Act"),
         ];
         let mut found = vec![];
         for (f, n, l) in &read {
             for (pat, fix) in effects {
-                let widget = f == "App::term_panel" && pat.starts_with("term.");
-                if l.contains(pat) && !widget {
-                    found.push(format!("src/app.rs:{n} ({f}, drawn every frame): {pat} → {fix}"));
+                if l.contains(pat) {
+                    let file = if f.contains(".rs") { f.split(' ').next().unwrap_or("") } else { "app.rs" };
+                    found.push(format!("src/{file}:{n} ({f}, drawn every frame): {pat} → {fix}"));
                 }
             }
         }
         found.sort();
+        found.dedup();
         assert!(found.is_empty(), "drawing changes state; record an Act instead:\n{}", found.join("\n"));
+    }
+
+    /// The model changes only through `&mut`, so that Draw, which holds it shared, can't change it (CLAUDE.md). A
+    /// part of it that would change through a shared reference (a lock, a channel, a cell, a handle to another
+    /// process) is either `Owned` (only `&mut` reaches it) or a cache listed here. And the types the model holds
+    /// that keep a thread's or a process's handle inside: their `&self` methods are reads, listed here; a method
+    /// that changes anything (a terminal written to, a monitor asked for more) takes `&mut self`.
+    #[test]
+    fn the_model_changes_only_through_mut() {
+        let src = source("src/app.rs");
+        // a field may hold something changed through & only as a cache: what it is
+        let caches = [("kinds", "what kind of project a folder is, filled as folders are drawn")];
+        let shared = ["RefCell", "Cell<", "Mutex", "RwLock", "Atomic", "Receiver", "Sender", "Arc<", "Rc<", "&'static"];
+        let mut found = vec![];
+        for head in ["struct Model {", "struct Tab {"] {
+            for (n, l) in blocks(&src, head) {
+                let Some((field, ty)) = l.strip_prefix("    ").and_then(|f| f.split_once(": ")).filter(|(f, _)| f.chars().all(|c| c.is_ascii_lowercase() || c == '_')) else { continue };
+                if shared.iter().any(|s| ty.contains(s)) && !ty.starts_with("Owned<") && !caches.iter().any(|(c, _)| *c == field) {
+                    found.push(format!("src/app.rs:{n}: {head} field {field}: {ty} changes through a shared reference → wrap it in Owned<…>"));
+                }
+            }
+        }
+        // the &self methods (pub: app.rs calls them) of the types the model holds that hold handles
+        let reads: [(&str, &str, &[&str]); 5] = [
+            ("src/term.rs", "impl Terminal {", &["snapshot", "composing", "has_text", "screen_text", "has_child", "alt_screen"]),
+            ("src/sysmon.rs", "impl Monitor {", &["latest"]),
+            // uri, for_session, candidates and all_names fill caches as they're asked
+            ("src/icons.rs", "impl Icons {", &["themes", "uri", "for_session", "candidates", "pinned", "all_names"]),
+            ("src/icons.rs", "impl Rules {", &["topic_hit", "topic", "names"]),
+            ("src/subtasks.rs", "impl Watch {", &[]),
+        ];
+        for (file, head, ok) in reads {
+            let text = source(file);
+            for (n, l) in blocks(&text, head) {
+                let Some(rest) = l.strip_prefix("    pub fn ") else { continue };
+                let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                let shared_self = rest[name.len()..].trim_start_matches(|c| c != '(').starts_with("(&self");
+                if shared_self && !ok.contains(&name.as_str()) {
+                    found.push(format!("{file}:{n}: {head} fn {name}(&self): if it only reads, list it in the_model_changes_only_through_mut; if it changes anything, take &mut self"));
+                }
+            }
+        }
+        assert!(found.is_empty(), "the model changes through a shared reference:\n{}", found.join("\n"));
     }
 
     #[test]

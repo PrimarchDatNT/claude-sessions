@@ -78,12 +78,12 @@ impl Monitor {
     }
 
     /// sample only while someone looks (the tree on screen)
-    pub fn want(&self, on: bool) {
+    pub fn want(&mut self, on: bool) {
         self.wanted.store(on, Ordering::Relaxed);
     }
 
     /// also list the top processes (reading every process: ~5 ms on a Mac, ~15 ms with 2000 on Linux)
-    pub fn want_procs(&self, on: bool) {
+    pub fn want_procs(&mut self, on: bool) {
         self.procs.store(on, Ordering::Relaxed);
     }
 }
