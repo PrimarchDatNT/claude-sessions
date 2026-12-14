@@ -277,18 +277,19 @@ struct NewDlg {
 enum Picked {
     Folder(String),
     Cancelled,
-    /// no picker to run (Linux without a desktop portal, kdialog or zenity)
+    /// no picker to run (Linux without tre-filemanager, a desktop portal, kdialog or zenity)
     Unavailable,
 }
 
 /// Runs the system's folder picker starting at `start`, on a thread of its own (it waits for the user), and
-/// sends back what was picked: macOS `choose folder` (osascript), elsewhere the desktop portal's (the dialog of
-/// Plasma, GNOME, or of the session's portal.conf, as in TRE), else kdialog or zenity.
+/// sends back what was picked: macOS `choose folder` (osascript); elsewhere tre-filemanager's when it's
+/// installed, else the desktop portal's (the dialog of Plasma, GNOME, or of the session's portal.conf), else
+/// kdialog or zenity.
 fn pick_folder(start: String, ctx: egui::Context) -> std::sync::mpsc::Receiver<Picked> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         #[cfg(not(target_os = "macos"))]
-        if let Some(picked) = portal::pick_folder(&start) {
+        if let Some(picked) = tre_filemanager_pick(&start).or_else(|| portal::pick_folder(&start)) {
             let _ = tx.send(picked);
             ctx.request_repaint();
             return;
@@ -314,6 +315,38 @@ fn pick_folder(start: String, ctx: egui::Context) -> std::sync::mpsc::Receiver<P
         ctx.request_repaint();
     });
     rx
+}
+
+/// tre-filemanager's folder picker (`--pick-folder`), when it's on PATH and has one. None: no such picker, or it
+/// failed (no display…), so the next one is tried.
+#[cfg(not(target_os = "macos"))]
+fn tre_filemanager_pick(start: &str) -> Option<Picked> {
+    let path = std::env::var_os("PATH")?;
+    let exe = std::env::split_paths(&path).map(|d| d.join("tre-filemanager")).find(|p| p.is_file())?;
+    pick_with_tre_filemanager(&exe, start)
+}
+
+/// `exe --pick-folder`: it prints the folder chosen and exits 0, or exits 1 when cancelled. A build from before
+/// the picker would take the flag for a folder to open and stay up as a File Manager window, so the binary is
+/// looked through for the flag first (its `--help` text holds it; tre-filemanager's tests/cli.rs checks).
+#[cfg(not(target_os = "macos"))]
+fn pick_with_tre_filemanager(exe: &Path, start: &str) -> Option<Picked> {
+    const FLAG: &str = "--pick-folder";
+    let file = std::fs::File::open(exe).ok()?;
+    // SAFETY: read only; an update replaces the binary with a new file (install.sh renames over it)
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    if !map.windows(FLAG.len()).any(|w| w == FLAG.as_bytes()) {
+        return None;
+    }
+    drop(map);
+    let out = std::process::Command::new(exe).args([FLAG, "--title", "Folder for the new Claude session", start]).output().ok()?;
+    let printed = String::from_utf8_lossy(&out.stdout);
+    let folder = printed.strip_suffix('\n').unwrap_or(&printed);
+    match out.status.code() {
+        Some(0) if !folder.is_empty() => Some(Picked::Folder(folder.to_string())),
+        Some(1) => Some(Picked::Cancelled),
+        _ => None,
+    }
 }
 
 /// org.freedesktop.portal.FileChooser: the folder picker of whatever desktop runs, kdialog or zenity not needed
@@ -395,6 +428,29 @@ mod portal {
             assert_eq!(super::file_path("file:///home/me/D%E1%BB%B1%20%C3%A1n").as_deref(), Some("/home/me/Dự án"));
             assert_eq!(super::file_path("file://localhost/tmp/x").as_deref(), Some("/tmp/x"));
             assert_eq!(super::file_path("/tmp/x"), None);
+        }
+
+        /// tre-filemanager's picker: a folder (exit 0), cancelled (exit 1), or not asked at all when the binary
+        /// has no `--pick-folder` (an older build would open a File Manager window instead).
+        #[test]
+        fn tre_filemanager_picks_only_when_it_can() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("csa-tre-pick-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake = |name: &str, body: &str| {
+                let p = dir.join(name);
+                std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+                p
+            };
+            let picks = |p: &std::path::Path| super::super::pick_with_tre_filemanager(p, "/tmp");
+            // the start folder is the last argument
+            let chosen = fake("chosen", r#"[ "$1" = --pick-folder ] && [ "$4" = /tmp ] && echo "/home/me/Dự án " && exit 0; exit 2"#);
+            assert!(matches!(picks(&chosen), Some(super::Picked::Folder(f)) if f == "/home/me/Dự án "));
+            assert!(matches!(picks(&fake("cancelled", "# --pick-folder\nexit 1")), Some(super::Picked::Cancelled)));
+            assert!(picks(&fake("failed", "# --pick-folder\nexit 2")).is_none(), "a failure goes on to the next picker");
+            assert!(picks(&fake("old", "echo /home/me; exit 0")).is_none(), "no picker in it: not run");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
@@ -3449,7 +3505,7 @@ impl App {
                 Ok(Picked::Cancelled) | Err(std::sync::mpsc::TryRecvError::Disconnected) => dlg.browse = None,
                 Ok(Picked::Unavailable) => {
                     dlg.browse = None;
-                    self.toast("no folder picker: no desktop portal, kdialog or zenity".into(), ctx);
+                    self.toast("no folder picker: no tre-filemanager, desktop portal, kdialog or zenity".into(), ctx);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
