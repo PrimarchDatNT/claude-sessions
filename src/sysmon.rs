@@ -274,6 +274,14 @@ fn args_line(cmd: &[String], home: &str) -> String {
 }
 
 /// the process listed as pid is still running (same start time, not a later one given the same pid)
+/// A process's start time, as `alive` compares it; None when it is gone
+pub fn start_of(pid: u32) -> Option<u64> {
+    let mut s = System::new().ok()?;
+    let id = Pid::from_u32(pid);
+    s.refresh_processes_specifics(ProcessesToUpdate::Some(&[id]), true, ProcessRefreshKind::nothing().without_tasks());
+    s.process(id).map(|p| p.start_time())
+}
+
 pub fn alive(pid: u32, start: u64) -> bool {
     let Ok(mut s) = System::new() else { return false };
     let id = Pid::from_u32(pid);

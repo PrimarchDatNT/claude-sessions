@@ -62,10 +62,18 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   only wait for comments on the page, and Claude's own task list leaves them out too. A turn no prompt started (a task finished, a wakeup fired) shows as
   Running from Claude Code's own busy status (~/.claude/sessions/<pid>.json). Hover a tab for its background list;
   the selected tab's details show it too. and RECENT (every other session,
-  from the `cs` index; ● = open in a claude outside the app). A recent session's trash button (on hover, or right-click →
-  Delete session…) deletes it for good after asking: its transcript, the folder beside it (subagents, tool results),
-  and its `~/.claude/file-history` and `session-env`. Refused while a claude has it open (`claude -p --resume` too) or
-  a background job of Claude Code's still runs it or waits for an answer (~/.claude/jobs). Screenshot: `CSA_ASK=delete`. Flutter-style connector lines. The selected tab shows its
+  from the `cs` index; ● = open in a claude outside the app). A recent session's trash button (on hover, or right-click → Delete session…), and an open tab's
+  Delete (or right-click → Close and delete session…, which closes the tab and waits for its claude to quit), delete it
+  after asking (Cancel holds the focus: Enter keeps it). Deleted means moved to the app's trash
+  (~/.local/share/claude-sessions/trash, src: cs/src/trash.rs): its transcript in every project folder, the folder
+  beside it (subagents, tool results), its `~/.claude/file-history` and `session-env`, and its background jobs that
+  are over (~/.claude/jobs). Undo shows for 10 s; Clean up… → Trash restores it for 7 days, then the app's next start
+  removes it for good. Refused while a claude has it open (`claude -p --resume` too) or a background job of Claude
+  Code's still runs it or waits for an answer. A recent session over 50 MB shows its size on its second line.
+  Clean up… (on the RECENT header): every recent session with its size and age, oldest or largest first, picked one by
+  one or with Unused 30+ days / Unused 7+ days / 0–1 request / Over 50 MB, deleted at once (one Undo for all); its
+  Trash tab restores or empties for good. Screenshots: `CSA_ASK=delete|close-delete`, `CSA_CLEANUP=sessions|trash`,
+  `CSA_UNDO=1`. Flutter-style connector lines. The selected tab shows its
   details inline: model, prompts, start, size, ctx bar, id/pid, buttons /compact · Log · New session · Folder · Close.
   Log shows the session's log in place of its terminal, read from its transcript (no model call, no tokens): each
   request with its number, time and a status dot (running, agents working, answered, interrupted), the first line of
@@ -191,7 +199,7 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
 
 Build: `cargo build --release` (~/.local/bin/claude-sessions is a symlink). Tests: `cargo test --release`.
 Screenshot check without touching real sessions: `CSA_SCREENSHOT=out.png CSA_SIZE=1440x900 claude-sessions` (demo tabs;
-`CSA_ASK=quit`, `close` or `delete` draws the confirmation; `CSA_LOG=1 [CSA_LOG_OPEN=1]` the selected demo tab's log (`CSA_SEL`) [and its last row's
+`CSA_ASK=quit`, `close`, `delete` or `close-delete` draws the confirmation; `CSA_LOG=1 [CSA_LOG_OPEN=1]` the selected demo tab's log (`CSA_SEL`) [and its last row's
 View more], inside the main window).
 Trying the keeper beside the running app: a separate `XDG_RUNTIME_DIR` (or `CSA_PTYD_DIR`) and `HOME` give a separate
 keeper and tab list; `CSA_CLAUDE=cmd` replaces claude; `CSA_RESTART_FILE=path` restarts (tabs kept) when that file appears.
