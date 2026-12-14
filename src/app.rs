@@ -123,7 +123,7 @@ struct Kept {
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
-struct UiState {
+struct UiPrefs {
     folded: [bool; 2],
     tree_hidden: bool,
     /// the MACHINE section (above OPEN) folded to its one-line summary
@@ -456,6 +456,16 @@ enum Act {
 }
 
 pub struct App {
+    /// what the app knows and runs: tabs, sessions, icons, processes, settings. Changed by `apply` (the Acts a frame
+    /// recorded) and `tick`; drawing only reads it
+    m: Model,
+    /// what is on screen: the selection, dialogs, folds, the search. Drawing keeps it
+    v: View,
+    shot: Option<Shot>,
+}
+
+/// What the app knows and runs (see App::m).
+struct Model {
     pal: Palette,
     tpal: term::Palette,
     sessions: Vec<Info>,
@@ -467,7 +477,6 @@ pub struct App {
     /// the count on the app's icon: tabs that finished or need you while you weren't looking
     badge: usize,
     tabs: Vec<Tab>,
-    sel: Option<usize>,
     next_id: u64,
     /// the PTY keeper the tabs run in, so they outlive the app (None in demo and test runs, or without one)
     keeper: Option<&'static crate::ptyd::Client>,
@@ -479,65 +488,74 @@ pub struct App {
     gave_back: f64,
     /// the terminal font named by the Konsole profile, installed again in each new window
     font: Option<String>,
-    search: String,
-    focus_search: bool,
     tail: Tail,
     /// the first read after start goes on from where the app before stopped: of those events only the tabs taken
     /// back from it count (other ids may be reused by now)
     backlog_only: Option<Vec<u64>>,
     kinds: HashMap<String, Kind>,
-    new_dlg: Option<NewDlg>,
-    confirm: Option<String>,
-    /// "Quit?" asked: the window was closed (or ⌘Q) while Claude was working in a tab
-    quit_ask: bool,
     /// the user said quit: the next close goes through
     allow_quit: bool,
-    /// "Close this terminal?" asked for this tab id: Claude is working in it
-    close_ask: Option<u64>,
-    delete_ask: Option<DeleteAsk>,
-    cleanup: Option<Cleanup>,
-    /// what the last delete moved to the trash, and when (term::clock): Undo for UNDO_SECS
-    undo: Option<(Vec<cs::trash::Entry>, f64)>,
     /// sessions whose tab was closed to delete them, when, and the tab's claude (pid, start): moved to the trash
     /// once that claude has quit
     close_then_delete: Vec<(String, f64, Option<(u32, u64)>)>,
     close_check: f64,
     /// when the trash was last purged (self.clock)
     purged: f64,
-    toast: Option<(String, f64)>,
-    shot: Option<Shot>,
     demo: bool,
     claude: String,
     term_font: f32,
     term_thicken: bool,
-    ui: UiState,
     icons: crate::icons::Icons,
+    /// every open tab's sub tasks, read on a thread of its own
+    watch: crate::subtasks::Watch,
+    /// when the claude running each session started (session path → ms, Claude Code's registry): a task begun
+    /// before is no longer running
+    claude_started: HashMap<String, u64>,
+    /// screenshots of the demo tabs' real sub tasks, read as the app reads them (CSA_TASKS=real), not made up
+    real_tasks: bool,
+    /// screenshots: the task to show once the selected tab's list is in (CSA_TASK=N)
+    demo_task: Option<usize>,
+    last_icon_check: f64,
+    last_launch_check: f64,
+    clock: std::time::Instant,
+    /// the computer's load for the MACHINE section, sampled while the tree is on screen
+    mon: crate::sysmon::Monitor,
+    /// processes asked to quit, and when (wall s): those still running after 3 s get a force-kill question
+    stopping: Vec<(crate::sysmon::Proc, f64)>,
+    stop_check: f64,
+    /// running claudes: pid → session file, to name them and what they started in the process list
+    claudes: HashMap<u32, String>,
+}
+
+/// What is on screen (see App::v).
+struct View {
+    sel: Option<usize>,
+    search: String,
+    focus_search: bool,
+    new_dlg: Option<NewDlg>,
+    confirm: Option<String>,
+    /// "Quit?" asked: the window was closed (or ⌘Q) while Claude was working in a tab
+    quit_ask: bool,
+    /// "Close this terminal?" asked for this tab id: Claude is working in it
+    close_ask: Option<u64>,
+    delete_ask: Option<DeleteAsk>,
+    cleanup: Option<Cleanup>,
+    /// what the last delete moved to the trash, and when (term::clock): Undo for UNDO_SECS
+    undo: Option<(Vec<cs::trash::Entry>, f64)>,
+    toast: Option<(String, f64)>,
+    ui: UiPrefs,
     icon_pick: Option<IconPick>,
     /// every installed icon, read on a thread the first time a picker opens
     icon_catalog: crate::icon_grid::Catalog,
     log_view: Option<LogView>,
     /// one of a tab's sub tasks in place of its terminal (src/subtasks.rs), as the log is; the two never show at once
     task_view: Option<crate::subtasks::TaskView>,
-    /// every open tab's sub tasks, read on a thread of its own
-    watch: crate::subtasks::Watch,
-    /// when the claude running each session started (session path → ms, Claude Code's registry): a task begun
-    /// before is no longer running
-    claude_started: HashMap<String, u64>,
     /// a tab's sub tasks unfolded (true) or folded (false) by hand, by tab id; else unfolded while one runs
     sub_open: HashMap<u64, bool>,
     /// how many of a tab's earlier sub tasks (earlier requests', newest first) are listed too, by tab id
     sub_more: HashMap<u64, usize>,
-    /// screenshots of the demo tabs' real sub tasks, read as the app reads them (CSA_TASKS=real), not made up
-    real_tasks: bool,
-    /// screenshots: the task to show once the selected tab's list is in (CSA_TASK=N)
-    demo_task: Option<usize>,
     /// nothing held Esc when the last frame ended: an Esc now closes the log (log_list)
     esc_free: bool,
-    last_icon_check: f64,
-    last_launch_check: f64,
-    clock: std::time::Instant,
-    /// the computer's load for the MACHINE section, sampled while the tree is on screen
-    mon: crate::sysmon::Monitor,
     /// the top processes listed under MACHINE (clicking CPU or RAM), sorted by that
     procs: Option<Sort>,
     /// the processes on screen and their sort: kept while the pointer is over the list (or its menu is open), so
@@ -548,11 +566,6 @@ pub struct App {
     proc_rect: Rect,
     proc_held: bool,
     kill_ask: Option<KillAsk>,
-    /// processes asked to quit, and when (wall s): those still running after 3 s get a force-kill question
-    stopping: Vec<(crate::sysmon::Proc, f64)>,
-    stop_check: f64,
-    /// running claudes: pid → session file, to name them and what they started in the process list
-    claudes: HashMap<u32, String>,
 }
 
 /// what a rescan finds: the sessions, the claudes running them (session path → pid) and whether each of those is
@@ -677,83 +690,87 @@ impl App {
         let demo = shot.is_some() || std::env::var_os("CSA_DEMO").is_some();
         let claude = default_claude();
         let mut app = Self {
-            pal,
-            tpal: {
-                let mut t = match &konsole {
-                    Some(k) => term::Palette { selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..k.palette.clone() },
-                    None => term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
-                };
-                term::apply_own_colors(&mut t);
-                t
+            m: Model {
+                pal,
+                tpal: {
+                    let mut t = match &konsole {
+                        Some(k) => term::Palette { selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..k.palette.clone() },
+                        None => term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
+                    };
+                    term::apply_own_colors(&mut t);
+                    t
+                },
+                sessions: vec![],
+                elsewhere: HashMap::new(),
+                last_scan: -100.0,
+                scanning: None,
+                badge: 0,
+                tabs: vec![],
+                next_id: 1,
+                keeper: None,
+                update_ready: false,
+                hiding: false,
+                gave_back: 0.0,
+                font: konsole.as_ref().and_then(|k| k.font.clone()),
+                tail: Tail::new(),
+                backlog_only: None,
+                kinds: HashMap::new(),
+                allow_quit: false,
+                close_then_delete: vec![],
+                close_check: 0.0,
+                purged: -3600.0,
+                demo,
+                claude,
+                term_font: konsole.as_ref().and_then(|k| k.font_px).unwrap_or(13.5),
+                term_thicken: konsole.as_ref().is_some_and(|k| k.thicken),
+                icons: crate::icons::Icons::new(!demo),
+                watch: crate::subtasks::Watch::new(&cc.egui_ctx, !demo || std::env::var("CSA_TASKS").as_deref() == Ok("real")),
+                claude_started: HashMap::new(),
+                real_tasks: std::env::var("CSA_TASKS").as_deref() == Ok("real"),
+                demo_task: None,
+                last_icon_check: 0.0,
+                last_launch_check: 0.0,
+                clock: std::time::Instant::now(),
+                mon: crate::sysmon::Monitor::start(),
+                stopping: vec![],
+                stop_check: 0.0,
+                claudes: HashMap::new(),
             },
-            sessions: vec![],
-            elsewhere: HashMap::new(),
-            last_scan: -100.0,
-            scanning: None,
-            badge: 0,
-            tabs: vec![],
-            sel: None,
-            next_id: 1,
-            keeper: None,
-            update_ready: false,
-            hiding: false,
-            gave_back: 0.0,
-            font: konsole.as_ref().and_then(|k| k.font.clone()),
-            search: String::new(),
-            focus_search: false,
-            tail: Tail::new(),
-            backlog_only: None,
-            kinds: HashMap::new(),
-            new_dlg: None,
-            confirm: None,
-            quit_ask: false,
-            allow_quit: false,
-            close_ask: None,
-            delete_ask: None,
-            cleanup: None,
-            undo: None,
-            close_then_delete: vec![],
-            close_check: 0.0,
-            purged: -3600.0,
-            toast: None,
+            v: View {
+                sel: None,
+                search: String::new(),
+                focus_search: false,
+                new_dlg: None,
+                confirm: None,
+                quit_ask: false,
+                close_ask: None,
+                delete_ask: None,
+                cleanup: None,
+                undo: None,
+                toast: None,
+                icon_pick: None,
+                icon_catalog: Default::default(),
+                log_view: None,
+                task_view: None,
+                sub_open: HashMap::new(),
+                sub_more: HashMap::new(),
+                esc_free: true,
+                procs: None,
+                proc_view: vec![],
+                proc_view_sort: None,
+                proc_rect: Rect::NOTHING,
+                proc_held: false,
+                kill_ask: None,
+                ui: std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+            },
             shot: shot.map(|path| Shot { path, frame: 0, requested: false }),
-            demo,
-            claude,
-            term_font: konsole.as_ref().and_then(|k| k.font_px).unwrap_or(13.5),
-            term_thicken: konsole.as_ref().is_some_and(|k| k.thicken),
-            icons: crate::icons::Icons::new(!demo),
-            icon_pick: None,
-            icon_catalog: Default::default(),
-            log_view: None,
-            task_view: None,
-            watch: crate::subtasks::Watch::new(&cc.egui_ctx, !demo || std::env::var("CSA_TASKS").as_deref() == Ok("real")),
-            claude_started: HashMap::new(),
-            sub_open: HashMap::new(),
-            sub_more: HashMap::new(),
-            real_tasks: std::env::var("CSA_TASKS").as_deref() == Ok("real"),
-            demo_task: None,
-            esc_free: true,
-            last_icon_check: 0.0,
-            last_launch_check: 0.0,
-            clock: std::time::Instant::now(),
-            mon: crate::sysmon::Monitor::start(),
-            procs: None,
-            proc_view: vec![],
-            proc_view_sort: None,
-            proc_rect: Rect::NOTHING,
-            proc_held: false,
-            kill_ask: None,
-            stopping: vec![],
-            stop_check: 0.0,
-            claudes: HashMap::new(),
-            ui: std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
         };
         app.rescan();
-        if let Some(m) = app.icons.migrated.take() {
-            app.toast = Some((m, term::clock()));
+        if let Some(m) = app.m.icons.migrated.take() {
+            app.v.toast = Some((m, term::clock()));
         }
         if demo {
-            app.ui = UiState {
+            app.v.ui = UiPrefs {
                 tree_hidden: std::env::var("CSA_TREE").as_deref() == Ok("hidden"),
                 machine_folded: std::env::var("CSA_MACHINE").as_deref() == Ok("folded"),
                 // CSA_FOLD=open,recent folds those sections
@@ -761,7 +778,7 @@ impl App {
                 ..Default::default()
             };
             // CSA_PROCS=cpu or mem opens the process list
-            app.procs = match std::env::var("CSA_PROCS").as_deref() {
+            app.v.procs = match std::env::var("CSA_PROCS").as_deref() {
                 Ok("cpu") => Some(Sort::Cpu),
                 Ok("mem" | "ram") => Some(Sort::Mem),
                 _ => None,
@@ -777,23 +794,23 @@ impl App {
             app.demo_tabs(&cc.egui_ctx);
             // screenshots of a sub task in place of the terminal: CSA_TASK=N (the Nth task listed under the selected
             // demo tab, from 0; CSA_SEL); CSA_TASK_OPEN=1 shows its last step in the View more popup
-            app.demo_task = std::env::var("CSA_TASK").ok().and_then(|v| v.parse::<usize>().ok());
+            app.m.demo_task = std::env::var("CSA_TASK").ok().and_then(|v| v.parse::<usize>().ok());
             // CSA_SUB_MORE=N: the selected demo tab's sub tasks unfolded, with N of its earlier ones
-            if let (Some(n), Some(t)) = (std::env::var("CSA_SUB_MORE").ok().and_then(|v| v.parse::<usize>().ok()), app.sel.and_then(|i| app.tabs.get(i))) {
+            if let (Some(n), Some(t)) = (std::env::var("CSA_SUB_MORE").ok().and_then(|v| v.parse::<usize>().ok()), app.v.sel.and_then(|i| app.m.tabs.get(i))) {
                 let id = t.id;
-                app.sub_open.insert(id, true);
+                app.v.sub_open.insert(id, true);
                 if n > 0 {
-                    app.sub_more.insert(id, n);
+                    app.v.sub_more.insert(id, n);
                 }
             }
             // screenshots of the session log: CSA_LOG=1 (the selected demo tab's real session file, read only; CSA_SEL);
             // CSA_LOG_OPEN=1 shows its last row in the View more popup
-            if std::env::var_os("CSA_LOG").is_some() && !app.tabs.is_empty() {
-                let i = app.sel.unwrap_or(0);
-                app.sel = Some(i);
+            if std::env::var_os("CSA_LOG").is_some() && !app.m.tabs.is_empty() {
+                let i = app.v.sel.unwrap_or(0);
+                app.v.sel = Some(i);
                 app.open_log(i, &cc.egui_ctx);
             }
-            if let (Ok(q), Some(t)) = (std::env::var("CSA_PICK"), app.tabs.first()) {
+            if let (Ok(q), Some(t)) = (std::env::var("CSA_PICK"), app.m.tabs.first()) {
                 let title = app.tab_title(t);
                 let mut pick = IconPick::new("demo".into(), title, t.cwd.clone(), q);
                 // CSA_PICK_TAB=all: its All icons tab; CSA_PICK_CAT=apps|folders|devices|files|status, one category
@@ -804,7 +821,7 @@ impl App {
                     all.cat = crate::icon_grid::Cat::ALL.into_iter().find(|c| c.label().to_lowercase().starts_with(&cat.to_lowercase()) && !cat.is_empty());
                     pick.all = Some(all);
                 }
-                app.icon_pick = Some(pick);
+                app.v.icon_pick = Some(pick);
             }
             // screenshots of the New session dialog: CSA_NEW="~/Pro" (what is typed in its field),
             // CSA_NEW_SEL=N (the row picked with ↑↓, from 0)
@@ -812,14 +829,14 @@ impl App {
                 let dirs: Vec<String> = ["~/android.repo/blood-sugar", "~/Projects/claude-sessions", "~/Desktop/DE/linux_distro"].map(String::from).into();
                 let shown = cs::folders::suggestions(&typed, &dirs, &cs::home());
                 let sel = std::env::var("CSA_NEW_SEL").ok().and_then(|v| v.parse().ok());
-                app.new_dlg = Some(NewDlg { path: typed.clone(), dirs, shown, shown_for: Some(typed), sel, cursor_end: true, browse: None });
+                app.v.new_dlg = Some(NewDlg { path: typed.clone(), dirs, shown, shown_for: Some(typed), sel, cursor_end: true, browse: None });
             }
             // screenshots of the confirmations: CSA_ASK=quit, close (the first tab), delete (the first recent session;
             // a demo never deletes), close-delete (the same, as the first tab's), kill or force (a made-up process of the
             // second tab; nothing is sent without a click). CSA_CLEANUP=sessions|trash: the Clean up dialog (a made-up
             // trash), CSA_UNDO=1: the Undo after a delete.
             if let Ok(tab) = std::env::var("CSA_CLEANUP") {
-                let trash = app.sessions.iter().take(3).enumerate().map(|(i, s)| cs::trash::Entry {
+                let trash = app.m.sessions.iter().take(3).enumerate().map(|(i, s)| cs::trash::Entry {
                     id: s.id.clone(),
                     title: cs::title(s),
                     cwd: s.cwd.clone().unwrap_or_default(),
@@ -830,20 +847,20 @@ impl App {
                 let mut c = app.cleanup_for();
                 c.trash = trash.collect();
                 c.trash_tab = tab == "trash";
-                c.picked = app.sessions.iter().filter(|s| s.prompts <= 1).map(|s| s.id.clone()).collect();
-                app.cleanup = Some(c);
+                c.picked = app.m.sessions.iter().filter(|s| s.prompts <= 1).map(|s| s.id.clone()).collect();
+                app.v.cleanup = Some(c);
             }
             if std::env::var_os("CSA_UNDO").is_some() {
-                let e = app.sessions.first().map(|s| cs::trash::Entry { id: s.id.clone(), title: cs::title(s), ..Default::default() });
-                app.undo = Some((e.into_iter().collect(), 0.0));
+                let e = app.m.sessions.first().map(|s| cs::trash::Entry { id: s.id.clone(), title: cs::title(s), ..Default::default() });
+                app.v.undo = Some((e.into_iter().collect(), 0.0));
             }
             let ask = std::env::var("CSA_ASK");
             match ask.as_deref() {
-                Ok("quit") => app.quit_ask = true,
-                Ok("close") => app.close_ask = app.tabs.first().map(|t| t.id),
-                Ok("delete") => app.delete_ask = app.sessions.first().map(|s| DeleteAsk { id: s.id.clone(), tab: None }),
+                Ok("quit") => app.v.quit_ask = true,
+                Ok("close") => app.v.close_ask = app.m.tabs.first().map(|t| t.id),
+                Ok("delete") => app.v.delete_ask = app.m.sessions.first().map(|s| DeleteAsk { id: s.id.clone(), tab: None }),
                 Ok("close-delete") => {
-                    app.delete_ask = app.tabs.first().and_then(|t| Some(DeleteAsk { id: app.sessions.first()?.id.clone(), tab: Some(t.id) }))
+                    app.v.delete_ask = app.m.tabs.first().and_then(|t| Some(DeleteAsk { id: app.m.sessions.first()?.id.clone(), tab: Some(t.id) }))
                 }
                 Ok("kill" | "force") => {
                     let p = crate::sysmon::Proc {
@@ -851,32 +868,32 @@ impl App {
                         name: "python3".into(),
                         args: "train.py --epochs 40".into(),
                         mine: true,
-                        ancestors: app.tabs.get(1).map(|t| vec![t.term.pid]).unwrap_or_default(),
+                        ancestors: app.m.tabs.get(1).map(|t| vec![t.term.pid]).unwrap_or_default(),
                         ..Default::default()
                     };
-                    app.kill_ask = Some(KillAsk { p, force: ask.as_deref() == Ok("force") });
+                    app.v.kill_ask = Some(KillAsk { p, force: ask.as_deref() == Ok("force") });
                 }
                 _ => {}
             }
         } else if let Some((dir, id)) = std::env::var("CSA_OPEN").ok().as_deref().and_then(|v| v.split_once('|')) {
             // testing aid: open just this session (DIR|ID; empty ID = new session), tabs.json untouched
             let resume = (!id.is_empty()).then(|| id.to_string());
-            app.demo = true; // before open(): it saves tabs.json, which a test must not touch
+            app.m.demo = true; // before open(): it saves tabs.json, which a test must not touch
             app.open(&cc.egui_ctx, dir.to_string(), resume, true);
         } else {
-            app.keeper = crate::ptyd::client();
+            app.m.keeper = crate::ptyd::client();
             let saved: Vec<Saved> = std::fs::read(state_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
             // the sessions the app before left running (a restart for an update, a crash) come back as they were;
             // the other saved tabs are resumed as before
-            let mut kept = app.keeper.and_then(|k| k.adopt().map_err(|e| eprintln!("claude-sessions: adopting sessions: {e}")).ok()).unwrap_or_default();
-            app.next_id = kept.iter().map(|a| a.tab).chain(saved.iter().map(|s| s.tab)).max().unwrap_or(0) + 1;
+            let mut kept = app.m.keeper.and_then(|k| k.adopt().map_err(|e| eprintln!("claude-sessions: adopting sessions: {e}")).ok()).unwrap_or_default();
+            app.m.next_id = kept.iter().map(|a| a.tab).chain(saved.iter().map(|s| s.tab)).max().unwrap_or(0) + 1;
             for s in saved {
                 if let Some(i) = s.sid.and_then(|sid| kept.iter().position(|a| a.sid == sid)) {
                     let a = kept.remove(i);
                     // a fresh "New session" tab (Claude never started): drop its shell instead of bringing
                     // it back — it would show every launch, only to be closed by hand
                     if s.session.is_none() && !s.seen {
-                        if let Some(k) = &app.keeper {
+                        if let Some(k) = &app.m.keeper {
                             k.close(a.sid);
                         }
                         continue;
@@ -890,11 +907,11 @@ impl App {
                 app.take_back(&cc.egui_ctx, a, None); // opened just before a crash, not saved yet
             }
             crate::ptyd::clear_snapshots();
-            let taken: Vec<u64> = app.tabs.iter().filter(|t| t.sid.is_some()).map(|t| t.id).collect();
-            app.tail = Tail::kept(!taken.is_empty());
-            app.backlog_only = Some(taken);
-            if !app.tabs.is_empty() {
-                app.sel = Some(0);
+            let taken: Vec<u64> = app.m.tabs.iter().filter(|t| t.sid.is_some()).map(|t| t.id).collect();
+            app.m.tail = Tail::kept(!taken.is_empty());
+            app.m.backlog_only = Some(taken);
+            if !app.m.tabs.is_empty() {
+                app.v.sel = Some(0);
                 app.save_tabs();
             }
         }
@@ -914,20 +931,20 @@ impl App {
             let _ = tx.send(scan(b));
             ctx.request_repaint();
         });
-        self.scanning = Some(rx);
+        self.m.scanning = Some(rx);
     }
 
     fn apply_scan(&mut self, scan: Scan) {
         let Scan { sessions, running, busy, started } = scan;
-        self.sessions = sessions;
-        self.claude_started = started;
-        self.claudes = running.iter().map(|(path, pid)| (*pid, path.clone())).collect();
-        let open: Vec<&str> = self.tabs.iter().filter_map(|t| t.session.as_deref()).collect();
-        self.elsewhere = running.into_iter().filter(|(path, _)| !open.iter().any(|id| path.contains(id))).collect();
+        self.m.sessions = sessions;
+        self.m.claude_started = started;
+        self.m.claudes = running.iter().map(|(path, pid)| (*pid, path.clone())).collect();
+        let open: Vec<&str> = self.m.tabs.iter().filter_map(|t| t.session.as_deref()).collect();
+        self.m.elsewhere = running.into_iter().filter(|(path, _)| !open.iter().any(|id| path.contains(id))).collect();
         // a turn no prompt started (a background task finished, a wakeup fired): Claude's own status says busy,
         // set after it last stopped. Its Stop hook ends it as usual.
-        if !self.demo {
-            for t in self.tabs.iter_mut().filter(|t| t.started && t.state != State::Running) {
+        if !self.m.demo {
+            for t in self.m.tabs.iter_mut().filter(|t| t.started && t.state != State::Running) {
                 let Some(id) = t.session.as_deref() else { continue };
                 if busy.iter().any(|(path, &(b, at))| b && at > t.stopped_ms && path.contains(id)) {
                     t.state = State::Running;
@@ -938,11 +955,11 @@ impl App {
 
     fn info(&self, session: &Option<String>) -> Option<&Info> {
         let id = session.as_deref()?;
-        self.sessions.iter().find(|s| s.id == id)
+        self.m.sessions.iter().find(|s| s.id == id)
     }
 
     fn kind(&mut self, dir: &str) -> Kind {
-        if let Some(k) = self.kinds.get(dir) {
+        if let Some(k) = self.m.kinds.get(dir) {
             return *k;
         }
         let p = Path::new(dir);
@@ -957,15 +974,15 @@ impl App {
         } else {
             Kind::Folder
         };
-        self.kinds.insert(dir.into(), k);
+        self.m.kinds.insert(dir.into(), k);
         k
     }
 
     fn save_tabs(&self) {
-        if self.demo {
+        if self.m.demo {
             return;
         }
-        let saved: Vec<Saved> = self.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid, seen: t.claude_seen }).collect();
+        let saved: Vec<Saved> = self.m.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid, seen: t.claude_seen }).collect();
         let path = state_file();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         if let Ok(b) = serde_json::to_vec_pretty(&saved) {
@@ -975,20 +992,20 @@ impl App {
 
     fn open(&mut self, ctx: &egui::Context, cwd: String, resume: Option<String>, select: bool) {
         if let Some(id) = &resume {
-            if let Some(i) = self.tabs.iter().position(|t| t.session.as_deref() == Some(id)) {
+            if let Some(i) = self.m.tabs.iter().position(|t| t.session.as_deref() == Some(id)) {
                 if select {
-                    self.sel = Some(i);
+                    self.v.sel = Some(i);
                     self.drop_panes();
-                    self.tabs[i].term.focus_next = true;
+                    self.m.tabs[i].term.focus_next = true;
                 }
                 return;
             }
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.m.next_id;
+        self.m.next_id += 1;
         let cmd = match &resume {
-            Some(s) => format!("{} --resume {}", self.claude, s),
-            None => self.claude.clone(),
+            Some(s) => format!("{} --resume {}", self.m.claude, s),
+            None => self.m.claude.clone(),
         };
         let mut env = HashMap::new();
         env.insert(ENV_TAB.to_string(), id.to_string());
@@ -1001,7 +1018,7 @@ impl App {
         }
         let (shell, args) = shell_for(&cmd);
         // in the keeper, so the session outlives the app; inside the app when there's none (or it failed)
-        let spawned = match self.keeper.map(|k| Terminal::spawn_kept(k, id, ctx, &shell, &args, &cwd, env.clone())) {
+        let spawned = match self.m.keeper.map(|k| Terminal::spawn_kept(k, id, ctx, &shell, &args, &cwd, env.clone())) {
             Some(Ok((term, sid))) => Ok((term, Some(sid))),
             other => {
                 if let Some(Err(e)) = other {
@@ -1013,9 +1030,9 @@ impl App {
         match spawned {
             Ok((term, sid)) => {
                 let opened = term::clock();
-                self.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, stopped_ms: 0 });
-                if select || self.sel.is_none() {
-                    self.sel = Some(self.tabs.len() - 1);
+                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, stopped_ms: 0 });
+                if select || self.v.sel.is_none() {
+                    self.v.sel = Some(self.m.tabs.len() - 1);
                 }
                 self.save_tabs();
             }
@@ -1025,28 +1042,28 @@ impl App {
 
     /// Close a tab, asking first when Claude is working in it (closing stops it mid-turn)
     fn request_close(&mut self, i: usize) {
-        let Some(t) = self.tabs.get(i) else { return };
+        let Some(t) = self.m.tabs.get(i) else { return };
         // Claude mid-turn, or background work (a server, a training run, agents) the tab's processes carry
-        if t.at_stake().is_some() && !self.demo {
-            self.close_ask = Some(t.id);
+        if t.at_stake().is_some() && !self.m.demo {
+            self.v.close_ask = Some(t.id);
         } else {
             self.close(i);
         }
     }
 
     fn close(&mut self, i: usize) {
-        if i >= self.tabs.len() {
+        if i >= self.m.tabs.len() {
             return;
         }
         self.hang_up(i);
-        self.tabs.remove(i); // a terminal inside the app: dropping it hangs up the shell and claude
-        self.sel = if self.tabs.is_empty() { None } else { Some(i.min(self.tabs.len() - 1)) };
+        self.m.tabs.remove(i); // a terminal inside the app: dropping it hangs up the shell and claude
+        self.v.sel = if self.m.tabs.is_empty() { None } else { Some(i.min(self.m.tabs.len() - 1)) };
         self.save_tabs();
     }
 
     /// A tab kept by the keeper ends when the keeper hangs it up: dropping the terminal only lets go of it.
     fn hang_up(&self, i: usize) {
-        if let (Some(k), Some(sid)) = (self.keeper, self.tabs.get(i).and_then(|t| t.sid)) {
+        if let (Some(k), Some(sid)) = (self.m.keeper, self.m.tabs.get(i).and_then(|t| t.sid)) {
             k.close(sid);
         }
     }
@@ -1060,7 +1077,7 @@ impl App {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("claude-sessions: couldn't take session {} back: {e}", a.sid);
-                if let Some(k) = self.keeper {
+                if let Some(k) = self.m.keeper {
                     k.close(a.sid);
                 }
                 return;
@@ -1070,7 +1087,7 @@ impl App {
         let session = saved.and_then(|s| s.session).or(kept.session);
         let (state, attention) = if snap.is_some() { (kept.state, kept.attention) } else { (State::Idle, false) };
         eprintln!("claude-sessions: took session {} (tab {}) back, {}", a.sid, a.tab, if snap.is_some() { "screen restored" } else { "no snapshot: redrawn by its program" });
-        self.tabs.push(Tab {
+        self.m.tabs.push(Tab {
             id: a.tab,
             sid: Some(a.sid),
             cwd,
@@ -1095,7 +1112,7 @@ impl App {
     /// Restart into the new build, the sessions kept: each tab's screen and state are saved for the new app,
     /// the window closes, and main() asks the keeper to keep the sessions and runs the new binary.
     fn restart(&mut self, ctx: &egui::Context) {
-        for t in &mut self.tabs {
+        for t in &mut self.m.tabs {
             let Some(sid) = t.sid else { continue };
             // nothing read after the snapshot may be lost: the new app reads on from where this one stopped
             t.term.stop_reading();
@@ -1116,26 +1133,26 @@ impl App {
         }
         self.save_tabs();
         crate::ptyd::RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.allow_quit = true;
+        self.m.allow_quit = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn toggle_fold(&mut self, k: usize) {
-        self.ui.folded[k] = !self.ui.folded[k];
+        self.v.ui.folded[k] = !self.v.ui.folded[k];
         self.save_ui();
     }
 
     fn save_ui(&self) {
-        if self.demo {
+        if self.m.demo {
             return;
         }
         let path = ui_file();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
-        let _ = std::fs::write(path, serde_json::to_vec(&self.ui).unwrap_or_default());
+        let _ = std::fs::write(path, serde_json::to_vec(&self.v.ui).unwrap_or_default());
     }
 
     fn toast(&mut self, msg: String, _ctx: &egui::Context) {
-        self.toast = Some((msg, term::clock()));
+        self.v.toast = Some((msg, term::clock()));
     }
 
     fn tab_title(&self, t: &Tab) -> String {
@@ -1149,17 +1166,17 @@ impl App {
     /// a bare shell in the tab: close such tabs. Only when claude has exited without a SessionStart AND
     /// said the folder isn't trusted; any other early exit (bad id, crash) keeps the tab so its error stays readable.
     fn close_untrusted(&mut self, ctx: &egui::Context) {
-        if self.tabs.iter().all(|t| t.started || t.term.exited) {
+        if self.m.tabs.iter().all(|t| t.started || t.term.exited) {
             return;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(300));
-        let now = self.clock.elapsed().as_secs_f64();
-        if now - self.last_launch_check < 0.25 {
+        let now = self.m.clock.elapsed().as_secs_f64();
+        if now - self.m.last_launch_check < 0.25 {
             return;
         }
-        self.last_launch_check = now;
+        self.m.last_launch_check = now;
         let mut closed = 0;
-        for t in &mut self.tabs {
+        for t in &mut self.m.tabs {
             if t.started || t.term.exited {
                 continue;
             }
@@ -1181,20 +1198,20 @@ impl App {
 
     fn hook_events(&mut self, ctx: &egui::Context) {
         // you can see the window: focused, and not covered or minimized (macOS keeps a covered window focused)
-        let focused = !self.hiding && ctx.input(|i| i.viewport().focused.unwrap_or(true) && i.viewport().visible() != Some(false));
-        let only = self.backlog_only.take();
-        for ev in self.tail.poll() {
+        let focused = !self.m.hiding && ctx.input(|i| i.viewport().focused.unwrap_or(true) && i.viewport().visible() != Some(false));
+        let only = self.m.backlog_only.take();
+        for ev in self.m.tail.poll() {
             if only.as_ref().is_some_and(|o| !o.contains(&ev.tab)) {
                 continue;
             }
-            let Some(i) = self.tabs.iter().position(|t| t.id == ev.tab) else { continue };
-            let visible = focused && self.sel == Some(i) && !self.covered(i);
+            let Some(i) = self.m.tabs.iter().position(|t| t.id == ev.tab) else { continue };
+            let visible = focused && self.v.sel == Some(i) && !self.covered(i);
             let mut alert = None;
             {
-                let t = &mut self.tabs[i];
+                let t = &mut self.m.tabs[i];
                 if !ev.session.is_empty() && t.session.as_deref() != Some(ev.session.as_str()) {
                     t.session = Some(ev.session.clone());
-                    self.last_scan = -100.0;
+                    self.m.last_scan = -100.0;
                 }
                 match ev.event.as_str() {
                     "UserPromptSubmit" => {
@@ -1245,10 +1262,10 @@ impl App {
             self.save_tabs();
             if let Some(body) = alert {
                 // one desktop notification per turn, only when you can't see that tab
-                if !visible && !self.tabs[i].notified && !self.demo {
-                    self.tabs[i].notified = true;
-                    let title = self.tab_title(&self.tabs[i]);
-                    crate::notify::send(self.tabs[i].id, &title, &body);
+                if !visible && !self.m.tabs[i].notified && !self.m.demo {
+                    self.m.tabs[i].notified = true;
+                    let title = self.tab_title(&self.m.tabs[i]);
+                    crate::notify::send(self.m.tabs[i].id, &title, &body);
                     if !focused {
                         // the Dock icon bounces once (macOS); the taskbar entry asks for attention (Linux)
                         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
@@ -1260,7 +1277,7 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         // read the terminal before entering egui's input lock: never lock a terminal inside an egui closure
-        let plain_shell = self.sel.filter(|&s| !self.tabs[s].term.alt_screen() && !self.covered(s));
+        let plain_shell = self.v.sel.filter(|&s| !self.m.tabs[s].term.alt_screen() && !self.covered(s));
         let mut scroll = None;
         ctx.input_mut(|i| {
             if hit(i, Key::T) {
@@ -1270,13 +1287,13 @@ impl App {
                 acts.push(Act::Quit);
             }
             if hit(i, Key::W) {
-                if let Some(s) = self.sel {
+                if let Some(s) = self.v.sel {
                     acts.push(Act::Close(s));
                 }
             }
             if hit(i, Key::K) {
-                self.focus_search = true;
-                if self.ui.tree_hidden {
+                self.v.focus_search = true;
+                if self.v.ui.tree_hidden {
                     acts.push(Act::ToggleTree);
                 }
             }
@@ -1284,25 +1301,25 @@ impl App {
                 acts.push(Act::ToggleTree);
             }
             if hit(i, Key::J) {
-                let start = self.sel.map_or(0, |s| s + 1);
-                let n = self.tabs.len();
-                if let Some(k) = (0..n).map(|k| (start + k) % n.max(1)).find(|&k| self.tabs[k].state == State::Waiting) {
+                let start = self.v.sel.map_or(0, |s| s + 1);
+                let n = self.m.tabs.len();
+                if let Some(k) = (0..n).map(|k| (start + k) % n.max(1)).find(|&k| self.m.tabs[k].state == State::Waiting) {
                     acts.push(Act::Select(k));
                 }
             }
             let mac_next = MAC && [Key::CloseBracket, Key::CloseCurlyBracket].into_iter().any(|k| i.consume_key(Modifiers::MAC_CMD | Modifiers::SHIFT, k));
             let mac_prev = MAC && [Key::OpenBracket, Key::OpenCurlyBracket].into_iter().any(|k| i.consume_key(Modifiers::MAC_CMD | Modifiers::SHIFT, k));
-            if (mac_next || i.consume_key(Modifiers::CTRL, Key::PageDown)) && !self.tabs.is_empty() {
-                acts.push(Act::Select(self.sel.map_or(0, |s| (s + 1) % self.tabs.len())));
+            if (mac_next || i.consume_key(Modifiers::CTRL, Key::PageDown)) && !self.m.tabs.is_empty() {
+                acts.push(Act::Select(self.v.sel.map_or(0, |s| (s + 1) % self.m.tabs.len())));
             }
-            if (mac_prev || i.consume_key(Modifiers::CTRL, Key::PageUp)) && !self.tabs.is_empty() {
-                acts.push(Act::Select(self.sel.map_or(0, |s| (s + self.tabs.len() - 1) % self.tabs.len())));
+            if (mac_prev || i.consume_key(Modifiers::CTRL, Key::PageUp)) && !self.m.tabs.is_empty() {
+                acts.push(Act::Select(self.v.sel.map_or(0, |s| (s + self.m.tabs.len() - 1) % self.m.tabs.len())));
             }
             let nums = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
             for (k, key) in nums.iter().enumerate() {
                 // macOS: ⌘1–9 (Option+digit types a character there)
                 let tab_mods = if MAC { Modifiers::MAC_CMD } else { Modifiers::ALT };
-                if i.consume_key(tab_mods, *key) && k < self.tabs.len() {
+                if i.consume_key(tab_mods, *key) && k < self.m.tabs.len() {
                     acts.push(Act::Select(k));
                 }
             }
@@ -1317,7 +1334,7 @@ impl App {
             }
         });
         if let Some((s, dir)) = scroll {
-            self.tabs[s].term.scroll(dir);
+            self.m.tabs[s].term.scroll(dir);
         }
     }
 
@@ -1326,9 +1343,9 @@ impl App {
             match a {
                 Act::Open(cwd, id) => self.open(ctx, cwd, id, true),
                 Act::Select(i) => {
-                    if i < self.tabs.len() {
-                        self.sel = Some(i);
-                        self.tabs[i].term.focus_next = true;
+                    if i < self.m.tabs.len() {
+                        self.v.sel = Some(i);
+                        self.m.tabs[i].term.focus_next = true;
                         // its terminal, also when it is the tab whose log (or a task) was shown
                         self.drop_panes();
                     }
@@ -1342,7 +1359,7 @@ impl App {
                     }
                 }
                 Act::Compact(i) => {
-                    if let Some(t) = self.tabs.get_mut(i) {
+                    if let Some(t) = self.m.tabs.get_mut(i) {
                         t.term.paste("/compact");
                         t.term.write("\r");
                         t.term.focus_next = true;
@@ -1355,67 +1372,67 @@ impl App {
                     cmd.arg(&d);
                     term::launch(cmd);
                 }
-                Act::PickIcon(key, title, cwd) => self.icon_pick = Some(IconPick::new(key, title, cwd, String::new())),
-                Act::Unpin(key) => self.icons.pin(&key, "", None),
+                Act::PickIcon(key, title, cwd) => self.v.icon_pick = Some(IconPick::new(key, title, cwd, String::new())),
+                Act::Unpin(key) => self.m.icons.pin(&key, "", None),
                 Act::Delete(id) => {
                     // in use (a claude outside the app, a background job): say so instead of asking
-                    let busy = cs::busy(&self.sessions);
-                    match self.sessions.iter().find(|s| s.id == id).map(|s| (cs::title(s), busy.get(&s.id))) {
+                    let busy = cs::busy(&self.m.sessions);
+                    match self.m.sessions.iter().find(|s| s.id == id).map(|s| (cs::title(s), busy.get(&s.id))) {
                         Some((title, Some(why))) => self.toast(format!("“{title}” can't be deleted now: {why}"), ctx),
-                        Some(_) => self.delete_ask = Some(DeleteAsk { id, tab: None }),
+                        Some(_) => self.v.delete_ask = Some(DeleteAsk { id, tab: None }),
                         None => {}
                     }
                 }
                 Act::CloseDelete(i) => {
-                    let tab = self.tabs.get(i).map(|t| (t.id, t.session.clone()));
+                    let tab = self.m.tabs.get(i).map(|t| (t.id, t.session.clone()));
                     if let Some((tab, Some(id))) = tab.filter(|(_, id)| self.info(id).is_some()) {
                         // closing this tab wouldn't free it (a background job, another tab): say so before closing anything.
                         // A claude outside the app shows here as this tab's own; that case waits, then says (tick).
-                        let job = cs::busy(&self.sessions).get(&id) == Some(&cs::JOB);
-                        let other_tab = self.tabs.iter().filter(|t| t.session.as_deref() == Some(&id)).count() > 1;
+                        let job = cs::busy(&self.m.sessions).get(&id) == Some(&cs::JOB);
+                        let other_tab = self.m.tabs.iter().filter(|t| t.session.as_deref() == Some(&id)).count() > 1;
                         if job || other_tab {
                             let title = self.info(&Some(id.clone())).map(cs::title).unwrap_or_default();
                             let why = if job { cs::JOB } else { "another tab has it open" };
                             self.toast(format!("“{}” can't be deleted now: {why}", short(&title)), ctx);
                         } else {
-                            self.delete_ask = Some(DeleteAsk { id, tab: Some(tab) });
+                            self.v.delete_ask = Some(DeleteAsk { id, tab: Some(tab) });
                         }
                     }
                 }
-                Act::Cleanup => self.cleanup = Some(self.cleanup_for()),
+                Act::Cleanup => self.v.cleanup = Some(self.cleanup_for()),
                 Act::Undo => {
-                    if let Some((entries, _)) = self.undo.take() {
+                    if let Some((entries, _)) = self.v.undo.take() {
                         self.restore(entries, ctx);
                     }
                 }
                 Act::Quit => self.quit_for_real(ctx),
                 Act::Task(i, tool_use) => {
-                    if i < self.tabs.len() {
-                        self.sel = Some(i);
+                    if i < self.m.tabs.len() {
+                        self.v.sel = Some(i);
                         self.open_task(i, tool_use);
                         // the terminal under it isn't drawn: nothing holds the keyboard, and Esc is the view's
                         ctx.memory_mut(|m| m.stop_text_input());
                     }
                 }
                 Act::SubFold(id, open) => {
-                    self.sub_open.insert(id, open);
+                    self.v.sub_open.insert(id, open);
                     if !open {
-                        self.sub_more.remove(&id);
+                        self.v.sub_more.remove(&id);
                     }
                 }
                 Act::SubMore(id, n) => {
                     if n == 0 {
-                        self.sub_more.remove(&id);
+                        self.v.sub_more.remove(&id);
                     } else {
-                        self.sub_more.insert(id, n);
-                        self.sub_open.insert(id, true);
+                        self.v.sub_more.insert(id, n);
+                        self.v.sub_open.insert(id, true);
                     }
                 }
                 Act::ToggleTree => {
-                    self.ui.tree_hidden = !self.ui.tree_hidden;
+                    self.v.ui.tree_hidden = !self.v.ui.tree_hidden;
                     self.save_ui();
                 }
-                Act::Pin(key, cwd, icon) => self.icons.pin(&key, &cwd, icon),
+                Act::Pin(key, cwd, icon) => self.m.icons.pin(&key, &cwd, icon),
                 Act::EditIconRules => {
                     let mut cmd = std::process::Command::new(if MAC { "open" } else { "xdg-open" });
                     if MAC {
@@ -1425,7 +1442,7 @@ impl App {
                     term::launch(cmd);
                 }
                 Act::Trash(ids) => {
-                    let list = self.sessions.iter().filter(|s| ids.contains(&s.id)).cloned().collect();
+                    let list = self.m.sessions.iter().filter(|s| ids.contains(&s.id)).cloned().collect();
                     self.trash(list, ctx);
                 }
                 Act::Restore(entries) => {
@@ -1433,7 +1450,7 @@ impl App {
                     self.refresh_cleanup_trash();
                 }
                 Act::EmptyTrash(entries) => {
-                    if self.demo {
+                    if self.m.demo {
                         self.toast("Demo: nothing deleted".into(), ctx);
                     } else {
                         let failed = entries.iter().filter(|e| cs::trash::remove(e).is_err()).count();
@@ -1444,18 +1461,18 @@ impl App {
                     }
                 }
                 Act::CloseNow(id) => {
-                    if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                    if let Some(i) = self.m.tabs.iter().position(|t| t.id == id) {
                         self.close(i);
                     }
                 }
                 Act::DeleteNow(id, tab) => self.delete_now(id, tab, ctx),
                 Act::Kill(p, force) => match crate::sysmon::stop(p.pid, p.start, force) {
                     Ok(()) if force => self.toast(format!("Killed “{}”", p.name), ctx),
-                    Ok(()) => self.stopping.push((p, self.clock.elapsed().as_secs_f64())),
+                    Ok(()) => self.m.stopping.push((p, self.m.clock.elapsed().as_secs_f64())),
                     Err(e) => self.toast(format!("Couldn't kill “{}”: {e}", p.name), ctx),
                 },
                 Act::QuitNow => {
-                    self.allow_quit = true;
+                    self.m.allow_quit = true;
                     #[cfg(target_os = "macos")]
                     quit_guard::ALLOW.store(true, std::sync::atomic::Ordering::Relaxed);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1463,7 +1480,7 @@ impl App {
                 Act::Restart => self.restart(ctx),
                 Act::NewDlg(dir) => {
                     let mut dirs: Vec<String> = vec![];
-                    for s in &self.sessions {
+                    for s in &self.m.sessions {
                         if let Some(c) = &s.cwd {
                             if !dirs.contains(c) && Path::new(c).is_dir() {
                                 dirs.push(c.clone());
@@ -1475,7 +1492,7 @@ impl App {
                     }
                     let dirs = dirs.iter().map(|d| cs::tilde(d)).collect();
                     let path = dir.map(|d| cs::tilde(&d)).unwrap_or_default();
-                    self.new_dlg = Some(NewDlg { path, dirs, shown: vec![], shown_for: None, sel: None, cursor_end: true, browse: None });
+                    self.v.new_dlg = Some(NewDlg { path, dirs, shown: vec![], shown_for: None, sel: None, cursor_end: true, browse: None });
                 }
             }
         }
@@ -1486,14 +1503,14 @@ impl App {
     fn demo_tabs(&mut self, ctx: &egui::Context) {
         let script = r#"printf '%b' '\033[48;2;38;38;40m\033[38;2;242;242;242m> build a GUI app too, in Rust, with the full session list and the numbers that matter \033[0m\n\n\033[37m●\033[0m Ok, I'\''ll make a mockup first for you to look at.\n\n\033[38;2;63;178;127m●\033[0m \033[1mBash\033[0m(cd ~/Desktop/DE/file-manager && outline .)\n\033[38;2;140;140;140m  ⎿  outline .: 33 source files\n     ./src/app.rs (2284L)\n     … +31 lines (ctrl+o to expand)\033[0m\n\n\033[37m●\033[0m The file manager is egui/eframe 0.37 with its own theme.rs; this app reuses its palette,\n  fonts and tree drawing. The terminal is alacritty_terminal, the engine Zed uses.\n\n\033[38;2;224;137;107m✻ Building claude-sessions… (1m 12s · ↓ 2.4k tokens)\033[0m\n\n\033[38;2;58;58;61m╭──────────────────────────────────────────────────────────────────────────╮\033[0m\n\033[38;2;58;58;61m│\033[0m > type here                                                              \033[38;2;58;58;61m│\033[0m\n\033[38;2;58;58;61m╰──────────────────────────────────────────────────────────────────────────╯\033[0m\n\033[38;2;140;140;140m  Opus 5.5 · ctx \033[38;2;242;139;130m457k (46%)\033[0m\n'; sleep 3600"#;
         let picks: Vec<(String, String, Option<String>)> = self
-            .sessions
+            .m.sessions
             .iter()
             .take(4)
             .map(|s| (s.cwd.clone().unwrap_or_else(home), cs::title(s), Some(s.id.clone())))
             .collect();
         for (k, (cwd, title, sid)) in picks.into_iter().enumerate() {
-            let id = self.next_id;
-            self.next_id += 1;
+            let id = self.m.next_id;
+            self.m.next_id += 1;
             // screenshots of the loading line: CSA_LOADING=1 keeps the first tab silent
             let script = if k == 0 && std::env::var_os("CSA_LOADING").is_some() { "sleep 3600" } else { script };
             if let Ok(term) = Terminal::spawn(ctx, "sh", &["-c".into(), script.into()], &cwd, HashMap::new()) {
@@ -1507,15 +1524,15 @@ impl App {
                     _ => vec![],
                 };
                 // sub tasks of every look, with files of their own (src/subtasks.rs)
-                if let Some(path) = self.info(&sid).map(|s| s.path.clone()).filter(|_| !self.real_tasks) {
-                    self.watch.lists.insert(path, crate::subtasks::demo_list(k));
+                if let Some(path) = self.info(&sid).map(|s| s.path.clone()).filter(|_| !self.m.real_tasks) {
+                    self.m.watch.lists.insert(path, crate::subtasks::demo_list(k));
                 }
-                self.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, stopped_ms: 0 });
+                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, stopped_ms: 0 });
             }
         }
         // screenshots of another tab's details: CSA_SEL=N (from 0)
         let pick = std::env::var("CSA_SEL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        self.sel = if self.tabs.is_empty() { None } else { Some(pick.min(self.tabs.len() - 1)) };
+        self.v.sel = if self.m.tabs.is_empty() { None } else { Some(pick.min(self.m.tabs.len() - 1)) };
     }
 }
 
@@ -2004,7 +2021,7 @@ struct RowData<'a> {
 impl App {
     /// Returns the row's response, its middle y, and whether its Delete button was clicked.
     fn row(&self, ui: &mut egui::Ui, d: &RowData) -> (egui::Response, f32, bool) {
-        let pal = &self.pal;
+        let pal = &self.m.pal;
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
         ui.add_space(ROW_GAP);
         let bg = row_bg(rect);
@@ -2114,8 +2131,8 @@ impl App {
         } else {
             vec![c + vec2(-4.0, -2.5), c + vec2(4.0, -2.5), c + vec2(0.0, 2.5)]
         };
-        p.add(egui::Shape::convex_polygon(tri, self.pal.header, Stroke::NONE));
-        p.text(pos2(rect.left() + LINE_X + 12.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.5), self.pal.header);
+        p.add(egui::Shape::convex_polygon(tri, self.m.pal.header, Stroke::NONE));
+        p.text(pos2(rect.left() + LINE_X + 12.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.5), self.m.pal.header);
         if let Some((t, col)) = badge {
             let g = elided(ui, &t, FontId::proportional(11.0), col, 120.0);
             let r = Rect::from_min_size(pos2(rect.right() - g.size().x - 22.0, rect.center().y - 9.0), vec2(g.size().x + 14.0, 18.0));
@@ -2124,10 +2141,10 @@ impl App {
         }
         let mut act = false;
         if let Some(a) = action {
-            let g = elided(ui, a, FontId::proportional(11.5), self.pal.fg_dim, 120.0);
+            let g = elided(ui, a, FontId::proportional(11.5), self.m.pal.fg_dim, 120.0);
             let r = Rect::from_min_size(pos2(rect.right() - g.size().x - 22.0, rect.center().y - 10.0), vec2(g.size().x + 14.0, 20.0));
             let b = ui.interact(r, egui::Id::unique(("section-action", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let col = if b.hovered() { self.pal.fg_strong } else { self.pal.fg_dim };
+            let col = if b.hovered() { self.m.pal.fg_strong } else { self.m.pal.fg_dim };
             if b.hovered() {
                 ui.painter().rect_filled(r, 6.0, Color32::from_white_alpha(14));
             }
@@ -2145,14 +2162,14 @@ impl App {
         let ppp = ui.pixels_per_point();
         // on a pixel row's center, so the 1 px line stays sharp
         let y = ((r.center().y * ppp).floor() + 0.5) / ppp;
-        ui.painter().hline(r.x_range(), y, Stroke::new(1.0 / ppp, self.pal.border_input));
+        ui.painter().hline(r.x_range(), y, Stroke::new(1.0 / ppp, self.m.pal.border_input));
     }
 
     /// MACHINE: the computer's CPU, memory, swap and GPU load and temperatures; folded, a one-line summary
     fn machine(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        let pal = self.pal;
-        let st = self.mon.latest();
-        let folded = self.ui.machine_folded;
+        let pal = self.m.pal;
+        let st = self.m.mon.latest();
+        let folded = self.v.ui.machine_folded;
         let badge = st.as_ref().filter(|_| folded).map(|s| {
             let mem = share(s.mem_used, s.mem_total);
             let worst = s.cpu.max(mem).max(s.gpu.unwrap_or(0.0));
@@ -2161,7 +2178,7 @@ impl App {
         });
         let (_, click, _) = self.section(ui, "MACHINE", badge, folded, None);
         if click {
-            self.ui.machine_folded = !folded;
+            self.v.ui.machine_folded = !folded;
             self.save_ui();
         }
         if folded {
@@ -2178,14 +2195,14 @@ impl App {
         let temp_line = |t: Option<f32>| t.map(|t| format!("\nTemperature {t:.0}°C")).unwrap_or_default();
         let gb = crate::sysmon::gb;
         let list = |on: bool, what: &str| if on { "\nClick to hide the process list".to_string() } else { format!("\nClick for the processes using the most {what}") };
-        let cpu_tip = format!("{}\n{} cores · load {:.0}%{}{}", s.cpu_name, s.cores, s.cpu, temp_line(s.cpu_temp), list(self.procs == Some(Sort::Cpu), "CPU"));
-        if self.meter(ui, "CPU", Some(s.cpu), temp(s.cpu_temp), &cpu_tip, Some(self.procs == Some(Sort::Cpu))).clicked() {
+        let cpu_tip = format!("{}\n{} cores · load {:.0}%{}{}", s.cpu_name, s.cores, s.cpu, temp_line(s.cpu_temp), list(self.v.procs == Some(Sort::Cpu), "CPU"));
+        if self.meter(ui, "CPU", Some(s.cpu), temp(s.cpu_temp), &cpu_tip, Some(self.v.procs == Some(Sort::Cpu))).clicked() {
             self.toggle_procs(Sort::Cpu);
         }
         let mem = share(s.mem_used, s.mem_total);
         let used = (crate::sysmon::used_of(s.mem_used, s.mem_total), pal.fg_muted);
-        let mem_tip = format!("Memory: {} GB of {} GB in use ({mem:.0}%){}", gb(s.mem_used), gb(s.mem_total), list(self.procs == Some(Sort::Mem), "memory"));
-        if self.meter(ui, "RAM", Some(mem), Some(used), &mem_tip, Some(self.procs == Some(Sort::Mem))).clicked() {
+        let mem_tip = format!("Memory: {} GB of {} GB in use ({mem:.0}%){}", gb(s.mem_used), gb(s.mem_total), list(self.v.procs == Some(Sort::Mem), "memory"));
+        if self.meter(ui, "RAM", Some(mem), Some(used), &mem_tip, Some(self.v.procs == Some(Sort::Mem))).clicked() {
             self.toggle_procs(Sort::Mem);
         }
         if s.swap_total > 0 {
@@ -2203,33 +2220,33 @@ impl App {
             tip += &temp_line(s.gpu_temp);
             self.meter(ui, "GPU", s.gpu, temp(s.gpu_temp).or(vram), &tip, None);
         }
-        match self.procs {
+        match self.v.procs {
             Some(sort) => self.processes(ui, &s, sort, acts),
-            None => self.proc_view.clear(),
+            None => self.v.proc_view.clear(),
         }
         ui.add_space(8.0);
     }
 
     fn toggle_procs(&mut self, sort: Sort) {
-        self.procs = if self.procs == Some(sort) { None } else { Some(sort) };
+        self.v.procs = if self.v.procs == Some(sort) { None } else { Some(sort) };
     }
 
     /// TOP PROCESSES under the meters: name, CPU, memory, whose it is (a tab, a Claude) and its arguments; Kill on hover
     fn processes(&mut self, ui: &mut egui::Ui, s: &crate::sysmon::Stats, sort: Sort, acts: &mut Vec<Act>) {
-        let pal = self.pal;
+        let pal = self.m.pal;
         // held while the pointer is over the list or a menu opened from it is up
-        let held = ui.rect_contains_pointer(self.proc_rect) || self.proc_held && egui::Popup::is_any_open(ui.ctx());
+        let held = ui.rect_contains_pointer(self.v.proc_rect) || self.v.proc_held && egui::Popup::is_any_open(ui.ctx());
         let fresh = if sort == Sort::Cpu { &s.top_cpu } else { &s.top_mem };
-        if !held || self.proc_view_sort != Some(sort) || self.proc_view.is_empty() {
-            self.proc_view = fresh.iter().take(crate::sysmon::TOP).cloned().collect();
-            self.proc_view_sort = Some(sort);
+        if !held || self.v.proc_view_sort != Some(sort) || self.v.proc_view.is_empty() {
+            self.v.proc_view = fresh.iter().take(crate::sysmon::TOP).cloned().collect();
+            self.v.proc_view_sort = Some(sort);
         }
-        self.proc_held = held;
+        self.v.proc_held = held;
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
         let right = r.right() - 16.0;
         let y = r.center().y + 1.0;
         let head = ui.painter().text(pos2(r.left() + LINE_X + 12.0, y), Align2::LEFT_CENTER, "TOP PROCESSES", FontId::proportional(10.5), pal.header);
-        if held && !self.proc_view.is_empty() {
+        if held && !self.v.proc_view.is_empty() {
             ui.painter().text(pos2(head.right() + 6.0, y), Align2::LEFT_CENTER, "· paused", FontId::proportional(10.5), pal.fg_dim);
         }
         // the sort, over the list's own columns: CPU under the %, RAM under the GB
@@ -2244,19 +2261,19 @@ impl App {
             }
             ui.painter().galley(at, g, pal.fg_muted);
             if resp.clicked() {
-                self.procs = Some(key);
+                self.v.procs = Some(key);
             }
         }
         // a fixed height, whatever is in it: the tabs below stay put
         let (row_h, gap) = (38.0, 4.0);
         let n = crate::sysmon::TOP as f32;
         let (block, _) = ui.allocate_exact_size(vec2(ui.available_width(), n * row_h + (n - 1.0) * gap), Sense::hover());
-        self.proc_rect = block;
-        if self.proc_view.is_empty() {
+        self.v.proc_rect = block;
+        if self.v.proc_view.is_empty() {
             ui.painter().text(pos2(block.left() + LINE_X + 12.0, block.top() + row_h / 2.0), Align2::LEFT_CENTER, "Reading…", FontId::proportional(11.5), pal.fg_dim);
             return;
         }
-        for (k, p) in self.proc_view.clone().iter().enumerate() {
+        for (k, p) in self.v.proc_view.clone().iter().enumerate() {
             let rect = Rect::from_min_size(pos2(block.left(), block.top() + k as f32 * (row_h + gap)), vec2(block.width(), row_h));
             self.proc_row(ui, rect, p, sort, acts);
         }
@@ -2264,7 +2281,7 @@ impl App {
 
     /// one process in its own card: name, CPU, memory; whose it is and its arguments (or its pid); Kill on hover
     fn proc_row(&mut self, ui: &mut egui::Ui, rect: Rect, p: &crate::sysmon::Proc, sort: Sort, acts: &mut Vec<Act>) {
-        let pal = self.pal;
+        let pal = self.m.pal;
         let whose = self.whose(p);
         let this_app = whose.as_ref().is_some_and(|w| w.this_app);
         let can_kill = p.mine && p.pid > 1 && !this_app;
@@ -2347,7 +2364,7 @@ impl App {
             }
         });
         if let Some(force) = kill {
-            self.kill_ask = Some(KillAsk { p: p.clone(), force });
+            self.v.kill_ask = Some(KillAsk { p: p.clone(), force });
         }
     }
 
@@ -2356,21 +2373,21 @@ impl App {
         if p.pid == std::process::id() {
             return Some(Whose { label: "this app".into(), note: String::new(), tab: None, this_app: true });
         }
-        if self.keeper.is_some_and(|k| k.pid() == p.pid) {
+        if self.m.keeper.is_some_and(|k| k.pid() == p.pid) {
             let note = "It holds the tabs' terminals so they outlive a restart of the app.".into();
             return Some(Whose { label: "this app · session keeper".into(), note, tab: None, this_app: true });
         }
         let short = |t: String| short(&t);
-        let tab_of = |pid: u32| self.tabs.iter().position(|t| t.term.pid == pid);
-        let tab_name = |i: usize| short(self.tab_title(&self.tabs[i]));
-        let session = |path: &String| self.sessions.iter().find(|s| &s.path == path).map(cs::title).filter(|t| !t.is_empty()).map(short).unwrap_or_else(|| "a session".into());
+        let tab_of = |pid: u32| self.m.tabs.iter().position(|t| t.term.pid == pid);
+        let tab_name = |i: usize| short(self.tab_title(&self.m.tabs[i]));
+        let session = |path: &String| self.m.sessions.iter().find(|s| &s.path == path).map(cs::title).filter(|t| !t.is_empty()).map(short).unwrap_or_else(|| "a session".into());
         let w = |label: String, note: String, tab: Option<usize>| Some(Whose { label, note, tab, this_app: false });
         if let Some(i) = tab_of(p.pid) {
             let t = tab_name(i);
             return w(format!("shell · tab “{t}”"), format!("It is the shell of the tab “{t}”: the tab closes."), Some(i));
         }
         let in_tab = p.ancestors.iter().find_map(|&a| tab_of(a));
-        if let Some(path) = self.claudes.get(&p.pid) {
+        if let Some(path) = self.m.claudes.get(&p.pid) {
             return match in_tab {
                 Some(i) => {
                     let t = tab_name(i);
@@ -2386,7 +2403,7 @@ impl App {
             let t = tab_name(i);
             return w(format!("from tab “{t}”"), format!("It was started in the tab “{t}”."), Some(i));
         }
-        let path = p.ancestors.iter().find_map(|a| self.claudes.get(a))?;
+        let path = p.ancestors.iter().find_map(|a| self.m.claudes.get(a))?;
         let t = session(path);
         w(format!("from Claude · “{t}”"), format!("Claude Code started it in “{t}”, outside this app."), None)
     }
@@ -2394,7 +2411,7 @@ impl App {
     /// One MACHINE row: name, a bar, the percentage and an extra (temperature or used/total). list: the row opens
     /// a process list (Some(open)), clickable then.
     fn meter(&self, ui: &mut egui::Ui, name: &str, value: Option<f32>, extra: Option<(String, Color32)>, tip: &str, list: Option<bool>) -> egui::Response {
-        let pal = self.pal;
+        let pal = self.m.pal;
         let sense = if list.is_some() { Sense::click() } else { Sense::hover() };
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), sense);
         let p = ui.painter();
@@ -2428,15 +2445,15 @@ impl App {
         let Some(&(last, _)) = mids.last() else { return };
         let x = ui.max_rect().left() + LINE_X;
         let p = ui.painter();
-        p.line_segment([pos2(x, top), pos2(x, last)], Stroke::new(1.5, self.pal.guide));
+        p.line_segment([pos2(x, top), pos2(x, last)], Stroke::new(1.5, self.m.pal.guide));
         // the branch leading to the selected tab, in the accent
-        if let Some(&(y, _)) = mids.iter().find(|(_, c)| *c == self.pal.accent) {
-            p.line_segment([pos2(x, top), pos2(x, y)], Stroke::new(2.0, self.pal.accent));
+        if let Some(&(y, _)) = mids.iter().find(|(_, c)| *c == self.m.pal.accent) {
+            p.line_segment([pos2(x, top), pos2(x, y)], Stroke::new(2.0, self.m.pal.accent));
         }
         for (y, col) in mids {
-            let w = if *col == self.pal.guide { 1.5 } else { 2.0 };
+            let w = if *col == self.m.pal.guide { 1.5 } else { 2.0 };
             p.line_segment([pos2(x, *y), pos2(ui.max_rect().left() + ROW_X - 3.0, *y)], Stroke::new(w, *col));
-            if *col != self.pal.guide {
+            if *col != self.m.pal.guide {
                 p.circle_filled(pos2(x, *y), 2.5, *col);
             }
         }
@@ -2445,7 +2462,7 @@ impl App {
     // ------------------------------------------------------------ panels
 
     fn tree(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        let pal = self.pal;
+        let pal = self.m.pal;
         // header: title + buttons; empty space drags the window (no title bar)
         let (hrect, hresp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click_and_drag());
         if hresp.drag_started() {
@@ -2471,22 +2488,22 @@ impl App {
             acts.push(Act::NewDlg(None));
         }
         if btn(ui, b2, "⟳", "Refresh list") {
-            self.last_scan = -100.0;
+            self.m.last_scan = -100.0;
         }
         // search
         ui.horizontal(|ui| {
             ui.add_space(12.0);
-            let te = egui::TextEdit::singleline(&mut self.search)
+            let te = egui::TextEdit::singleline(&mut self.v.search)
                 .hint_text(k("Search sessions, folders, branches…  (Ctrl+Shift+K)"))
                 .desired_width(ui.available_width() - 12.0)
                 .margin(vec2(8.0, 5.0));
             let r = ui.add(te);
-            if self.focus_search {
+            if self.v.focus_search {
                 r.request_focus();
-                self.focus_search = false;
+                self.v.focus_search = false;
             }
             if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-                self.search.clear();
+                self.v.search.clear();
                 r.surrender_focus();
             }
         });
@@ -2497,19 +2514,19 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             self.machine(ui, acts);
             self.divider(ui);
-            let waiting = self.tabs.iter().filter(|t| t.state == State::Waiting).count();
+            let waiting = self.m.tabs.iter().filter(|t| t.state == State::Waiting).count();
             let badge = (waiting > 0).then(|| (format!("{waiting} waiting"), pal.wait));
-            let (top, click, _) = self.section(ui, &format!("OPEN · {}", self.tabs.len()), badge, self.ui.folded[0], None);
+            let (top, click, _) = self.section(ui, &format!("OPEN · {}", self.m.tabs.len()), badge, self.v.ui.folded[0], None);
             if click {
                 self.toggle_fold(0);
             }
             let mut mids = vec![];
-            let n = if self.ui.folded[0] { 0 } else { self.tabs.len() };
+            let n = if self.v.ui.folded[0] { 0 } else { self.m.tabs.len() };
             for i in 0..n {
                 let (kind, title, sub, ctx, status, selected, sid, pid, cwd) = {
-                    let cwd = self.tabs[i].cwd.clone();
+                    let cwd = self.m.tabs[i].cwd.clone();
                     let kind = self.kind(&cwd);
-                    let t = &self.tabs[i];
+                    let t = &self.m.tabs[i];
                     let info = self.info(&t.session);
                     let branch = info.and_then(|s| s.branch.clone()).map(|b| format!(" · {b}")).unwrap_or_default();
                     let status = match t.state {
@@ -2520,34 +2537,34 @@ impl App {
                         State::Idle => None, // nothing to say: less text
                     };
                     (kind, self.tab_title(t), format!("{}{branch}", cs::tilde(&cwd)), info.filter(|s| s.ctx > 0).map(|s| (s.ctx, s.window)), status,
-                     self.sel == Some(i), t.session.clone(), t.term.pid, cwd)
+                     self.v.sel == Some(i), t.session.clone(), t.term.pid, cwd)
                 };
-                let jobs = match self.tabs[i].jobs() {
+                let jobs = match self.m.tabs[i].jobs() {
                     0 => None,
                     1 => Some("1 job".to_string()),
                     n => Some(format!("{n} jobs")),
                 };
                 let chip = (i < 9).then(|| k(&format!("Alt {}", i + 1)));
-                let key = sid.clone().unwrap_or_else(|| format!("tab-{}", self.tabs[i].id));
-                let icon = self.icons.for_session(&key, &cwd, &title);
+                let key = sid.clone().unwrap_or_else(|| format!("tab-{}", self.m.tabs[i].id));
+                let icon = self.m.icons.for_session(&key, &cwd, &title);
                 let d = RowData { kind, icon, title: &title, sub, top_right: status, jobs, ctx, chip, del: None, size: None, selected, dim: false };
                 // the selected tab's card goes under its row and details, painted once their height is known
                 let card = ui.painter().add(egui::Shape::Noop);
                 let (resp, mid, _) = self.row(ui, &d);
                 let row_rect = resp.rect;
-                let blink = self.tabs[i].attention && (term::clock() * 2.0) as i64 % 2 == 0;
-                let stub = if selected { pal.accent } else if self.tabs[i].state == State::Waiting && (blink || !self.tabs[i].attention) { pal.wait } else { pal.guide };
+                let blink = self.m.tabs[i].attention && (term::clock() * 2.0) as i64 % 2 == 0;
+                let stub = if selected { pal.accent } else if self.m.tabs[i].state == State::Waiting && (blink || !self.m.tabs[i].attention) { pal.wait } else { pal.guide };
                 mids.push((mid, stub));
                 if resp.clicked() {
                     acts.push(Act::Select(i));
                 }
-                let resp = if self.tabs[i].bg.is_empty() {
+                let resp = if self.m.tabs[i].bg.is_empty() {
                     resp
                 } else {
-                    let lines: Vec<String> = self.tabs[i].bg.iter().map(|b| format!("{}: {}", b.kind, b.what)).collect();
+                    let lines: Vec<String> = self.m.tabs[i].bg.iter().map(|b| format!("{}: {}", b.kind, b.what)).collect();
                     resp.on_hover_text(format!("Running in the background:\n{}", lines.join("\n")))
                 };
-                let pinned = self.icons.pinned(&key).is_some();
+                let pinned = self.m.icons.pinned(&key).is_some();
                 resp.context_menu(|ui| {
                     if ui.button("Change icon…").clicked() {
                         acts.push(Act::PickIcon(key.clone(), title.clone(), cwd.clone()));
@@ -2562,7 +2579,7 @@ impl App {
                     if ui.button("Close terminal").clicked() {
                         acts.push(Act::Close(i));
                     }
-                    if sid.as_ref().is_some_and(|id| self.sessions.iter().any(|s| &s.id == id)) {
+                    if sid.as_ref().is_some_and(|id| self.m.sessions.iter().any(|s| &s.id == id)) {
                         ui.separator();
                         if ui.button(egui::RichText::new("Close and delete session…").color(pal.danger)).clicked() {
                             acts.push(Act::CloseDelete(i));
@@ -2583,15 +2600,15 @@ impl App {
                 }
             }
             self.connectors(ui, top, &mids);
-            if self.tabs.iter().any(|t| t.attention) {
+            if self.m.tabs.iter().any(|t| t.attention) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
             }
 
             // recent sessions not open here
-            let q: Vec<String> = cs::fold(&self.search).split_whitespace().map(String::from).collect();
-            let open_ids: Vec<String> = self.tabs.iter().filter_map(|t| t.session.clone()).collect();
+            let q: Vec<String> = cs::fold(&self.v.search).split_whitespace().map(String::from).collect();
+            let open_ids: Vec<String> = self.m.tabs.iter().filter_map(|t| t.session.clone()).collect();
             let list: Vec<Info> = self
-                .sessions
+                .m.sessions
                 .iter()
                 .filter(|s| !open_ids.contains(&s.id))
                 .filter(|s| {
@@ -2611,21 +2628,21 @@ impl App {
                 .cloned()
                 .collect();
             self.divider(ui);
-            let (top, click, cleanup) = self.section(ui, &format!("RECENT · {}", list.len()), None, self.ui.folded[1], Some("Clean up…"));
+            let (top, click, cleanup) = self.section(ui, &format!("RECENT · {}", list.len()), None, self.v.ui.folded[1], Some("Clean up…"));
             if click {
                 self.toggle_fold(1);
             }
             if cleanup {
                 acts.push(Act::Cleanup);
             }
-            let list: Vec<Info> = if self.ui.folded[1] { vec![] } else { list };
+            let list: Vec<Info> = if self.v.ui.folded[1] { vec![] } else { list };
             let now = chrono::Utc::now().timestamp();
             let mut mids = vec![];
             for s in &list {
                 let cwd = s.cwd.clone().unwrap_or_default();
                 let kind = self.kind(&cwd);
                 let branch = s.branch.clone().map(|b| format!(" · {b}")).unwrap_or_default();
-                let elsewhere = self.elsewhere.contains_key(&s.path);
+                let elsewhere = self.m.elsewhere.contains_key(&s.path);
                 let top_right = if elsewhere {
                     Some(("open".to_string(), pal.run, Tag::Dot))
                 } else {
@@ -2634,7 +2651,7 @@ impl App {
                 let title = cs::title(s);
                 // context only when it matters (≥200k): less text in the list
                 let ctx = (cs::ctx_level(s.ctx, s.window) > 0).then_some((s.ctx, s.window));
-                let icon = self.icons.for_session(&s.id, &cwd, &title);
+                let icon = self.m.icons.for_session(&s.id, &cwd, &title);
                 // a claude running it elsewhere would go on writing to it: no Delete then
                 let del = (!elsewhere).then_some(s.id.as_str());
                 // the big ones (a long session is hundreds of MB): what Clean up would free
@@ -2647,16 +2664,16 @@ impl App {
                 mids.push((mid, pal.guide));
                 let resp = resp.on_hover_text(s.last_prompt.clone().unwrap_or_default());
                 if resp.clicked() {
-                    if elsewhere && self.confirm.as_deref() != Some(&s.id) {
-                        self.confirm = Some(s.id.clone());
-                        let pid = self.elsewhere[&s.path];
+                    if elsewhere && self.v.confirm.as_deref() != Some(&s.id) {
+                        self.v.confirm = Some(s.id.clone());
+                        let pid = self.m.elsewhere[&s.path];
                         self.toast(format!("This session is open in another window (pid {pid}). Click again to open it anyway."), ui.ctx());
                     } else {
-                        self.confirm = None;
+                        self.v.confirm = None;
                         acts.push(Act::Open(cwd.clone(), Some(s.id.clone())));
                     }
                 }
-                let pinned = self.icons.pinned(&s.id).is_some();
+                let pinned = self.m.icons.pinned(&s.id).is_some();
                 resp.context_menu(|ui| {
                     if ui.button("Change icon…").clicked() {
                         acts.push(Act::PickIcon(s.id.clone(), title.clone(), cwd.clone()));
@@ -2694,13 +2711,13 @@ impl App {
     /// when there is nothing to list.
     fn sub_rows(&self, ui: &mut egui::Ui, i: usize, icon_x: f32, icon_bottom: f32, selected: bool, acts: &mut Vec<Act>) -> Option<f32> {
         use crate::subtasks as st;
-        let pal = self.pal;
-        let id = self.tabs[i].id;
+        let pal = self.m.pal;
+        let id = self.m.tabs[i].id;
         let claude = self.claude_since(i);
         let (list, _) = self.sub_list(i)?;
         let (mut shown, earlier) = list.shown(claude);
         // the newest `more` of the earlier ones too, in their place
-        let more = self.sub_more.get(&id).copied().unwrap_or(0).min(earlier);
+        let more = self.v.sub_more.get(&id).copied().unwrap_or(0).min(earlier);
         if more > 0 {
             let older: Vec<usize> = (0..list.tasks.len()).filter(|k| !shown.contains(k)).collect();
             shown.extend_from_slice(&older[older.len() - more..]);
@@ -2713,7 +2730,7 @@ impl App {
         let status: Vec<Status> = shown.iter().map(|&k| list.now(k, claude)).collect();
         let count = |s: Status| status.iter().filter(|&&x| x == s).count();
         let running = count(Status::Running);
-        let open = !shown.is_empty() && self.sub_open.get(&id).copied().unwrap_or(running > 0);
+        let open = !shown.is_empty() && self.v.sub_open.get(&id).copied().unwrap_or(running > 0);
         let x0 = icon_x + 14.0;
         let right = ui.max_rect().right() - 8.0;
         let width = ui.available_width();
@@ -2761,7 +2778,7 @@ impl App {
                 let mid = rect.center().y;
                 let x = x0 + depth * 14.0;
                 let p = ui.painter();
-                let viewing = self.task_view.as_ref().is_some_and(|v| v.tab == id && v.tool_use == t.tool_use);
+                let viewing = self.v.task_view.as_ref().is_some_and(|v| v.tab == id && v.tool_use == t.tool_use);
                 let bg = Rect::from_min_max(pos2(x0 - 6.0, rect.top() + 1.0), pos2(right, rect.bottom() - 1.0));
                 if viewing {
                     p.rect_filled(bg, 6.0, alpha(pal.accent, 0.20));
@@ -2833,7 +2850,7 @@ impl App {
     /// The selected tab's details, under its row in the same card (`bg` = the row's box; the caller paints the
     /// card from its top to the returned bottom): a hairline, then model, context bar and buttons.
     fn details(&self, ui: &mut egui::Ui, i: usize, bg: Rect, sid: Option<String>, pid: u32, cwd: &str, acts: &mut Vec<Act>) -> f32 {
-        let pal = self.pal;
+        let pal = self.m.pal;
         let info = self.info(&sid);
         let left = bg.left() + 1.0;
         let width = bg.width() - 2.0;
@@ -2878,7 +2895,7 @@ impl App {
                         } else {
                             ui.add(small(format!("new session · {}", cs::tilde(cwd)), pal.fg_muted));
                         }
-                        let t = &self.tabs[i];
+                        let t = &self.m.tabs[i];
                         if !t.bg.is_empty() {
                             let what: Vec<&str> = t.bg.iter().map(|b| b.what.as_str()).collect();
                             ui.add(small(format!("Background: {}", what.join(" · ")), pal.bg_work));
@@ -2927,7 +2944,7 @@ impl App {
 
     /// Collapsed tree: a narrow rail with the open tabs' icons (status dot, selected bar), » to expand, + new.
     fn rail(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        let pal = self.pal;
+        let pal = self.m.pal;
         let w = ui.available_width();
         let lights = if MAC { LIGHTS_H } else { 0.0 };
         let (top, resp) = ui.allocate_exact_size(vec2(w, 40.0 + lights), Sense::click_and_drag());
@@ -2944,13 +2961,13 @@ impl App {
             acts.push(Act::ToggleTree);
         }
         ui.add_space(6.0);
-        for i in 0..self.tabs.len() {
+        for i in 0..self.m.tabs.len() {
             let (rect, r) = ui.allocate_exact_size(vec2(w, 50.0), Sense::click());
-            let selected = self.sel == Some(i);
-            let title = self.tab_title(&self.tabs[i]);
-            let cwd = self.tabs[i].cwd.clone();
-            let key = self.tabs[i].session.clone().unwrap_or_else(|| format!("tab-{}", self.tabs[i].id));
-            let icon = self.icons.for_session(&key, &cwd, &title);
+            let selected = self.v.sel == Some(i);
+            let title = self.tab_title(&self.m.tabs[i]);
+            let cwd = self.m.tabs[i].cwd.clone();
+            let key = self.m.tabs[i].session.clone().unwrap_or_else(|| format!("tab-{}", self.m.tabs[i].id));
+            let icon = self.m.icons.for_session(&key, &cwd, &title);
             let kind = self.kind(&cwd);
             let cell = Rect::from_center_size(rect.center(), vec2(44.0, 44.0));
             if selected {
@@ -2964,7 +2981,7 @@ impl App {
                 Some(uri) => egui::Image::new(uri).paint_at(ui, ir),
                 None => paint_icon(ui.painter(), ir, kind, false),
             }
-            let dot = match self.tabs[i].state {
+            let dot = match self.m.tabs[i].state {
                 State::Running => Some(pal.run),
                 State::Waiting => Some(pal.wait),
                 State::Background => Some(pal.bg_work),
@@ -2980,7 +2997,7 @@ impl App {
             if r.clicked() {
                 acts.push(Act::Select(i));
             }
-            let pinned = self.icons.pinned(&key).is_some();
+            let pinned = self.m.icons.pinned(&key).is_some();
             r.context_menu(|ui| {
                 if ui.button("Change icon…").clicked() {
                     acts.push(Act::PickIcon(key.clone(), title.clone(), cwd.clone()));
@@ -3009,7 +3026,7 @@ impl App {
         let now = term::clock();
         let p = ui.painter_at(rect);
         // over the whole terminal: the cursor block isn't drawn at the line's start
-        p.rect_filled(rect, 0.0, self.tpal.bg);
+        p.rect_filled(rect, 0.0, self.m.tpal.bg);
         let what = match &t.session {
             Some(_) => format!("Resuming {}", self.tab_title(t)),
             None => "Starting Claude Code".to_string(),
@@ -3033,36 +3050,36 @@ impl App {
         let center = pos2(px(origin.x + cw * 0.5), px(origin.y + lh * 0.5));
         for bit in (0..6).filter(|b| bits & (1 << b) != 0) {
             let (col, row) = ((bit / 3) as f32, (bit % 3) as f32);
-            p.circle_filled(center + vec2((col - 0.5) * step, (row - 1.0) * step), step * 0.36, self.pal.accent);
+            p.circle_filled(center + vec2((col - 0.5) * step, (row - 1.0) * step), step * 0.36, self.m.pal.accent);
         }
         let fmt = |c: Color32| egui::TextFormat { font_id: font.clone(), color: c, ..Default::default() };
         let mut job = egui::text::LayoutJob::default();
-        job.append(&what, 0.0, fmt(self.tpal.fg));
-        job.append(&format!("\n{}", details.join(" · ")), 0.0, fmt(self.pal.fg_dim));
+        job.append(&what, 0.0, fmt(self.m.tpal.fg));
+        job.append(&format!("\n{}", details.join(" · ")), 0.0, fmt(self.m.pal.fg_dim));
         let left = 2.0 * cw;
         job.wrap = egui::text::TextWrapping { max_width: rect.width() - 2.0 * term::PAD - left, max_rows: 2, break_anywhere: true, overflow_character: Some('…') };
-        p.galley(origin + vec2(left, 0.0), ui.painter().layout_job(job), self.tpal.fg);
+        p.galley(origin + vec2(left, 0.0), ui.painter().layout_job(job), self.m.tpal.fg);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
     }
 
     /// Returns true when "Restart" (into a new build) was clicked.
     fn status_bar(&self, ui: &mut egui::Ui) -> bool {
-        let pal = self.pal;
+        let pal = self.m.pal;
         let mut restart = false;
         ui.horizontal_centered(|ui| {
             ui.add_space(10.0);
             ui.spacing_mut().item_spacing.x = 16.0;
             let t = |s: String, c: Color32| egui::RichText::new(s).size(11.5).color(c);
-            ui.label(t(format!("{} terminal", self.tabs.len()), pal.fg_muted));
-            let waiting = self.tabs.iter().filter(|t| t.state == State::Waiting).count();
+            ui.label(t(format!("{} terminal", self.m.tabs.len()), pal.fg_muted));
+            let waiting = self.m.tabs.iter().filter(|t| t.state == State::Waiting).count();
             if waiting > 0 {
                 ui.label(t(format!("{waiting} waiting"), pal.wait));
             }
             ui.label(t(k("Ctrl+Shift+B tree · Ctrl+Shift+K search · Ctrl+Shift+J next waiting · Ctrl+Shift+T new session · Alt+1–9 switch tab"), pal.fg_dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
-                ui.label(t(format!("{} sessions", self.sessions.len()), pal.fg_muted));
-                if self.update_ready {
+                ui.label(t(format!("{} sessions", self.m.sessions.len()), pal.fg_muted));
+                if self.m.update_ready {
                     let b = egui::Button::new(t("New build · Restart".into(), pal.accent)).fill(alpha(pal.accent, 0.14)).corner_radius(9.0);
                     restart = ui
                         .add(b)
@@ -3075,22 +3092,22 @@ impl App {
     }
 
     fn icon_picker(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
-        let Some(mut pick) = self.icon_pick.take() else { return };
-        let pal = self.pal;
+        let Some(mut pick) = self.v.icon_pick.take() else { return };
+        let pal = self.m.pal;
         let mut done = false;
         let mut chosen: Option<Option<String>> = None;
         let q = cs::fold(pick.query.trim());
         // what the session's clues point to, strongest first (the first is Automatic), its own pin left out
-        let mut cands = self.icons.candidates("\u{0}none", &pick.cwd, &pick.title);
+        let mut cands = self.m.icons.candidates("\u{0}none", &pick.cwd, &pick.title);
         let auto = cands.first().cloned();
-        let pinned = self.icons.pinned(&pick.key).map(String::from);
+        let pinned = self.m.icons.pinned(&pick.key).map(String::from);
         if let Some(p) = &pinned {
             cands.retain(|c| c.icon != *p);
             cands.insert(0, crate::icons::Candidate { icon: p.clone(), why: "pinned to this session".into(), strength: 100 });
         }
         // Suggested: the clues' icons, then the rules' ones (nothing typed), else a name search over every icon
         let (for_session, more): (Vec<(String, String)>, Vec<String>) = if q.is_empty() {
-            let mut v = self.icons.rules.names();
+            let mut v = self.m.icons.rules.names();
             for extra in ["utilities-terminal", "konsole", "kate", "brave-browser", "slack", "figma", "android-sdk", "google-play", "telegram", "security-high", "preferences-system", "applications-games"] {
                 if !v.iter().any(|n| n == extra) {
                     v.push(extra.into());
@@ -3099,12 +3116,12 @@ impl App {
             v.retain(|n| !cands.iter().any(|c| c.icon == *n));
             (cands.iter().map(|c| (c.icon.clone(), c.why.clone())).collect(), v)
         } else {
-            (vec![], self.icons.all_names().iter().filter(|n| cs::fold(n).contains(&q)).take(160).cloned().collect())
+            (vec![], self.m.icons.all_names().iter().filter(|n| cs::fold(n).contains(&q)).take(160).cloned().collect())
         };
-        let mut uri_of = |n: &str| self.icons.uri(n);
+        let mut uri_of = |n: &str| self.m.icons.uri(n);
         let for_session: Vec<(String, String, String)> = for_session.into_iter().filter_map(|(n, why)| uri_of(&n).map(|u| (n, why, u))).collect();
         let more: Vec<(String, String)> = more.into_iter().filter_map(|n| uri_of(&n).map(|u| (n, u))).collect();
-        let catalog = if pick.all_tab { self.icon_catalog.get(self.icons.themes(), ctx) } else { None };
+        let catalog = if pick.all_tab { self.v.icon_catalog.get(self.m.icons.themes(), ctx) } else { None };
         let resp = egui::Modal::new(egui::Id::unique("icon-picker")).show(ctx, |ui| {
             ui.set_width(640.0);
             ui.horizontal(|ui| {
@@ -3213,24 +3230,24 @@ impl App {
             done = true;
         }
         if !done {
-            self.icon_pick = Some(pick);
+            self.v.icon_pick = Some(pick);
         }
     }
 
     /// Shows the tab's session log in place of its terminal; already showing it, nothing changes.
     fn open_log(&mut self, i: usize, ctx: &egui::Context) {
-        let Some(t) = self.tabs.get(i) else { return };
+        let Some(t) = self.m.tabs.get(i) else { return };
         let tab = t.id;
         let Some(s) = self.info(&t.session) else { return };
-        if self.log_view.as_ref().is_some_and(|v| v.sid == s.id) {
+        if self.v.log_view.as_ref().is_some_and(|v| v.sid == s.id) {
             return;
         }
         let (sid, path) = (s.id.clone(), s.path.clone());
         let reader = read_log(path.clone(), ctx.clone());
-        let demo_detail = self.demo && std::env::var_os("CSA_LOG_OPEN").is_some();
+        let demo_detail = self.m.demo && std::env::var_os("CSA_LOG_OPEN").is_some();
         self.drop_task_view();
         self.drop_log_view();
-        self.log_view = Some(LogView {
+        self.v.log_view = Some(LogView {
             tab, sid, path, log: cs::log::Log::default(), loaded: false, err: None, reader,
             to_end: true, detail: None, detail_top: false, demo_detail, esc_armed: false,
         });
@@ -3238,7 +3255,7 @@ impl App {
 
     /// Stops the log's reader and lets the log go: its tab shows the terminal again.
     fn drop_log_view(&mut self) {
-        if let Some(v) = self.log_view.take() {
+        if let Some(v) = self.v.log_view.take() {
             let _ = v.reader.stop.send(());
         }
     }
@@ -3251,27 +3268,27 @@ impl App {
 
     /// Shows one of tab `i`'s sub tasks in place of its terminal (the log goes); already showing it, nothing changes.
     fn open_task(&mut self, i: usize, tool_use: String) {
-        let Some(t) = self.tabs.get(i) else { return };
+        let Some(t) = self.m.tabs.get(i) else { return };
         let Some(path) = self.info(&t.session).map(|s| s.path.clone()) else { return };
-        if self.task_view.as_ref().is_some_and(|v| v.tab == t.id && v.tool_use == tool_use) {
+        if self.v.task_view.as_ref().is_some_and(|v| v.tab == t.id && v.tool_use == tool_use) {
             return;
         }
         let id = t.id;
         self.drop_panes();
-        let demo_detail = self.demo && std::env::var_os("CSA_TASK_OPEN").is_some();
-        self.task_view = Some(crate::subtasks::TaskView::new(id, path, tool_use, demo_detail));
+        let demo_detail = self.m.demo && std::env::var_os("CSA_TASK_OPEN").is_some();
+        self.v.task_view = Some(crate::subtasks::TaskView::new(id, path, tool_use, demo_detail));
     }
 
     fn drop_task_view(&mut self) {
-        if let Some(mut v) = self.task_view.take() {
+        if let Some(mut v) = self.v.task_view.take() {
             v.stop();
         }
     }
 
     /// Keeps the task view on its tab: another tab picked, its own gone, or its session changed (/clear) closes it.
     fn task_follow(&mut self) {
-        let Some(v) = &self.task_view else { return };
-        let here = self.sel.and_then(|i| self.tabs.get(i)).is_some_and(|t| t.id == v.tab && self.info(&t.session).is_some_and(|s| s.path == v.session));
+        let Some(v) = &self.v.task_view else { return };
+        let here = self.v.sel.and_then(|i| self.m.tabs.get(i)).is_some_and(|t| t.id == v.tab && self.info(&t.session).is_some_and(|s| s.path == v.session));
         if !here {
             self.drop_task_view();
         }
@@ -3280,28 +3297,28 @@ impl App {
     /// When the claude running tab `i`'s session started (ms): a task begun before it is no longer running. 0 while the
     /// hooks say Claude works and the scan hasn't found its claude yet; None when no claude runs the session.
     fn claude_since(&self, i: usize) -> Option<u64> {
-        if self.demo && !self.real_tasks {
+        if self.m.demo && !self.m.real_tasks {
             return Some(0);
         }
-        let t = self.tabs.get(i)?;
-        let started = self.info(&t.session).and_then(|s| self.claude_started.get(&s.path).copied());
+        let t = self.m.tabs.get(i)?;
+        let started = self.info(&t.session).and_then(|s| self.m.claude_started.get(&s.path).copied());
         started.or((matches!(t.state, State::Running | State::Background)).then_some(0))
     }
 
     /// Tab `i`'s sub tasks, and its session's transcript they were read from
     fn sub_list(&self, i: usize) -> Option<(&cs::tasks::List, &str)> {
-        let path = self.info(&self.tabs.get(i)?.session)?.path.as_str();
-        Some((self.watch.lists.get(path)?, path))
+        let path = self.info(&self.m.tabs.get(i)?.session)?.path.as_str();
+        Some((self.m.watch.lists.get(path)?, path))
     }
 
     /// Keeps the log on its tab: another tab picked (or its own gone) closes it, a /clear there moves it to the tab's
     /// new session.
     fn log_follow(&mut self, ctx: &egui::Context) {
-        let Some(v) = &self.log_view else { return };
-        let Some(i) = self.sel.filter(|&i| self.tabs.get(i).is_some_and(|t| t.id == v.tab)) else {
+        let Some(v) = &self.v.log_view else { return };
+        let Some(i) = self.v.sel.filter(|&i| self.m.tabs.get(i).is_some_and(|t| t.id == v.tab)) else {
             return self.drop_log_view();
         };
-        if self.tabs[i].session.as_deref() != Some(v.sid.as_str()) && self.info(&self.tabs[i].session).is_some() {
+        if self.m.tabs[i].session.as_deref() != Some(v.sid.as_str()) && self.info(&self.m.tabs[i].session).is_some() {
             self.open_log(i, ctx);
         }
     }
@@ -3310,13 +3327,13 @@ impl App {
     /// (`~/Pro` → `~/Projects`), a word matches recent folders and the folders in home. Tab or a click
     /// on a disk folder goes inside it, ↑↓ pick a row, Enter opens the picked row or the typed folder.
     fn new_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
-        let Some(dlg) = self.new_dlg.as_mut() else { return };
+        let Some(dlg) = self.v.new_dlg.as_mut() else { return };
         let mut close = false;
         let mut pick: Option<String> = None;
         let field = egui::Id::unique("new-session-folder");
         let resp = egui::Modal::new(egui::Id::unique("new-session")).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.label(egui::RichText::new("New Claude session").size(15.0).color(self.pal.fg_strong));
+            ui.label(egui::RichText::new("New Claude session").size(15.0).color(self.m.pal.fg_strong));
             ui.add_space(4.0);
             // keys for the list, taken before the field sees them
             let none = egui::Modifiers::NONE;
@@ -3372,13 +3389,13 @@ impl App {
             }
             ui.add_space(6.0);
             let header = if dlg.path.trim().is_empty() { "RECENT FOLDERS" } else { "FOLDERS" };
-            ui.label(egui::RichText::new(header).size(11.0).color(self.pal.header));
+            ui.label(egui::RichText::new(header).size(11.0).color(self.m.pal.header));
             let mut inside: Option<String> = None;
             // one height whatever the rows: the dialog is centered, so a list growing or shrinking as you type
             // moved the field up and down
             egui::ScrollArea::vertical().min_scrolled_height(280.0).max_height(280.0).auto_shrink([false, false]).show(ui, |ui| {
                 if dlg.shown.is_empty() {
-                    ui.label(egui::RichText::new("No folder matches. Type a path (~/…, /…), or Browse… to pick one.").color(self.pal.header));
+                    ui.label(egui::RichText::new("No folder matches. Type a path (~/…, /…), or Browse… to pick one.").color(self.m.pal.header));
                 }
                 for (i, s) in dlg.shown.iter().enumerate() {
                     let selected = dlg.sel == Some(i);
@@ -3420,7 +3437,7 @@ impl App {
                     dlg.browse = Some(pick_folder(start.to_string_lossy().into_owned(), ctx.clone()));
                 }
                 let hint = if dlg.browse.is_some() { "Picking a folder…" } else { "Tab: go inside · ↑↓: pick · Enter: open" };
-                ui.label(egui::RichText::new(hint).size(11.0).color(self.pal.header));
+                ui.label(egui::RichText::new(hint).size(11.0).color(self.m.pal.header));
             });
         });
         if let Some(rx) = &dlg.browse {
@@ -3452,7 +3469,7 @@ impl App {
             }
         }
         if close {
-            self.new_dlg = None;
+            self.v.new_dlg = None;
         }
     }
 }
@@ -3461,7 +3478,7 @@ impl App {
     /// Show the "Quit?" dialog, bringing the window back if it is minimized or behind others
     /// Tabs whose Claude is working or whose background jobs run: quitting would stop them.
     fn running(&self) -> usize {
-        if self.demo { 0 } else { self.tabs.iter().filter(|t| t.at_stake().is_some()).count() }
+        if self.m.demo { 0 } else { self.m.tabs.iter().filter(|t| t.at_stake().is_some()).count() }
     }
 
     /// The tray's Quit or Ctrl+Shift+Q: the app ends (closing the window only hides it), asking first while
@@ -3470,28 +3487,28 @@ impl App {
         if self.running() > 0 {
             self.ask_quit(ctx);
         } else {
-            self.allow_quit = true;
+            self.m.allow_quit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
     /// The window was closed to the tray (rather than quit).
     pub fn hidden(&self) -> bool {
-        self.hiding
+        self.m.hiding
     }
 
     /// Into a new window (the one before was closed to the tray): what belonged to the old one (fonts, the
     /// theme, laid-out rows) is set up again.
     pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
         let ctx = &cc.egui_ctx;
-        theme::install_fonts(ctx, self.font.as_deref());
+        theme::install_fonts(ctx, self.m.font.as_deref());
         egui_extras::install_image_loaders(ctx);
-        theme::apply(ctx, &self.pal);
+        theme::apply(ctx, &self.m.pal);
         crate::tray::set_window(Some(ctx));
-        for t in &mut self.tabs {
+        for t in &mut self.m.tabs {
             t.term.rebind(Some(ctx));
         }
-        self.hiding = false;
+        self.m.hiding = false;
         self.refocus_terminal();
     }
 
@@ -3504,7 +3521,7 @@ impl App {
         // what the window held (its GPU device, egui's caches) is free now
         crate::mem::give_back();
         crate::tray::set_window(None);
-        for t in &mut self.tabs {
+        for t in &mut self.m.tabs {
             t.term.rebind(None);
             t.term.set_shown(false);
         }
@@ -3514,12 +3531,12 @@ impl App {
             match crate::tray::wait(std::time::Duration::from_millis(500)) {
                 Some(crate::tray::Ask::Show) => return true,
                 Some(crate::tray::Ask::Quit) if self.running() == 0 => {
-                    self.allow_quit = true;
+                    self.m.allow_quit = true;
                     return false;
                 }
                 // Claude is working somewhere: ask in the window
                 Some(crate::tray::Ask::Quit) => {
-                    self.quit_ask = true;
+                    self.v.quit_ask = true;
                     return true;
                 }
                 None => self.tick(&ctx),
@@ -3528,7 +3545,7 @@ impl App {
     }
 
     fn ask_quit(&mut self, ctx: &egui::Context) {
-        self.quit_ask = true;
+        self.v.quit_ask = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
@@ -3540,7 +3557,7 @@ impl App {
             trash_tab: false,
             picked: HashSet::new(),
             by_size: false,
-            busy: cs::busy(&self.sessions),
+            busy: cs::busy(&self.m.sessions),
             trash: cs::trash::list(&cs::trash::Places::user()),
             empty_ask: false,
         }
@@ -3549,12 +3566,12 @@ impl App {
     /// Clean up: the recent sessions with their size and age, picked with a quick filter or one by one, moved to the
     /// trash at once (then Undo, as for one); the trash, to restore a session from or to empty.
     fn cleanup_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
-        let Some(mut c) = self.cleanup.take() else { return };
-        let pal = self.pal;
+        let Some(mut c) = self.v.cleanup.take() else { return };
+        let pal = self.m.pal;
         let now = chrono::Utc::now().timestamp();
         let age = |s: &Info| s.last_ts.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map_or(0, |t| now - t.timestamp());
-        let open: HashSet<&str> = self.tabs.iter().filter_map(|t| t.session.as_deref()).collect();
-        let mut list: Vec<Info> = self.sessions.iter().filter(|s| !open.contains(s.id.as_str())).cloned().collect();
+        let open: HashSet<&str> = self.m.tabs.iter().filter_map(|t| t.session.as_deref()).collect();
+        let mut list: Vec<Info> = self.m.sessions.iter().filter(|s| !open.contains(s.id.as_str())).cloned().collect();
         if c.by_size {
             list.sort_by_key(|s| std::cmp::Reverse(s.size));
         } else {
@@ -3683,43 +3700,43 @@ impl App {
         if close {
             self.refocus_terminal();
         } else {
-            self.cleanup = Some(c);
+            self.v.cleanup = Some(c);
         }
     }
 
     /// Moves sessions to the trash (cs::trash), those nothing uses (cs::busy, asked again now), and offers to undo it.
     fn trash(&mut self, list: Vec<Info>, ctx: &egui::Context) {
-        if self.demo {
+        if self.m.demo {
             self.toast("Demo: nothing deleted".into(), ctx);
             return;
         }
-        let busy = cs::busy(&self.sessions);
+        let busy = cs::busy(&self.m.sessions);
         let now = chrono::Utc::now().timestamp() as u64;
         let (mut done, mut failed) = (vec![], vec![]);
         for s in &list {
             let title = cs::title(s);
-            let why = busy.get(&s.id).copied().or(self.tabs.iter().any(|t| t.session.as_deref() == Some(&s.id)).then_some("it is open here"));
+            let why = busy.get(&s.id).copied().or(self.m.tabs.iter().any(|t| t.session.as_deref() == Some(&s.id)).then_some("it is open here"));
             match why.map(String::from).map_or_else(|| cs::trash::delete(&cs::trash::Places::user(), s, &title, now).map_err(|e| e.to_string()), Err) {
                 Ok(e) => done.push(e),
                 Err(e) => failed.push(format!("“{}”: {e}", short(&title))),
             }
         }
         let gone: HashSet<&str> = done.iter().map(|e| e.id.as_str()).collect();
-        self.sessions.retain(|s| !gone.contains(s.id.as_str()));
+        self.m.sessions.retain(|s| !gone.contains(s.id.as_str()));
         // a scan already under way read the folders before: its list would bring the rows back
-        self.scanning = None;
-        self.last_scan = -100.0;
+        self.m.scanning = None;
+        self.m.last_scan = -100.0;
         if !failed.is_empty() {
             self.toast(format!("Not deleted: {}", failed.join(" · ")), ctx);
         }
         if !done.is_empty() {
-            self.undo = Some((done, term::clock()));
+            self.v.undo = Some((done, term::clock()));
         }
     }
 
     /// Puts deleted sessions back (the Undo, the trash's Restore); the next scan lists them again.
     fn restore(&mut self, entries: Vec<cs::trash::Entry>, ctx: &egui::Context) {
-        if self.demo {
+        if self.m.demo {
             self.toast("Demo: nothing restored".into(), ctx);
             return;
         }
@@ -3730,13 +3747,13 @@ impl App {
         } else {
             self.toast(format!("Not restored: {}", failed.join(" · ")), ctx);
         }
-        self.scanning = None;
-        self.last_scan = -100.0;
+        self.m.scanning = None;
+        self.m.last_scan = -100.0;
     }
 
     /// The Clean up dialog's trash, read again after a Restore or Empty.
     fn refresh_cleanup_trash(&mut self) {
-        if let Some(c) = &mut self.cleanup {
+        if let Some(c) = &mut self.v.cleanup {
             c.trash = cs::trash::list(&cs::trash::Places::user());
         }
     }
@@ -3744,15 +3761,15 @@ impl App {
     /// A session deleted once confirmed. In an open tab: the tab closes, and tick() moves it to the trash once its
     /// claude is gone (its registry entry may go before its last write) and nothing else has it open.
     fn delete_now(&mut self, id: String, tab: Option<u64>, ctx: &egui::Context) {
-        let Some(s) = self.sessions.iter().find(|s| s.id == id).cloned() else { return };
+        let Some(s) = self.m.sessions.iter().find(|s| s.id == id).cloned() else { return };
         match tab {
             Some(t) => {
                 // its tab closed meanwhile: nothing deleted, as the confirmation said the tab closes first
-                let Some(i) = self.tabs.iter().position(|x| x.id == t) else { return };
+                let Some(i) = self.m.tabs.iter().position(|x| x.id == t) else { return };
                 let path = s.path.clone();
-                let claude = self.claudes.iter().find(|(_, p)| **p == path).and_then(|(&pid, _)| Some((pid, crate::sysmon::start_of(pid)?)));
+                let claude = self.m.claudes.iter().find(|(_, p)| **p == path).and_then(|(&pid, _)| Some((pid, crate::sysmon::start_of(pid)?)));
                 self.close(i);
-                self.close_then_delete.push((id, term::clock(), claude));
+                self.m.close_then_delete.push((id, term::clock(), claude));
             }
             None => self.trash(vec![s], ctx),
         }
@@ -3761,9 +3778,9 @@ impl App {
     /// "Quit?" and "Close this terminal?" while Claude is working: Enter confirms, Esc or Cancel keeps it running.
     /// What a confirmation decides goes into `acts`.
     fn confirm_dialogs(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
-        let pal = self.pal;
-        if self.quit_ask {
-            let busy: Vec<String> = self.tabs.iter().filter_map(|t| Some(format!("•  “{}”: {}", self.tab_title(t), t.at_stake()?))).collect();
+        let pal = self.m.pal;
+        if self.v.quit_ask {
+            let busy: Vec<String> = self.m.tabs.iter().filter_map(|t| Some(format!("•  “{}”: {}", self.tab_title(t), t.at_stake()?))).collect();
             let (body, hint) = match busy.len() {
                 0 => ("Claude has finished in every tab.".to_string(), "Nothing will be interrupted."),
                 _ => (
@@ -3773,21 +3790,21 @@ impl App {
             };
             match confirm(ctx, &pal, "quit", "Quit Claude Sessions?", &body, hint, "Quit", false) {
                 Some(true) => {
-                    self.quit_ask = false;
+                    self.v.quit_ask = false;
                     acts.push(Act::QuitNow);
                 }
                 Some(false) => {
-                    self.quit_ask = false;
+                    self.v.quit_ask = false;
                     self.refocus_terminal();
                 }
                 None => {}
             }
-        } else if let Some(id) = self.close_ask {
-            let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
-                self.close_ask = None;
+        } else if let Some(id) = self.v.close_ask {
+            let Some(i) = self.m.tabs.iter().position(|t| t.id == id) else {
+                self.v.close_ask = None;
                 return;
             };
-            let t = &self.tabs[i];
+            let t = &self.m.tabs[i];
             let body = format!("“{}”: {}.", self.tab_title(t), t.at_stake().unwrap_or_else(|| "nothing running".into()));
             let hint = if t.bg.is_empty() {
                 "Closing stops Claude mid-turn; the session can be resumed later."
@@ -3796,20 +3813,20 @@ impl App {
             };
             match confirm(ctx, &pal, "close", "Close this terminal?", &body, hint, "Close", false) {
                 Some(true) => {
-                    self.close_ask = None;
+                    self.v.close_ask = None;
                     acts.push(Act::CloseNow(id));
                     self.refocus_terminal();
                 }
                 Some(false) => {
-                    self.close_ask = None;
+                    self.v.close_ask = None;
                     self.refocus_terminal();
                 }
                 None => {}
             }
-        } else if let Some(DeleteAsk { id, tab }) = self.delete_ask.take() {
-            let tab_i = tab.and_then(|t| self.tabs.iter().position(|x| x.id == t));
+        } else if let Some(DeleteAsk { id, tab }) = self.v.delete_ask.take() {
+            let tab_i = tab.and_then(|t| self.m.tabs.iter().position(|x| x.id == t));
             // gone meanwhile (deleted, or its tab closed)
-            let Some(s) = self.sessions.iter().find(|s| s.id == id).cloned().filter(|_| tab.is_none() || tab_i.is_some()) else { return };
+            let Some(s) = self.m.sessions.iter().find(|s| s.id == id).cloned().filter(|_| tab.is_none() || tab_i.is_some()) else { return };
             let title = cs::title(&s);
             let now = chrono::Utc::now().timestamp();
             let n = s.prompts;
@@ -3832,9 +3849,9 @@ impl App {
                     self.refocus_terminal();
                 }
                 Some(false) => self.refocus_terminal(),
-                None => self.delete_ask = Some(DeleteAsk { id, tab }),
+                None => self.v.delete_ask = Some(DeleteAsk { id, tab }),
             }
-        } else if let Some(k) = self.kill_ask.take() {
+        } else if let Some(k) = self.v.kill_ask.take() {
             let name = &k.p.name;
             let title = if k.force { format!("Force kill “{name}”?") } else { format!("Kill “{name}”?") };
             let mut body = format!("pid {}", k.p.pid);
@@ -3856,25 +3873,25 @@ impl App {
                     self.refocus_terminal();
                 }
                 Some(false) => self.refocus_terminal(),
-                None => self.kill_ask = Some(k),
+                None => self.v.kill_ask = Some(k),
             }
         }
     }
 
     /// The selected tab's terminal (or a hint with no tab), and files dropped on it pasted as their paths.
     fn term_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(self.tpal.bg)).show(ui, |ui| {
-            let font = theme::mono(self.term_font);
-            let bold = theme::mono_bold(self.term_font);
-            match self.sel {
-                Some(s) if s < self.tabs.len() => {
-                    let tpal = &self.tpal;
-                    let rect = self.tabs[s].term.ui(ui, &font, &bold, tpal, self.term_thicken).rect;
-                    if !self.tabs[s].loaded {
-                        if self.tabs[s].term.has_text() {
-                            self.tabs[s].loaded = true;
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(self.m.tpal.bg)).show(ui, |ui| {
+            let font = theme::mono(self.m.term_font);
+            let bold = theme::mono_bold(self.m.term_font);
+            match self.v.sel {
+                Some(s) if s < self.m.tabs.len() => {
+                    let tpal = &self.m.tpal;
+                    let rect = self.m.tabs[s].term.ui(ui, &font, &bold, tpal, self.m.term_thicken).rect;
+                    if !self.m.tabs[s].loaded {
+                        if self.m.tabs[s].term.has_text() {
+                            self.m.tabs[s].loaded = true;
                         } else {
-                            self.loading(ui, rect, &self.tabs[s], &font);
+                            self.loading(ui, rect, &self.m.tabs[s], &font);
                         }
                     }
                 }
@@ -3893,10 +3910,10 @@ impl App {
             }
             let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().to_string()).collect());
             if !dropped.is_empty() {
-                if let Some(s) = self.sel {
+                if let Some(s) = self.v.sel {
                     let quoted: Vec<String> = dropped.iter().map(|p| format!("'{}'", p.replace('\'', "'\\''"))).collect();
-                    self.tabs[s].term.paste(&(quoted.join(" ") + " "));
-                    self.tabs[s].term.focus_next = true;
+                    self.m.tabs[s].term.paste(&(quoted.join(" ") + " "));
+                    self.m.tabs[s].term.focus_next = true;
                 }
             }
         });
@@ -3904,27 +3921,27 @@ impl App {
 
     /// A dialog of the app's is open (it takes Esc).
     fn dialog_open(&self) -> bool {
-        self.new_dlg.is_some()
-            || self.icon_pick.is_some()
-            || self.close_ask.is_some()
-            || self.delete_ask.is_some()
-            || self.cleanup.is_some()
-            || self.kill_ask.is_some()
-            || self.quit_ask
+        self.v.new_dlg.is_some()
+            || self.v.icon_pick.is_some()
+            || self.v.close_ask.is_some()
+            || self.v.delete_ask.is_some()
+            || self.v.cleanup.is_some()
+            || self.v.kill_ask.is_some()
+            || self.v.quit_ask
     }
 
     /// The log is shown in place of tab `i`'s terminal (log_follow keeps it on the selected tab).
     fn log_covers(&self, i: usize) -> bool {
-        self.log_view.as_ref().is_some_and(|v| self.tabs.get(i).is_some_and(|t| t.id == v.tab))
+        self.v.log_view.as_ref().is_some_and(|v| self.m.tabs.get(i).is_some_and(|t| t.id == v.tab))
     }
 
     /// The log or a task is shown in place of tab `i`'s terminal.
     fn covered(&self, i: usize) -> bool {
-        self.log_covers(i) || self.task_view.as_ref().is_some_and(|v| self.tabs.get(i).is_some_and(|t| t.id == v.tab))
+        self.log_covers(i) || self.v.task_view.as_ref().is_some_and(|v| self.m.tabs.get(i).is_some_and(|t| t.id == v.tab))
     }
 
     fn refocus_terminal(&mut self) {
-        if let Some(t) = self.sel.and_then(|s| self.tabs.get_mut(s)) {
+        if let Some(t) = self.v.sel.and_then(|s| self.m.tabs.get_mut(s)) {
             t.term.focus_next = true;
         }
     }
@@ -3933,7 +3950,7 @@ impl App {
 impl eframe::App for App {
     /// egui's memory (the tree's width) is saved with the window; demo and test runs keep the user's untouched
     fn persist_egui_memory(&self) -> bool {
-        !self.demo
+        !self.m.demo
     }
 
     /// Wayland (KWin's text-input-v3): egui-winit sets the IME cursor area again on every frame that had any input
@@ -3941,7 +3958,7 @@ impl eframe::App for App {
     /// loop (~15 % of a core with nothing on screen changing). An empty preedit means nothing while no tab is
     /// composing, so it's dropped before egui sees it; one that ends a composition still goes through.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        drop_idle_preedits(&mut raw_input.events, self.tabs.iter().any(|t| t.term.composing()));
+        drop_idle_preedits(&mut raw_input.events, self.m.tabs.iter().any(|t| t.term.composing()));
     }
 
     /// Runs before every ui() and also while the window is hidden (covered, minimized, another Space on macOS),
@@ -3984,28 +4001,28 @@ impl App {
     /// tray. With the window closed to the tray `ctx` is a stand-in and the window-only work (rescans, the
     /// machine monitor) waits.
     fn tick(&mut self, ctx: &egui::Context) {
-        let now = self.clock.elapsed().as_secs_f64();
-        if now - self.gave_back >= 60.0 {
-            self.gave_back = now;
+        let now = self.m.clock.elapsed().as_secs_f64();
+        if now - self.m.gave_back >= 60.0 {
+            self.m.gave_back = now;
             crate::mem::give_back();
         }
-        if let Some(rx) = &self.scanning {
+        if let Some(rx) = &self.m.scanning {
             match rx.try_recv() {
                 Ok(scan) => {
-                    self.scanning = None;
+                    self.m.scanning = None;
                     self.apply_scan(scan);
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scanning = None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.m.scanning = None,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         // one at a time; a rescan asked for meanwhile (last_scan reset) starts when this one is in
-        if !self.hiding && self.scanning.is_none() && now - self.last_scan > 3.0 {
-            self.last_scan = now;
+        if !self.m.hiding && self.m.scanning.is_none() && now - self.m.last_scan > 3.0 {
+            self.m.last_scan = now;
             self.rescan_in_background(ctx);
-            self.update_ready = self.keeper.is_some() && crate::ptyd::exe_changed();
+            self.m.update_ready = self.m.keeper.is_some() && crate::ptyd::exe_changed();
             // testing aid: CSA_RESTART_FILE=path restarts (sessions kept) once that file appears
-            if let Some(f) = std::env::var_os("CSA_RESTART_FILE").filter(|_| self.keeper.is_some()) {
+            if let Some(f) = std::env::var_os("CSA_RESTART_FILE").filter(|_| self.m.keeper.is_some()) {
                 if std::fs::remove_file(&f).is_ok() {
                     self.restart(ctx);
                 }
@@ -4014,9 +4031,9 @@ impl App {
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         // every tab's terminal events (a background tab's exit or the replies its shell waits for), and only
         // the tab on screen draws frames for its output
-        let window_shown = !self.hiding && ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
+        let window_shown = !self.m.hiding && ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
         // the tray's "Show" (the window is there: to the front) and "Quit"
-        while let Some(a) = if self.hiding { None } else { crate::tray::take() } {
+        while let Some(a) = if self.m.hiding { None } else { crate::tray::take() } {
             match a {
                 crate::tray::Ask::Show => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -4026,43 +4043,43 @@ impl App {
                 crate::tray::Ask::Quit => self.quit_for_real(ctx),
             }
         }
-        self.mon.want(window_shown && !self.ui.tree_hidden);
-        self.mon.want_procs(window_shown && !self.ui.tree_hidden && !self.ui.machine_folded && self.procs.is_some());
+        self.m.mon.want(window_shown && !self.v.ui.tree_hidden);
+        self.m.mon.want_procs(window_shown && !self.v.ui.tree_hidden && !self.v.ui.machine_folded && self.v.procs.is_some());
         // a process asked to quit: say when it has, or offer to force it after 3 s
-        if !self.stopping.is_empty() {
-            if now - self.stop_check >= 0.25 {
-                self.stop_check = now;
-                for (p, at) in std::mem::take(&mut self.stopping) {
+        if !self.m.stopping.is_empty() {
+            if now - self.m.stop_check >= 0.25 {
+                self.m.stop_check = now;
+                for (p, at) in std::mem::take(&mut self.m.stopping) {
                     if !crate::sysmon::alive(p.pid, p.start) {
                         self.toast(format!("“{}” has quit", p.name), ctx);
-                    } else if now - at >= 3.0 && self.kill_ask.is_none() {
-                        self.kill_ask = Some(KillAsk { p, force: true });
+                    } else if now - at >= 3.0 && self.v.kill_ask.is_none() {
+                        self.v.kill_ask = Some(KillAsk { p, force: true });
                     } else {
-                        self.stopping.push((p, at));
+                        self.m.stopping.push((p, at));
                     }
                 }
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         // sessions deleted more than a week ago go for good: at start and every hour (the app runs for weeks in the tray)
-        if !self.demo && now - self.purged >= 3600.0 {
-            self.purged = now;
+        if !self.m.demo && now - self.m.purged >= 3600.0 {
+            self.m.purged = now;
             std::thread::spawn(|| cs::trash::purge(&cs::trash::Places::user(), chrono::Utc::now().timestamp() as u64));
         }
         // tabs closed to delete their session: once their claude has quit (cs::busy), to the trash; 10 s at most
-        if !self.close_then_delete.is_empty() && now - self.close_check >= 0.5 {
-            self.close_check = now;
-            let busy = cs::busy(&self.sessions);
+        if !self.m.close_then_delete.is_empty() && now - self.m.close_check >= 0.5 {
+            self.m.close_check = now;
+            let busy = cs::busy(&self.m.sessions);
             let (mut ready, mut stuck) = (vec![], vec![]);
-            for (id, at, claude) in std::mem::take(&mut self.close_then_delete) {
-                let Some(s) = self.sessions.iter().find(|s| s.id == id) else { continue };
+            for (id, at, claude) in std::mem::take(&mut self.m.close_then_delete) {
+                let Some(s) = self.m.sessions.iter().find(|s| s.id == id) else { continue };
                 let quit = claude.is_none_or(|(pid, start)| !crate::sysmon::alive(pid, start));
                 match busy.get(&id).copied() {
                     None if quit => ready.push(s.clone()),
                     why if term::clock() - at > 10.0 => {
                         stuck.push(format!("“{}” wasn't deleted: {}", short(&cs::title(s)), why.unwrap_or("its claude hasn't quit")))
                     }
-                    _ => self.close_then_delete.push((id, at, claude)),
+                    _ => self.m.close_then_delete.push((id, at, claude)),
                 }
             }
             if !ready.is_empty() {
@@ -4073,15 +4090,15 @@ impl App {
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
-        let covered_tab = self.log_view.as_ref().map(|v| v.tab).or(self.task_view.as_ref().map(|v| v.tab));
-        for (i, t) in self.tabs.iter_mut().enumerate() {
-            t.term.drain_events(ctx, &self.tpal);
-            t.term.set_shown(window_shown && self.sel == Some(i) && covered_tab != Some(t.id));
+        let covered_tab = self.v.log_view.as_ref().map(|v| v.tab).or(self.v.task_view.as_ref().map(|v| v.tab));
+        for (i, t) in self.m.tabs.iter_mut().enumerate() {
+            t.term.drain_events(ctx, &self.m.tpal);
+            t.term.set_shown(window_shown && self.v.sel == Some(i) && covered_tab != Some(t.id));
         }
         // the open tabs' sub tasks: read while the tree shows them (or a task is shown)
-        self.watch.poll();
+        self.m.watch.poll();
         // screenshots: the Nth task listed under the selected tab (else the Nth newest), once its list is in
-        if let (Some(n), Some(i)) = (self.demo_task, self.sel) {
+        if let (Some(n), Some(i)) = (self.m.demo_task, self.v.sel) {
             let claude = self.claude_since(i);
             let pick = self.sub_list(i).map(|(l, _)| {
                 let shown = l.shown(claude).0;
@@ -4089,20 +4106,20 @@ impl App {
                 k.map(|k| l.tasks[k].tool_use.clone())
             });
             if let Some(pick) = pick {
-                self.demo_task = None;
+                self.m.demo_task = None;
                 if let Some(tool_use) = pick {
                     self.open_task(i, tool_use);
                 }
             }
         }
-        let paths: Vec<String> = self.tabs.iter().filter_map(|t| self.info(&t.session).map(|s| s.path.clone())).collect();
-        self.watch.want(paths, window_shown && (!self.ui.tree_hidden || self.task_view.is_some()));
+        let paths: Vec<String> = self.m.tabs.iter().filter_map(|t| self.info(&t.session).map(|s| s.path.clone())).collect();
+        self.m.watch.want(paths, window_shown && (!self.v.ui.tree_hidden || self.v.task_view.is_some()));
         self.hook_events(ctx);
         // a click on a tab's notification: that tab, in front
         for id in crate::notify::take_clicked() {
-            if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
-                self.sel = Some(i);
-                self.tabs[i].attention = false;
+            if let Some(i) = self.m.tabs.iter().position(|t| t.id == id) {
+                self.v.sel = Some(i);
+                self.m.tabs[i].attention = false;
                 self.drop_panes();
                 self.refocus_terminal();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -4111,18 +4128,18 @@ impl App {
         }
         self.close_untrusted(ctx);
         // tabs whose shell exited (`exit`, or the terminal died) go away
-        let before = self.tabs.len();
-        for i in (0..self.tabs.len()).filter(|&i| self.tabs[i].term.exited) {
+        let before = self.m.tabs.len();
+        for i in (0..self.m.tabs.len()).filter(|&i| self.m.tabs[i].term.exited) {
             self.hang_up(i);
         }
-        self.tabs.retain(|t| !t.term.exited);
-        if self.tabs.len() != before {
-            self.sel = if self.tabs.is_empty() { None } else { Some(self.sel.unwrap_or(0).min(self.tabs.len() - 1)) };
+        self.m.tabs.retain(|t| !t.term.exited);
+        if self.m.tabs.len() != before {
+            self.v.sel = if self.m.tabs.is_empty() { None } else { Some(self.v.sel.unwrap_or(0).min(self.m.tabs.len() - 1)) };
             self.save_tabs();
         }
-        let badge = if self.demo { 0 } else { self.tabs.iter().filter(|t| t.attention).count() };
-        if badge != self.badge {
-            self.badge = badge;
+        let badge = if self.m.demo { 0 } else { self.m.tabs.iter().filter(|t| t.attention).count() };
+        if badge != self.m.badge {
+            self.m.badge = badge;
             crate::notify::set_badge(badge);
             crate::tray::set_waiting(badge);
         }
@@ -4137,10 +4154,10 @@ impl App {
                 self.ask_quit(ctx);
             }
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {
-            if !self.demo && crate::tray::can_hide() {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.m.allow_quit {
+            if !self.m.demo && crate::tray::can_hide() {
                 // the window goes, the app stays in the tray (main.rs)
-                self.hiding = true;
+                self.m.hiding = true;
             } else if running > 0 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.ask_quit(ctx);
@@ -4151,22 +4168,22 @@ impl App {
     fn draw(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = term::clock();
-        if now - self.last_icon_check > 2.0 {
-            self.last_icon_check = now;
-            match self.icons.reload_if_changed() {
+        if now - self.m.last_icon_check > 2.0 {
+            self.m.last_icon_check = now;
+            match self.m.icons.reload_if_changed() {
                 Some(Ok(())) => self.toast("Reloaded the icon rules (icons.toml)".into(), &ctx),
                 Some(Err(e)) => self.toast(e, &ctx),
                 None => {}
             }
         }
-        if let Some(s) = self.sel.filter(|&s| !self.covered(s)) {
+        if let Some(s) = self.v.sel.filter(|&s| !self.covered(s)) {
             if ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
-                self.tabs[s].attention = false;
+                self.m.tabs[s].attention = false;
             }
         }
         let mut acts = vec![];
         self.shortcuts(&ctx, &mut acts);
-        let pal = self.pal;
+        let pal = self.m.pal;
 
         egui::Panel::bottom("status")
             .exact_size(26.0)
@@ -4177,7 +4194,7 @@ impl App {
                     acts.push(Act::Restart);
                 }
             });
-        if self.ui.tree_hidden {
+        if self.v.ui.tree_hidden {
             egui::Panel::left("rail")
                 .exact_size(if MAC { 72.0 } else { 56.0 })
                 .resizable(false)
@@ -4194,19 +4211,19 @@ impl App {
         self.log_follow(&ctx);
         self.task_follow();
         // log_follow keeps the log on the selected tab
-        let log_tab = self.sel.filter(|_| self.log_view.is_some()).map(|s| (self.tab_title(&self.tabs[s]), self.tabs[s].state));
+        let log_tab = self.v.sel.filter(|_| self.v.log_view.is_some()).map(|s| (self.tab_title(&self.m.tabs[s]), self.m.tabs[s].state));
         // task_follow keeps the task view on the selected tab
-        let task_tab = self.sel.filter(|_| self.task_view.is_some()).map(|s| {
-            let found = self.task_view.as_ref().and_then(|v| {
+        let task_tab = self.v.sel.filter(|_| self.v.task_view.is_some()).map(|s| {
+            let found = self.v.task_view.as_ref().and_then(|v| {
                 let (l, _) = self.sub_list(s)?;
                 let k = l.find(&v.tool_use)?;
                 Some((l.tasks[k].clone(), l.now(k, self.claude_since(s))))
             });
-            (self.tab_title(&self.tabs[s]), found)
+            (self.tab_title(&self.m.tabs[s]), found)
         });
-        if let (Some(v), Some((title, found))) = (self.task_view.as_mut(), task_tab) {
+        if let (Some(v), Some((title, found))) = (self.v.task_view.as_mut(), task_tab) {
             let mut close = false;
-            let esc_free = self.esc_free;
+            let esc_free = self.v.esc_free;
             let (task, status) = match &found {
                 Some((t, st)) => (Some(t), *st),
                 None => (None, Status::Lost),
@@ -4219,9 +4236,9 @@ impl App {
                     self.refocus_terminal();
                 }
             }
-        } else if let (Some(v), Some((title, state))) = (self.log_view.as_mut(), log_tab) {
+        } else if let (Some(v), Some((title, state))) = (self.v.log_view.as_mut(), log_tab) {
             let mut close = false;
-            let esc_free = self.esc_free;
+            let esc_free = self.v.esc_free;
             egui::CentralPanel::default().frame(log_frame(&pal)).show(ui, |ui| close = log_list(ui, v, &title, Some(state), &pal, esc_free));
             log_detail(&ctx, v, &title, &pal);
             if close {
@@ -4239,8 +4256,8 @@ impl App {
         self.cleanup_dialog(&ctx, &mut acts);
         self.confirm_dialogs(&ctx, &mut acts);
         // the Undo of the last delete, with the toast above it when both show
-        let undo_shown = self.undo.as_ref().is_some_and(|(_, t)| now - t < UNDO_SECS);
-        if let Some((entries, _)) = self.undo.as_ref().filter(|_| undo_shown) {
+        let undo_shown = self.v.undo.as_ref().is_some_and(|(_, t)| now - t < UNDO_SECS);
+        if let Some((entries, _)) = self.v.undo.as_ref().filter(|_| undo_shown) {
             let what = match entries.as_slice() {
                 [e] => format!("Deleted “{}”", short(&e.title)),
                 es => format!("Deleted {} sessions", es.len()),
@@ -4258,9 +4275,9 @@ impl App {
             });
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
         } else {
-            self.undo = None;
+            self.v.undo = None;
         }
-        if let Some((msg, t)) = &self.toast {
+        if let Some((msg, t)) = &self.v.toast {
             if now - t < 4.0 {
                 let y = if undo_shown { -96.0 } else { -40.0 };
                 egui::Area::new(egui::Id::unique("toast")).anchor(Align2::CENTER_BOTTOM, vec2(0.0, y)).show(&ctx, |ui| {
@@ -4270,13 +4287,13 @@ impl App {
                 });
                 ctx.request_repaint_after(std::time::Duration::from_millis(300));
             } else {
-                self.toast = None;
+                self.v.toast = None;
             }
         }
         self.apply(&ctx, acts);
         // what held Esc as this frame ended (a focused field, an open menu, a dialog): the next Esc is theirs, not
         // the log's. egui lets a field or a menu go on Esc before anything is drawn, so the next frame can't tell.
-        self.esc_free = ctx.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(&ctx) && !self.dialog_open();
+        self.v.esc_free = ctx.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(&ctx) && !self.dialog_open();
 
         if let Some(shot) = &mut self.shot {
             shot.frame += 1;
@@ -4374,7 +4391,7 @@ mod rule_tests {
             ("self.quit_for_real(", "push Act::Quit"),
             ("allow_quit = true", "push Act::QuitNow"),
             ("close_then_delete.push(", "push Act::DeleteNow"),
-            ("self.icons.pin(", "push Act::Pin"),
+            ("icons.pin(", "push Act::Pin"),
             ("sysmon::stop(", "push Act::Kill"),
             ("cs::trash::delete(", "push Act::Trash"),
             ("cs::trash::remove(", "push Act::EmptyTrash"),
