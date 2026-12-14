@@ -1595,6 +1595,12 @@ impl Terminal {
         self.term.lock().mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// How far up the scrollback the screen is (0: at the bottom).
+    #[cfg(test)]
+    pub fn display_offset(&self) -> usize {
+        self.term.lock().grid().display_offset()
+    }
+
     pub fn scroll(&mut self, s: Scroll) {
         self.term.lock().scroll_display(s);
     }

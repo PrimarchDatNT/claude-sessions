@@ -524,6 +524,56 @@ pub struct App {
     shot: Option<Shot>,
 }
 
+/// What the app reads, writes and starts outside itself: the user's own (`Outside::user`), or a test's
+/// (`Outside::test`: a folder of its own, and the programs it would start listed instead).
+struct Outside {
+    /// the sessions (~/.claude) and their trash
+    places: cs::trash::Places,
+    /// where the open tabs are kept for the next start (None: not kept, as in demo runs)
+    tabs_file: Option<PathBuf>,
+    /// pins and the first rules written to the user's files (not in demo runs and tests)
+    write_icons: bool,
+    /// None: the programs run (a tab's shell, the file manager, the editor). Some: they're listed here instead, and
+    /// a tab runs `cat`
+    started: Option<Vec<String>>,
+}
+
+impl Outside {
+    fn user(demo: bool) -> Outside {
+        Outside { places: cs::trash::Places::user(), tabs_file: (!demo).then(state_file), write_icons: !demo, started: None }
+    }
+
+    /// A test's: its sessions and trash in `places`, nothing kept, programs listed instead of started.
+    #[cfg(test)]
+    fn test(places: cs::trash::Places) -> Outside {
+        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]) }
+    }
+
+    /// Opens what the person asked for (a folder, icons.toml) in its program.
+    fn launch(&mut self, cmd: std::process::Command) {
+        match &mut self.started {
+            None => {
+                term::launch(cmd);
+            }
+            Some(list) => {
+                let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+                list.push(format!("{} {}", cmd.get_program().to_string_lossy(), args.join(" ")));
+            }
+        }
+    }
+
+    /// The program a new tab runs, given the claude command (`cmd`): the user's shell running it (shell_for).
+    fn tab_program(&mut self, cmd: &str) -> (String, Vec<String>) {
+        match &mut self.started {
+            None => shell_for(cmd),
+            Some(list) => {
+                list.push(format!("tab: {cmd}"));
+                ("/bin/cat".into(), vec![])
+            }
+        }
+    }
+}
+
 /// A part of the model that changes through a shared reference (a channel's receiver takes a message with `&self`,
 /// the PTY keeper starts and closes sessions with `&self`): only `&mut` reaches it, so drawing, which holds the
 /// model shared, can't take a scan or close a session (CLAUDE.md).
@@ -563,6 +613,8 @@ struct Model {
     next_id: u64,
     /// the PTY keeper the tabs run in, so they outlive the app (None in demo and test runs, or without one)
     keeper: Owned<Option<&'static crate::ptyd::Client>>,
+    /// where it reads, writes and starts things: the user's, or a test's
+    out: Outside,
     /// a new build replaced the binary: the status bar offers to restart into it, sessions kept
     update_ready: bool,
     /// the window was closed to the tray: the app goes on without it (`wait_hidden`)
@@ -641,8 +693,10 @@ struct View {
     esc_free: bool,
     /// the selected tab's terminal is to take the keyboard back (a dialog closed): App::draw passes it on
     refocus: bool,
-    /// a demo or screenshot run: the folds aren't saved
+    /// a demo or screenshot run (a log or a task opens with its detail when asked to)
     demo: bool,
+    /// where the folds are kept (None: not kept, as in demo runs and tests)
+    ui_file: Option<PathBuf>,
     /// the top processes listed under MACHINE (clicking CPU or RAM), sorted by that
     procs: Option<Sort>,
     /// the processes on screen and their sort: kept while the pointer is over the list (or its menu is open), so
@@ -656,6 +710,59 @@ struct View {
 }
 
 impl Model {
+    /// What the app knows when it starts: nothing read yet (App::new starts the first scan). `konsole`: the user's
+    /// terminal look; `out`: where it reads, writes and starts things (the user's, or a test's).
+    fn new(ctx: &egui::Context, konsole: Option<&term::KonsoleLook>, out: Outside, demo: bool, real_tasks: bool) -> Model {
+        let pal = Palette::default();
+        let write_icons = out.write_icons;
+        Model {
+        pal,
+        tpal: {
+            let mut t = match konsole {
+                Some(k) => term::Palette { selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..k.palette.clone() },
+                None => term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
+            };
+            term::apply_own_colors(&mut t);
+            t
+        },
+        sessions: vec![],
+        elsewhere: HashMap::new(),
+        last_scan: -100.0,
+        scanning: Owned(None),
+        badge: 0,
+        tabs: vec![],
+        next_id: 1,
+        keeper: Owned(None),
+        out,
+        update_ready: false,
+        hiding: false,
+        gave_back: 0.0,
+        font: konsole.and_then(|k| k.font.clone()),
+        tail: Tail::new(),
+        backlog_only: None,
+        kinds: Default::default(),
+        allow_quit: false,
+        close_then_delete: vec![],
+        close_check: 0.0,
+        purged: -3600.0,
+        demo,
+        claude: default_claude(),
+        term_font: konsole.and_then(|k| k.font_px).unwrap_or(13.5),
+        term_thicken: konsole.is_some_and(|k| k.thicken),
+        icons: crate::icons::Icons::new(write_icons),
+        watch: crate::subtasks::Watch::new(ctx, !demo || real_tasks),
+        claude_started: HashMap::new(),
+        real_tasks,
+        demo_task: None,
+        last_icon_check: 0.0,
+        last_launch_check: 0.0,
+        clock: std::time::Instant::now(),
+        mon: crate::sysmon::Monitor::start(),
+        stopping: vec![],
+        stop_check: 0.0,
+        claudes: HashMap::new(),
+        }
+    }
     fn info(&self, session: &Option<String>) -> Option<&Info> {
         let id = session.as_deref()?;
         self.sessions.iter().find(|s| s.id == id)
@@ -747,6 +854,39 @@ impl Model {
 }
 
 impl View {
+    /// Nothing open yet; the folds as last kept (`ui`), kept in `ui_file` from now on (None: not kept).
+    fn new(ui: UiPrefs, ui_file: Option<PathBuf>, demo: bool) -> View {
+        View {
+        sel: None,
+        search: String::new(),
+        focus_search: false,
+        new_dlg: None,
+        confirm: None,
+        quit_ask: false,
+        close_ask: None,
+        delete_ask: None,
+        cleanup: None,
+        undo: None,
+        toast: None,
+        icon_pick: None,
+        icon_catalog: Default::default(),
+        log_view: None,
+        task_view: None,
+        sub_open: HashMap::new(),
+        sub_more: HashMap::new(),
+        esc_free: true,
+        refocus: false,
+        demo,
+        procs: None,
+        proc_view: vec![],
+        proc_view_sort: None,
+        proc_rect: Rect::NOTHING,
+        proc_held: false,
+        kill_ask: None,
+        ui,
+        ui_file,
+        }
+    }
     fn toast(&mut self, msg: String, _ctx: &egui::Context) {
         self.toast = Some((msg, term::clock()));
     }
@@ -761,10 +901,7 @@ impl View {
     }
 
     fn save_ui(&self) {
-        if self.demo {
-            return;
-        }
-        let path = ui_file();
+        let Some(path) = &self.ui_file else { return };
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         let _ = std::fs::write(path, serde_json::to_vec(&self.ui).unwrap_or_default());
     }
@@ -2573,86 +2710,13 @@ impl App {
         }
         theme::install_fonts(&cc.egui_ctx, konsole.as_ref().and_then(|k| k.font.as_deref()));
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        let pal = Palette::default();
-        theme::apply(&cc.egui_ctx, &pal);
+        theme::apply(&cc.egui_ctx, &Palette::default());
         let demo = shot.is_some() || std::env::var_os("CSA_DEMO").is_some();
-        let claude = default_claude();
+        let real_tasks = std::env::var("CSA_TASKS").as_deref() == Ok("real");
+        let ui = std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut app = Self {
-            m: Model {
-                pal,
-                tpal: {
-                    let mut t = match &konsole {
-                        Some(k) => term::Palette { selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..k.palette.clone() },
-                        None => term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
-                    };
-                    term::apply_own_colors(&mut t);
-                    t
-                },
-                sessions: vec![],
-                elsewhere: HashMap::new(),
-                last_scan: -100.0,
-                scanning: Owned(None),
-                badge: 0,
-                tabs: vec![],
-                next_id: 1,
-                keeper: Owned(None),
-                update_ready: false,
-                hiding: false,
-                gave_back: 0.0,
-                font: konsole.as_ref().and_then(|k| k.font.clone()),
-                tail: Tail::new(),
-                backlog_only: None,
-                kinds: Default::default(),
-                allow_quit: false,
-                close_then_delete: vec![],
-                close_check: 0.0,
-                purged: -3600.0,
-                demo,
-                claude,
-                term_font: konsole.as_ref().and_then(|k| k.font_px).unwrap_or(13.5),
-                term_thicken: konsole.as_ref().is_some_and(|k| k.thicken),
-                icons: crate::icons::Icons::new(!demo),
-                watch: crate::subtasks::Watch::new(&cc.egui_ctx, !demo || std::env::var("CSA_TASKS").as_deref() == Ok("real")),
-                claude_started: HashMap::new(),
-                real_tasks: std::env::var("CSA_TASKS").as_deref() == Ok("real"),
-                demo_task: None,
-                last_icon_check: 0.0,
-                last_launch_check: 0.0,
-                clock: std::time::Instant::now(),
-                mon: crate::sysmon::Monitor::start(),
-                stopping: vec![],
-                stop_check: 0.0,
-                claudes: HashMap::new(),
-            },
-            v: View {
-                sel: None,
-                search: String::new(),
-                focus_search: false,
-                new_dlg: None,
-                confirm: None,
-                quit_ask: false,
-                close_ask: None,
-                delete_ask: None,
-                cleanup: None,
-                undo: None,
-                toast: None,
-                icon_pick: None,
-                icon_catalog: Default::default(),
-                log_view: None,
-                task_view: None,
-                sub_open: HashMap::new(),
-                sub_more: HashMap::new(),
-                esc_free: true,
-                refocus: false,
-                demo,
-                procs: None,
-                proc_view: vec![],
-                proc_view_sort: None,
-                proc_rect: Rect::NOTHING,
-                proc_held: false,
-                kill_ask: None,
-                ui: std::fs::read(ui_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
-            },
+            m: Model::new(&cc.egui_ctx, konsole.as_ref(), Outside::user(demo), demo, real_tasks),
+            v: View::new(ui, (!demo).then(ui_file), demo),
             shot: shot.map(|path| Shot { path, frame: 0, requested: false }),
         };
         app.rescan();
@@ -2845,11 +2909,8 @@ impl App {
     }
 
     fn save_tabs(&self) {
-        if self.m.demo {
-            return;
-        }
+        let Some(path) = &self.m.out.tabs_file else { return };
         let saved: Vec<Saved> = self.m.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid, seen: t.claude_seen }).collect();
-        let path = state_file();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         if let Ok(b) = serde_json::to_vec_pretty(&saved) {
             let _ = std::fs::write(path, b);
@@ -2882,7 +2943,7 @@ impl App {
                 env.insert("PATH".into(), format!("{local_bin}:{path}"));
             }
         }
-        let (shell, args) = shell_for(&cmd);
+        let (shell, args) = self.m.out.tab_program(&cmd);
         // in the keeper, so the session outlives the app; inside the app when there's none (or it failed)
         let spawned = match self.m.keeper.get().map(|k| Terminal::spawn_kept(k, id, ctx, &shell, &args, &cwd, env.clone())) {
             Some(Ok((term, sid))) => Ok((term, Some(sid))),
@@ -3148,13 +3209,13 @@ impl App {
                     let fm = if MAC { "open" } else { ["tre-filemanager", "file-manager"].into_iter().find(|f| in_path(f)).unwrap_or("xdg-open") };
                     let mut cmd = std::process::Command::new(fm);
                     cmd.arg(&d);
-                    term::launch(cmd);
+                    self.m.out.launch(cmd);
                 }
                 Act::PickIcon(key, title, cwd) => self.v.icon_pick = Some(IconPick::new(key, title, cwd, String::new())),
                 Act::Unpin(key) => self.m.icons.pin(&key, "", None),
                 Act::Delete(id) => {
                     // in use (a claude outside the app, a background job): say so instead of asking
-                    let busy = cs::busy(&self.m.sessions);
+                    let busy = cs::busy(&self.m.out.places.claude, &self.m.sessions);
                     match self.m.sessions.iter().find(|s| s.id == id).map(|s| (cs::title(s), busy.get(&s.id))) {
                         Some((title, Some(why))) => self.v.toast(format!("“{title}” can't be deleted now: {why}"), ctx),
                         Some(_) => self.v.delete_ask = Some(DeleteAsk { id, tab: None }),
@@ -3166,7 +3227,7 @@ impl App {
                     if let Some((tab, Some(id))) = tab.filter(|(_, id)| self.m.info(id).is_some()) {
                         // closing this tab wouldn't free it (a background job, another tab): say so before closing anything.
                         // A claude outside the app shows here as this tab's own; that case waits, then says (tick).
-                        let job = cs::busy(&self.m.sessions).get(&id) == Some(&cs::JOB);
+                        let job = cs::busy(&self.m.out.places.claude, &self.m.sessions).get(&id) == Some(&cs::JOB);
                         let other_tab = self.m.tabs.iter().filter(|t| t.session.as_deref() == Some(&id)).count() > 1;
                         if job || other_tab {
                             let title = self.m.info(&Some(id.clone())).map(cs::title).unwrap_or_default();
@@ -3217,7 +3278,7 @@ impl App {
                         cmd.arg("-t");
                     }
                     cmd.arg(crate::icons::Icons::config_path());
-                    term::launch(cmd);
+                    self.m.out.launch(cmd);
                 }
                 Act::Trash(ids) => {
                     let list = self.m.sessions.iter().filter(|s| ids.contains(&s.id)).cloned().collect();
@@ -3936,8 +3997,8 @@ impl App {
             trash_tab: false,
             picked: HashSet::new(),
             by_size: false,
-            busy: cs::busy(&self.m.sessions),
-            trash: cs::trash::list(&cs::trash::Places::user()),
+            busy: cs::busy(&self.m.out.places.claude, &self.m.sessions),
+            trash: cs::trash::list(&self.m.out.places),
             empty_ask: false,
         }
     }
@@ -3948,13 +4009,13 @@ impl App {
             self.v.toast("Demo: nothing deleted".into(), ctx);
             return;
         }
-        let busy = cs::busy(&self.m.sessions);
+        let busy = cs::busy(&self.m.out.places.claude, &self.m.sessions);
         let now = chrono::Utc::now().timestamp() as u64;
         let (mut done, mut failed) = (vec![], vec![]);
         for s in &list {
             let title = cs::title(s);
             let why = busy.get(&s.id).copied().or(self.m.tabs.iter().any(|t| t.session.as_deref() == Some(&s.id)).then_some("it is open here"));
-            match why.map(String::from).map_or_else(|| cs::trash::delete(&cs::trash::Places::user(), s, &title, now).map_err(|e| e.to_string()), Err) {
+            match why.map(String::from).map_or_else(|| cs::trash::delete(&self.m.out.places, s, &title, now).map_err(|e| e.to_string()), Err) {
                 Ok(e) => done.push(e),
                 Err(e) => failed.push(format!("“{}”: {e}", short(&title))),
             }
@@ -3992,7 +4053,7 @@ impl App {
     /// The Clean up dialog's trash, read again after a Restore or Empty.
     fn refresh_cleanup_trash(&mut self) {
         if let Some(c) = &mut self.v.cleanup {
-            c.trash = cs::trash::list(&cs::trash::Places::user());
+            c.trash = cs::trash::list(&self.m.out.places);
         }
     }
 
@@ -4198,12 +4259,13 @@ impl App {
         // sessions deleted more than a week ago go for good: at start and every hour (the app runs for weeks in the tray)
         if !self.m.demo && now - self.m.purged >= 3600.0 {
             self.m.purged = now;
-            std::thread::spawn(|| cs::trash::purge(&cs::trash::Places::user(), chrono::Utc::now().timestamp() as u64));
+            let places = self.m.out.places.clone();
+            std::thread::spawn(move || cs::trash::purge(&places, chrono::Utc::now().timestamp() as u64));
         }
         // tabs closed to delete their session: once their claude has quit (cs::busy), to the trash; 10 s at most
         if !self.m.close_then_delete.is_empty() && now - self.m.close_check >= 0.5 {
             self.m.close_check = now;
-            let busy = cs::busy(&self.m.sessions);
+            let busy = cs::busy(&self.m.out.places.claude, &self.m.sessions);
             let (mut ready, mut stuck) = (vec![], vec![]);
             for (id, at, claude) in std::mem::take(&mut self.m.close_then_delete) {
                 let Some(s) = self.m.sessions.iter().find(|s| s.id == id) else { continue };
@@ -4649,7 +4711,7 @@ mod rule_tests {
         }
         // the &self methods (pub: app.rs calls them) of the types the model holds that hold handles
         let reads: [(&str, &str, &[&str]); 5] = [
-            ("src/term.rs", "impl Terminal {", &["snapshot", "composing", "has_text", "screen_text", "has_child", "alt_screen"]),
+            ("src/term.rs", "impl Terminal {", &["snapshot", "composing", "has_text", "screen_text", "has_child", "alt_screen", "display_offset"]),
             ("src/sysmon.rs", "impl Monitor {", &["latest"]),
             // uri, for_session, candidates and all_names fill caches as they're asked
             ("src/icons.rs", "impl Icons {", &["themes", "uri", "for_session", "candidates", "pinned", "all_names"]),
@@ -4821,5 +4883,499 @@ mod log_reader_tests {
         assert!(!frame(&mut v, vec![esc(true)], true));
         assert!(frame(&mut v, vec![esc(false)], true), "Esc with nothing open, released, left the log open");
         let _ = v.reader.stop.send(());
+    }
+}
+
+/// What `apply` does with each Act, on an app of the test's own: two sessions ("s-alpha", "s-beta") in a folder of
+/// its own, nothing kept, the programs it would start listed (Outside::test), a tab running `cat`.
+/// every_act_has_a_test keeps one test per Act.
+#[cfg(test)]
+mod act_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    struct T {
+        app: App,
+        ctx: egui::Context,
+        root: PathBuf,
+    }
+
+    impl Drop for T {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn t(name: &str) -> T {
+        let root = std::env::temp_dir().join(format!("csa-acts-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let places = cs::trash::Places { claude: root.join("claude"), trash: root.join("trash") };
+        let proj = places.claude.join("projects").join("-work");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App { m: Model::new(&ctx, None, Outside::test(places), false, false), v: View::new(UiPrefs::default(), None, false), shot: None };
+        app.m.claude = "claude".into();
+        app.m.sessions = ["s-alpha", "s-beta"]
+            .map(|id| {
+                let path = proj.join(format!("{id}.jsonl"));
+                std::fs::write(&path, "{}\n").unwrap();
+                let title = id.trim_start_matches("s-").to_string();
+                Info { id: id.into(), path: path.to_string_lossy().into(), cwd: Some(root.join("work").to_string_lossy().into()), name: Some(title), ..Default::default() }
+            })
+            .into();
+        T { app, ctx, root }
+    }
+
+    impl T {
+        /// The Acts applied as after a frame; what that frame asked of the window (Close, Focus…).
+        fn apply(&mut self, acts: Vec<Act>) -> Vec<egui::ViewportCommand> {
+            self.ctx.begin_pass(egui::RawInput::default());
+            self.app.apply(&self.ctx, acts);
+            let out = self.ctx.end_pass();
+            out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default()
+        }
+
+        fn work(&self) -> String {
+            self.root.join("work").to_string_lossy().into()
+        }
+
+        /// A new tab (Act::Open), on that session; its index.
+        fn tab(&mut self, session: Option<&str>) -> usize {
+            let n = self.app.m.tabs.len();
+            self.apply(vec![Act::Open(self.work(), session.map(String::from))]);
+            assert_eq!(self.app.m.tabs.len(), n + 1, "no tab opened");
+            n
+        }
+
+        fn started(&self) -> &[String] {
+            self.app.m.out.started.as_deref().unwrap()
+        }
+
+        fn toast(&self) -> String {
+            self.app.v.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default()
+        }
+
+        /// The session's transcript is where Claude Code keeps it.
+        fn kept(&self, id: &str) -> bool {
+            self.app.m.out.places.claude.join(format!("projects/-work/{id}.jsonl")).exists()
+        }
+
+        fn trashed(&self) -> Vec<cs::trash::Entry> {
+            cs::trash::list(&self.app.m.out.places)
+        }
+    }
+
+    fn closes(cmds: &[egui::ViewportCommand]) -> bool {
+        cmds.iter().any(|c| matches!(c, egui::ViewportCommand::Close))
+    }
+
+    fn eventually(mut f: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn act_open() {
+        let mut t = t("open");
+        t.apply(vec![Act::Open(t.work(), None)]);
+        assert_eq!((t.app.m.tabs.len(), t.app.v.sel), (1, Some(0)));
+        assert_eq!(t.app.m.tabs[0].cwd, t.work());
+        t.apply(vec![Act::Open(t.work(), Some("s-alpha".into()))]);
+        assert_eq!((t.app.m.tabs.len(), t.app.v.sel), (2, Some(1)));
+        assert_eq!(t.started(), ["tab: claude", "tab: claude --resume s-alpha"]);
+        // a session open already: its tab is selected, none opened
+        t.apply(vec![Act::Select(0), Act::Open(t.work(), Some("s-alpha".into()))]);
+        assert_eq!((t.app.m.tabs.len(), t.app.v.sel), (2, Some(1)));
+        assert_eq!(t.started().len(), 2);
+    }
+
+    #[test]
+    fn act_select() {
+        let mut t = t("select");
+        let (a, b) = (t.tab(Some("s-alpha")), t.tab(None));
+        t.apply(vec![Act::Log(a)]);
+        t.app.m.tabs[b].term.focus_next = false;
+        t.apply(vec![Act::Select(b)]);
+        assert_eq!(t.app.v.sel, Some(b));
+        assert!(t.app.m.tabs[b].term.focus_next);
+        assert!(t.app.v.log_view.is_none(), "the log stays open over another tab");
+        t.apply(vec![Act::Select(9)]);
+        assert_eq!(t.app.v.sel, Some(b));
+    }
+
+    #[test]
+    fn act_close() {
+        let mut t = t("close");
+        let (a, b) = (t.tab(None), t.tab(None));
+        // Claude mid-turn: asked first
+        t.app.m.tabs[b].state = State::Running;
+        t.apply(vec![Act::Close(b)]);
+        assert_eq!(t.app.v.close_ask, Some(t.app.m.tabs[b].id));
+        assert_eq!(t.app.m.tabs.len(), 2);
+        // idle: closed
+        t.apply(vec![Act::Close(a)]);
+        assert_eq!((t.app.m.tabs.len(), t.app.v.sel), (1, Some(0)));
+        assert!(t.app.m.tabs[0].state == State::Running, "the idle tab wasn't the one closed");
+    }
+
+    #[test]
+    fn act_compact() {
+        let mut t = t("compact");
+        let i = t.tab(None);
+        t.app.m.tabs[i].term.focus_next = false;
+        t.apply(vec![Act::Compact(i)]);
+        assert!(t.app.m.tabs[i].term.focus_next);
+        // cat echoes what it is given back
+        assert!(eventually(|| t.app.m.tabs[i].term.screen_text().matches("/compact").count() == 2), "{}", t.app.m.tabs[i].term.screen_text());
+    }
+
+    #[test]
+    fn act_log() {
+        let mut t = t("log");
+        let (a, b) = (t.tab(Some("s-alpha")), t.tab(None));
+        t.apply(vec![Act::Log(b)]);
+        assert!(t.app.v.log_view.is_none(), "a tab with no session has no log");
+        t.apply(vec![Act::Log(a)]);
+        assert_eq!(t.app.v.log_view.as_ref().map(|v| (v.sid.as_str(), v.tab)), Some(("s-alpha", t.app.m.tabs[a].id)));
+        t.app.v.drop_panes();
+    }
+
+    #[test]
+    fn act_open_dir() {
+        let mut t = t("open-dir");
+        t.apply(vec![Act::OpenDir("/some/folder".into())]);
+        let opened = t.started().last().cloned().unwrap_or_default();
+        assert!(opened.ends_with(" /some/folder"), "{opened}");
+    }
+
+    #[test]
+    fn act_new_dlg() {
+        let mut t = t("new-dlg");
+        t.apply(vec![Act::NewDlg(Some(t.work()))]);
+        let dlg = t.app.v.new_dlg.as_ref().expect("no New session dialog");
+        assert_eq!(dlg.path, cs::tilde(&t.work()));
+        // the sessions' folders, each once
+        assert_eq!(dlg.dirs, [cs::tilde(&t.work())]);
+    }
+
+    #[test]
+    fn act_toggle_tree() {
+        let mut t = t("toggle-tree");
+        t.apply(vec![Act::ToggleTree]);
+        assert!(t.app.v.ui.tree_hidden);
+        t.apply(vec![Act::ToggleTree]);
+        assert!(!t.app.v.ui.tree_hidden);
+    }
+
+    #[test]
+    fn act_pick_icon() {
+        let mut t = t("pick-icon");
+        t.apply(vec![Act::PickIcon("s-alpha".into(), "alpha".into(), t.work())]);
+        let p = t.app.v.icon_pick.as_ref().expect("no icon picker");
+        assert_eq!((p.key.as_str(), p.title.as_str(), p.query.as_str()), ("s-alpha", "alpha", ""));
+    }
+
+    #[test]
+    fn act_pin() {
+        let mut t = t("pin");
+        t.apply(vec![Act::Pin("s-alpha".into(), t.work(), Some("folder-music".into()))]);
+        assert_eq!(t.app.m.icons.pinned("s-alpha"), Some("folder-music"));
+        t.apply(vec![Act::Pin("s-alpha".into(), t.work(), None)]);
+        assert_eq!(t.app.m.icons.pinned("s-alpha"), None);
+    }
+
+    #[test]
+    fn act_unpin() {
+        let mut t = t("unpin");
+        t.apply(vec![Act::Pin("s-alpha".into(), t.work(), Some("folder-music".into())), Act::Unpin("s-alpha".into())]);
+        assert_eq!(t.app.m.icons.pinned("s-alpha"), None);
+    }
+
+    #[test]
+    fn act_edit_icon_rules() {
+        let mut t = t("edit-icon-rules");
+        t.apply(vec![Act::EditIconRules]);
+        let opened = t.started().last().cloned().unwrap_or_default();
+        assert!(opened.ends_with(&crate::icons::Icons::config_path().to_string_lossy().to_string()), "{opened}");
+    }
+
+    #[test]
+    fn act_delete() {
+        let mut t = t("delete");
+        t.apply(vec![Act::Delete("s-alpha".into())]);
+        assert!(t.app.v.delete_ask.as_ref().is_some_and(|d| d.id == "s-alpha" && d.tab.is_none()));
+        // a background job of Claude Code's runs it: said, not asked
+        t.app.v.delete_ask = None;
+        let job = t.app.m.out.places.claude.join("jobs/j1");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("state.json"), r#"{"state":"running","sessionId":"s-beta"}"#).unwrap();
+        t.apply(vec![Act::Delete("s-beta".into())]);
+        assert!(t.app.v.delete_ask.is_none());
+        assert!(t.toast().contains("can't be deleted now"), "{}", t.toast());
+        t.apply(vec![Act::Delete("s-nope".into())]);
+        assert!(t.app.v.delete_ask.is_none());
+    }
+
+    #[test]
+    fn act_close_delete() {
+        let mut t = t("close-delete");
+        let (a, b, c) = (t.tab(Some("s-alpha")), t.tab(None), t.tab(Some("s-beta")));
+        t.apply(vec![Act::CloseDelete(a)]);
+        let tab = t.app.m.tabs[a].id;
+        assert!(t.app.v.delete_ask.as_ref().is_some_and(|d| d.id == "s-alpha" && d.tab == Some(tab)));
+        assert_eq!(t.app.m.tabs.len(), 3, "closed before the answer");
+        // a tab with no session: nothing to delete
+        t.app.v.delete_ask = None;
+        t.apply(vec![Act::CloseDelete(b)]);
+        assert!(t.app.v.delete_ask.is_none());
+        // another tab has it open: said, not asked
+        t.app.m.tabs[b].session = Some("s-beta".into());
+        t.apply(vec![Act::CloseDelete(c)]);
+        assert!(t.app.v.delete_ask.is_none());
+        assert!(t.toast().contains("another tab has it open"), "{}", t.toast());
+    }
+
+    #[test]
+    fn act_cleanup() {
+        let mut t = t("cleanup");
+        t.apply(vec![Act::Trash(vec!["s-beta".into()]), Act::Cleanup]);
+        let c = t.app.v.cleanup.as_ref().expect("no Clean up dialog");
+        assert_eq!(c.trash.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["s-beta"]);
+        assert!(!c.trash_tab && c.picked.is_empty());
+    }
+
+    #[test]
+    fn act_trash() {
+        let mut t = t("trash");
+        t.apply(vec![Act::Trash(vec!["s-alpha".into()])]);
+        assert!(!t.kept("s-alpha") && t.kept("s-beta"));
+        assert_eq!(t.trashed().iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["alpha"]);
+        assert!(t.app.m.sessions.iter().all(|s| s.id != "s-alpha"), "still listed");
+        assert_eq!(t.app.v.undo.as_ref().map(|(e, _)| e.len()), Some(1), "no Undo offered");
+        assert_eq!(t.app.m.last_scan, -100.0, "no rescan asked");
+        // open in a tab: kept
+        t.tab(Some("s-beta"));
+        t.apply(vec![Act::Trash(vec!["s-beta".into()])]);
+        assert!(t.kept("s-beta"));
+        assert!(t.toast().contains("it is open here"), "{}", t.toast());
+    }
+
+    #[test]
+    fn act_undo() {
+        let mut t = t("undo");
+        t.apply(vec![Act::Trash(vec!["s-alpha".into(), "s-beta".into()])]);
+        assert!(!t.kept("s-alpha") && !t.kept("s-beta"));
+        t.apply(vec![Act::Undo]);
+        assert!(t.kept("s-alpha") && t.kept("s-beta"));
+        assert!(t.app.v.undo.is_none() && t.trashed().is_empty());
+        assert_eq!(t.toast(), "Restored 2 sessions");
+        // nothing to undo: nothing happens
+        t.apply(vec![Act::Undo]);
+        assert!(t.kept("s-alpha"));
+    }
+
+    #[test]
+    fn act_restore() {
+        let mut t = t("restore");
+        t.apply(vec![Act::Trash(vec!["s-alpha".into()]), Act::Cleanup]);
+        let entries = t.trashed();
+        t.apply(vec![Act::Restore(entries)]);
+        assert!(t.kept("s-alpha") && t.trashed().is_empty());
+        assert_eq!(t.toast(), "Restored “alpha”");
+        assert!(t.app.v.cleanup.as_ref().is_some_and(|c| c.trash.is_empty()), "the dialog still lists it");
+    }
+
+    #[test]
+    fn act_empty_trash() {
+        let mut t = t("empty-trash");
+        t.apply(vec![Act::Trash(vec!["s-alpha".into()]), Act::Cleanup]);
+        let entries = t.trashed();
+        t.apply(vec![Act::EmptyTrash(entries)]);
+        assert!(t.trashed().is_empty() && !t.kept("s-alpha"));
+        assert!(t.app.v.cleanup.as_ref().is_some_and(|c| c.trash.is_empty()), "the dialog still lists it");
+        assert_eq!(t.toast(), "");
+    }
+
+    #[test]
+    fn act_close_now() {
+        let mut t = t("close-now");
+        let i = t.tab(None);
+        t.app.m.tabs[i].state = State::Running;
+        t.apply(vec![Act::CloseNow(t.app.m.tabs[i].id)]);
+        assert!(t.app.m.tabs.is_empty() && t.app.v.sel.is_none());
+        t.apply(vec![Act::CloseNow(12345)]);
+    }
+
+    #[test]
+    fn act_delete_now() {
+        let mut t = t("delete-now");
+        t.apply(vec![Act::DeleteNow("s-alpha".into(), None)]);
+        assert!(!t.kept("s-alpha"));
+        assert!(t.app.v.undo.is_some());
+        // open in a tab: the tab closes now, the session goes once its claude has (tick)
+        let i = t.tab(Some("s-beta"));
+        let tab = t.app.m.tabs[i].id;
+        t.apply(vec![Act::DeleteNow("s-beta".into(), Some(tab))]);
+        assert!(t.app.m.tabs.is_empty());
+        assert!(t.kept("s-beta"));
+        assert_eq!(t.app.m.close_then_delete.iter().map(|(id, ..)| id.as_str()).collect::<Vec<_>>(), ["s-beta"]);
+        // its tab closed meanwhile: nothing deleted
+        t.app.m.close_then_delete.clear();
+        t.apply(vec![Act::DeleteNow("s-beta".into(), Some(tab))]);
+        assert!(t.kept("s-beta") && t.app.m.close_then_delete.is_empty());
+    }
+
+    #[test]
+    fn act_kill() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut t = t("kill");
+        let sleep = || {
+            let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+            let pid = child.id();
+            let start = eventually(|| crate::sysmon::start_of(pid).is_some()).then(|| crate::sysmon::start_of(pid)).flatten().unwrap();
+            (child, crate::sysmon::Proc { pid, start, name: "sleep".into(), ..Default::default() })
+        };
+        // asked to stop (SIGTERM), watched by tick
+        let (mut child, p) = sleep();
+        t.apply(vec![Act::Kill(p.clone(), false)]);
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert!(t.app.m.stopping.iter().any(|(s, _)| s.pid == p.pid));
+        // forced (SIGKILL)
+        let (mut child, p) = sleep();
+        t.apply(vec![Act::Kill(p, true)]);
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(t.toast(), "Killed “sleep”");
+        // another process with that pid since (it started at another time): left alone
+        let (mut child, mut p) = sleep();
+        p.start += 1;
+        t.apply(vec![Act::Kill(p, true)]);
+        assert!(child.try_wait().unwrap().is_none(), "killed a process that only had the pid");
+        assert!(t.toast().starts_with("Couldn't kill “sleep”"), "{}", t.toast());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn act_quit() {
+        let mut t = t("quit");
+        let i = t.tab(None);
+        // Claude mid-turn: asked first
+        t.app.m.tabs[i].state = State::Running;
+        let cmds = t.apply(vec![Act::Quit]);
+        assert!(t.app.v.quit_ask && !t.app.m.allow_quit && !closes(&cmds));
+        t.app.v.quit_ask = false;
+        t.app.m.tabs[i].state = State::Idle;
+        let cmds = t.apply(vec![Act::Quit]);
+        assert!(t.app.m.allow_quit && closes(&cmds) && !t.app.v.quit_ask);
+    }
+
+    #[test]
+    fn act_quit_now() {
+        let mut t = t("quit-now");
+        let i = t.tab(None);
+        t.app.m.tabs[i].state = State::Running;
+        let cmds = t.apply(vec![Act::QuitNow]);
+        assert!(t.app.m.allow_quit && closes(&cmds));
+    }
+
+    #[test]
+    fn act_restart() {
+        let mut t = t("restart");
+        t.tab(None);
+        let cmds = t.apply(vec![Act::Restart]);
+        assert!(t.app.m.allow_quit && closes(&cmds));
+        assert!(crate::ptyd::RESTART.swap(false, std::sync::atomic::Ordering::Relaxed), "the keeper isn't told to keep the tabs");
+    }
+
+    #[test]
+    fn act_rescan() {
+        let mut t = t("rescan");
+        t.app.m.last_scan = 5.0;
+        t.apply(vec![Act::Rescan]);
+        assert_eq!(t.app.m.last_scan, -100.0);
+    }
+
+    #[test]
+    fn act_scroll() {
+        let mut t = t("scroll");
+        let i = t.tab(None);
+        for n in 0..60 {
+            t.app.m.tabs[i].term.write(format!("line {n}\r"));
+        }
+        assert!(eventually(|| t.app.m.tabs[i].term.screen_text().contains("line 59")), "{}", t.app.m.tabs[i].term.screen_text());
+        t.apply(vec![Act::Scroll(i, alacritty_terminal::grid::Scroll::PageUp)]);
+        let up = t.app.m.tabs[i].term.display_offset();
+        assert!(up > 0, "no scrollback shown");
+        t.apply(vec![Act::Scroll(i, alacritty_terminal::grid::Scroll::PageDown), Act::Scroll(9, alacritty_terminal::grid::Scroll::PageUp)]);
+        assert_eq!(t.app.m.tabs[i].term.display_offset(), 0);
+    }
+
+    #[test]
+    fn act_task() {
+        let mut t = t("task");
+        let (a, b) = (t.tab(Some("s-alpha")), t.tab(None));
+        t.apply(vec![Act::Task(a, "toolu_1".into())]);
+        assert_eq!(t.app.v.sel, Some(a));
+        let v = t.app.v.task_view.as_ref().expect("no task view");
+        assert_eq!((v.tab, v.tool_use.as_str()), (t.app.m.tabs[a].id, "toolu_1"));
+        // a tab with no session has no tasks
+        t.app.v.drop_panes();
+        t.apply(vec![Act::Task(b, "toolu_1".into())]);
+        assert!(t.app.v.task_view.is_none());
+    }
+
+    #[test]
+    fn act_sub_fold() {
+        let mut t = t("sub-fold");
+        t.apply(vec![Act::SubMore(7, 20), Act::SubFold(7, false)]);
+        assert_eq!(t.app.v.sub_open.get(&7), Some(&false));
+        assert!(!t.app.v.sub_more.contains_key(&7), "folded, it still lists the earlier ones");
+        t.apply(vec![Act::SubFold(7, true)]);
+        assert_eq!(t.app.v.sub_open.get(&7), Some(&true));
+    }
+
+    #[test]
+    fn act_sub_more() {
+        let mut t = t("sub-more");
+        t.apply(vec![Act::SubFold(7, false), Act::SubMore(7, 20)]);
+        assert_eq!((t.app.v.sub_more.get(&7), t.app.v.sub_open.get(&7)), (Some(&20), Some(&true)));
+        t.apply(vec![Act::SubMore(7, 0)]);
+        assert!(!t.app.v.sub_more.contains_key(&7));
+    }
+
+    /// Each Act has its test here, `act_` and its name in snake case.
+    #[test]
+    fn every_act_has_a_test() {
+        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app.rs")).unwrap();
+        let start = src.find("\nenum Act {\n").expect("no enum Act");
+        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        let mut missing = vec![];
+        for l in body.lines().skip(2) {
+            let Some(name) = l.strip_prefix("    ").filter(|n| n.starts_with(|c: char| c.is_ascii_uppercase())) else { continue };
+            let name: String = name.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+            let mut snake = String::new();
+            for (k, c) in name.chars().enumerate() {
+                if c.is_ascii_uppercase() && k > 0 {
+                    snake.push('_');
+                }
+                snake.push(c.to_ascii_lowercase());
+            }
+            if !src.contains(&format!("    fn act_{snake}() {{")) {
+                missing.push(format!("Act::{name} → fn act_{snake} in mod act_tests"));
+            }
+        }
+        assert!(missing.is_empty(), "Acts with no test of what apply does:\n{}", missing.join("\n"));
+        // and they run on an app of their own (fn t): never the user's sessions, trash, tabs or pins
+        let tests = &src[src.find("\nmod act_tests {").unwrap()..];
+        for real in [format!("Outside::{}(", "user"), format!("Places::{}(", "user"), format!("App::{}(", "new"), format!("Icons::new({})", "true")] {
+            assert!(!tests.contains(&real), "an Act test reaches the user's own files through {real}: use fn t");
+        }
     }
 }

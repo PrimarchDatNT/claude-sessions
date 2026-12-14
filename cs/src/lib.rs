@@ -440,9 +440,9 @@ pub const OPEN: &str = "a claude has it open";
 pub const JOB: &str = "its background job isn't over";
 
 /// The sessions that mustn't be deleted now (id → why): a claude has them open (as `running` finds them, or a
-/// `claude -p --resume ID`), or a background job of Claude Code's runs them or waits for an answer in them. Walks the
-/// processes once (a few ms): ask on a click, not every frame.
-pub fn busy(sessions: &[Info]) -> HashMap<String, &'static str> {
+/// `claude -p --resume ID`), or a background job of Claude Code's (in `claude`, ~/.claude) runs them or waits for an
+/// answer in them. Walks the processes once (a few ms): ask on a click, not every frame.
+pub fn busy(claude: &Path, sessions: &[Info]) -> HashMap<String, &'static str> {
     let procs = claude_procs();
     let args = print_args(&procs);
     let mut out: HashMap<String, &'static str> =
@@ -451,7 +451,7 @@ pub fn busy(sessions: &[Info]) -> HashMap<String, &'static str> {
     for s in sessions.iter().filter(|s| open.contains_key(&s.path)) {
         out.insert(s.id.clone(), OPEN);
     }
-    for j in jobs(&home().join(".claude")).into_iter().filter(|j| j.active) {
+    for j in jobs(claude).into_iter().filter(|j| j.active) {
         for id in j.sessions {
             out.entry(id).or_insert(JOB);
         }

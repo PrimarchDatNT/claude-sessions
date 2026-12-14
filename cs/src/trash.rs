@@ -30,6 +30,7 @@ pub struct Entry {
 }
 
 /// Where Claude Code keeps its sessions and where the trash is: the user's, or a test's
+#[derive(Clone)]
 pub struct Places {
     pub claude: PathBuf,
     pub trash: PathBuf,
