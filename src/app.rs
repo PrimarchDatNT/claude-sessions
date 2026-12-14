@@ -297,6 +297,8 @@ enum Act {
     ToggleTree,
     PickIcon(String, String, String),
     Unpin(String),
+    /// a recent session (its id) to delete, once confirmed
+    Delete(String),
     /// quit for real (the tray's Quit, Ctrl+Shift+Q), not just close the window
     Quit,
     /// one of a tab's sub tasks in place of its terminal: the tab, and the call that started the task
@@ -346,6 +348,8 @@ pub struct App {
     allow_quit: bool,
     /// "Close this terminal?" asked for this tab id: Claude is working in it
     close_ask: Option<u64>,
+    /// "Delete this session?" asked: its id (a recent session, not open anywhere)
+    delete_ask: Option<String>,
     toast: Option<(String, f64)>,
     shot: Option<Shot>,
     demo: bool,
@@ -549,6 +553,7 @@ impl App {
             quit_ask: false,
             allow_quit: false,
             close_ask: None,
+            delete_ask: None,
             toast: None,
             shot: shot.map(|path| Shot { path, frame: 0, requested: false }),
             demo,
@@ -635,12 +640,13 @@ impl App {
                 let sel = std::env::var("CSA_NEW_SEL").ok().and_then(|v| v.parse().ok());
                 app.new_dlg = Some(NewDlg { path: typed.clone(), dirs, shown, shown_for: Some(typed), sel, cursor_end: true, browse: None });
             }
-            // screenshots of the confirmations: CSA_ASK=quit, close (the first tab), kill or force (a made-up
-            // process of the second tab; nothing is sent without a click)
+            // screenshots of the confirmations: CSA_ASK=quit, close (the first tab), delete (the first recent session;
+            // a demo never deletes), kill or force (a made-up process of the second tab; nothing is sent without a click)
             let ask = std::env::var("CSA_ASK");
             match ask.as_deref() {
                 Ok("quit") => app.quit_ask = true,
                 Ok("close") => app.close_ask = app.tabs.first().map(|t| t.id),
+                Ok("delete") => app.delete_ask = app.sessions.first().map(|s| s.id.clone()),
                 Ok("kill" | "force") => {
                     let p = crate::sysmon::Proc {
                         pid: 48213,
@@ -1153,6 +1159,15 @@ impl App {
                 }
                 Act::PickIcon(key, title, cwd) => self.icon_pick = Some(IconPick { key, title, cwd, query: String::new() }),
                 Act::Unpin(key) => self.icons.pin(&key, None),
+                Act::Delete(id) => {
+                    // in use (a claude outside the app, a background job): say so instead of asking
+                    let busy = self.sessions.iter().find(|s| s.id == id).map(|s| (cs::title(s), cs::in_use(&self.sessions, s)));
+                    match busy {
+                        Some((title, Some(why))) => self.toast(format!("“{title}” can't be deleted now: {why}"), ctx),
+                        Some(_) => self.delete_ask = Some(id),
+                        None => {}
+                    }
+                }
                 Act::Quit => self.quit_for_real(ctx),
                 Act::Task(i, tool_use) => {
                     if i < self.tabs.len() {
@@ -1623,6 +1638,18 @@ fn paint_icon(p: &egui::Painter, r: Rect, k: Kind, dim: bool) {
     }
 }
 
+/// A trash can (the Delete button of a recent session), drawn in a 24-unit grid like paint_icon
+fn paint_trash(p: &egui::Painter, r: Rect, col: Color32) {
+    let u = r.width() / 24.0;
+    let at = |x: f32, y: f32| pos2(r.left() + x * u, r.top() + y * u);
+    let s = Stroke::new(1.5, col);
+    p.line_segment([at(6.0, 8.0), at(18.0, 8.0)], s);
+    p.line(vec![at(10.0, 8.0), at(10.5, 6.0), at(13.5, 6.0), at(14.0, 8.0)], s);
+    p.line(vec![at(7.5, 8.0), at(8.5, 18.5), at(15.5, 18.5), at(16.5, 8.0)], s);
+    p.line_segment([at(10.6, 11.0), at(10.9, 16.0)], s);
+    p.line_segment([at(13.4, 11.0), at(13.1, 16.0)], s);
+}
+
 /// A row's box (hover, selection) inside its allocated rect
 fn row_bg(rect: Rect) -> Rect {
     Rect::from_min_max(pos2(rect.left() + ROW_X - 7.0, rect.top() + 2.0), pos2(rect.right() - 8.0, rect.bottom() - 2.0))
@@ -1654,22 +1681,41 @@ struct RowData<'a> {
     ctx: Option<(u64, u64)>,
     /// shown on hover only (Alt+N)
     chip: Option<String>,
+    /// a recent session's id: a Delete button on hover
+    del: Option<&'a str>,
     selected: bool,
     dim: bool,
 }
 
 impl App {
-    fn row(&self, ui: &mut egui::Ui, d: &RowData) -> (egui::Response, f32) {
+    /// Returns the row's response, its middle y, and whether its Delete button was clicked.
+    fn row(&self, ui: &mut egui::Ui, d: &RowData) -> (egui::Response, f32, bool) {
         let pal = &self.pal;
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
         ui.add_space(ROW_GAP);
-        let p = ui.painter();
         let bg = row_bg(rect);
+        let mid = rect.center().y;
+        let mut right_edge = bg.right() - 10.0;
+        // Delete on hover, at the right, over the row (the pointer's position decides: over the button, the row
+        // itself isn't hovered)
+        let mut del = None;
+        if let (Some(id), true) = (d.del, ui.rect_contains_pointer(bg)) {
+            let r = Rect::from_center_size(pos2(right_edge - 11.0, mid), vec2(26.0, 26.0));
+            let b = ui.interact(r, egui::Id::unique(("row-del", id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            right_edge = r.left() - 8.0;
+            del = Some((r, b.hovered(), b.on_hover_text("Delete this session…").clicked()));
+        }
+        let p = ui.painter();
         // selected: the open-tab list draws one card around the row and its details
-        if !d.selected && resp.hovered() {
+        if !d.selected && (resp.hovered() || del.is_some_and(|(_, h, _)| h)) {
             p.rect_filled(bg, 8.0, Color32::from_white_alpha(10));
         }
-        let mid = rect.center().y;
+        if let Some((r, hovered, _)) = del {
+            if hovered {
+                p.rect_filled(r, 6.0, alpha(pal.danger, 0.2));
+            }
+            paint_trash(p, r, if hovered { pal.danger } else { pal.fg_dim });
+        }
         let icon = Rect::from_center_size(pos2(rect.left() + ROW_X + ICON / 2.0 + 2.0, mid), vec2(ICON, ICON));
         match &d.icon {
             Some(uri) => {
@@ -1681,7 +1727,6 @@ impl App {
         }
         let p = ui.painter();
         let x = icon.right() + 12.0;
-        let right_edge = bg.right() - 10.0;
         let (y1, y2) = (mid - 18.0, mid + 3.0);
         // line 1: title … status / time (chip on hover)
         let mut rx = right_edge;
@@ -1733,7 +1778,7 @@ impl App {
         }
         let sg = elided(ui, &d.sub, FontId::proportional(12.0), pal.fg_dim, rx2 - x);
         p.galley(pos2(x, y2 + 1.0), sg, pal.fg_dim);
-        (resp, mid)
+        (resp, mid, del.is_some_and(|(_, _, clicked)| clicked))
     }
 
     /// Section header; clicking it folds the section. Returns (bottom y, clicked).
@@ -2153,10 +2198,10 @@ impl App {
                 let chip = (i < 9).then(|| k(&format!("Alt {}", i + 1)));
                 let key = sid.clone().unwrap_or_else(|| format!("tab-{}", self.tabs[i].id));
                 let icon = self.icons.for_session(&key, &cwd, &title);
-                let d = RowData { kind, icon, title: &title, sub, top_right: status, jobs, ctx, chip, selected, dim: false };
+                let d = RowData { kind, icon, title: &title, sub, top_right: status, jobs, ctx, chip, del: None, selected, dim: false };
                 // the selected tab's card goes under its row and details, painted once their height is known
                 let card = ui.painter().add(egui::Shape::Noop);
-                let (resp, mid) = self.row(ui, &d);
+                let (resp, mid, _) = self.row(ui, &d);
                 let row_rect = resp.rect;
                 let blink = self.tabs[i].attention && (term::clock() * 2.0) as i64 % 2 == 0;
                 let stub = if selected { pal.accent } else if self.tabs[i].state == State::Waiting && (blink || !self.tabs[i].attention) { pal.wait } else { pal.guide };
@@ -2249,8 +2294,13 @@ impl App {
                 // context only when it matters (≥200k): less text in the list
                 let ctx = (cs::ctx_level(s.ctx, s.window) > 0).then_some((s.ctx, s.window));
                 let icon = self.icons.for_session(&s.id, &cwd, &title);
-                let d = RowData { kind, icon, title: &title, sub: format!("{}{branch}", cs::tilde(&cwd)), top_right, jobs: None, ctx, chip: None, selected: false, dim: true };
-                let (resp, mid) = self.row(ui, &d);
+                // a claude running it elsewhere would go on writing to it: no Delete then
+                let del = (!elsewhere).then_some(s.id.as_str());
+                let d = RowData { kind, icon, title: &title, sub: format!("{}{branch}", cs::tilde(&cwd)), top_right, jobs: None, ctx, chip: None, del, selected: false, dim: true };
+                let (resp, mid, delete) = self.row(ui, &d);
+                if delete {
+                    acts.push(Act::Delete(s.id.clone()));
+                }
                 mids.push((mid, pal.guide));
                 let resp = resp.on_hover_text(s.last_prompt.clone().unwrap_or_default());
                 if resp.clicked() {
@@ -2277,6 +2327,12 @@ impl App {
                     }
                     if ui.button(if MAC { "Show in Finder" } else { "Open folder in file manager" }).clicked() {
                         acts.push(Act::OpenDir(cwd.clone()));
+                    }
+                    if del.is_some() {
+                        ui.separator();
+                        if ui.button(egui::RichText::new("Delete session…").color(pal.danger)).clicked() {
+                            acts.push(Act::Delete(s.id.clone()));
+                        }
                     }
                 });
             }
@@ -3121,6 +3177,54 @@ impl App {
                 }
                 None => {}
             }
+        } else if let Some(id) = self.delete_ask.clone() {
+            let Some(s) = self.sessions.iter().find(|s| s.id == id).cloned() else {
+                self.delete_ask = None;
+                return;
+            };
+            let title = cs::title(&s);
+            let now = chrono::Utc::now().timestamp();
+            let n = s.prompts;
+            let body = format!(
+                "“{title}”\n{} · {n} request{} · {:.1} MB · {}",
+                cs::tilde(s.cwd.as_deref().unwrap_or("")),
+                if n == 1 { "" } else { "s" },
+                s.size as f64 / 1e6,
+                cs::ago(&s.last_ts, now)
+            );
+            let hint = "Its transcript, subagents and file backups are deleted for good: it can't be resumed or restored.";
+            match confirm(ctx, &pal, "delete", "Delete this session?", &body, hint, "Delete") {
+                Some(true) => {
+                    self.delete_ask = None;
+                    // opened since it was asked (here, in another claude, by a background job): it would be written to again
+                    let busy = if self.tabs.iter().any(|t| t.session.as_deref() == Some(&s.id)) { Some("it is open here") } else { cs::in_use(&self.sessions, &s) };
+                    if self.demo {
+                        self.toast("Demo: nothing deleted".into(), ctx);
+                    } else if let Some(why) = busy {
+                        self.toast(format!("“{title}” wasn't deleted: {why}"), ctx);
+                    } else {
+                        match cs::delete_session(&s.id) {
+                            Ok(()) => {
+                                self.sessions.retain(|x| x.id != s.id);
+                                // a scan already under way read the folder before: its list would bring the row back
+                                self.scanning = None;
+                                self.last_scan = -100.0;
+                                if self.icons.pinned(&s.id).is_some() {
+                                    self.icons.pin(&s.id, None);
+                                }
+                                self.toast(format!("Deleted “{title}”"), ctx);
+                            }
+                            Err(e) => self.toast(format!("Couldn't delete “{title}”: {e}"), ctx),
+                        }
+                    }
+                    self.refocus_terminal();
+                }
+                Some(false) => {
+                    self.delete_ask = None;
+                    self.refocus_terminal();
+                }
+                None => {}
+            }
         } else if let Some(k) = self.kill_ask.take() {
             let name = &k.p.name;
             let title = if k.force { format!("Force kill “{name}”?") } else { format!("Kill “{name}”?") };
@@ -3195,7 +3299,7 @@ impl App {
 
     /// A dialog of the app's is open (it takes Esc).
     fn dialog_open(&self) -> bool {
-        self.new_dlg.is_some() || self.icon_pick.is_some() || self.close_ask.is_some() || self.kill_ask.is_some() || self.quit_ask
+        self.new_dlg.is_some() || self.icon_pick.is_some() || self.close_ask.is_some() || self.delete_ask.is_some() || self.kill_ask.is_some() || self.quit_ask
     }
 
     /// The log is shown in place of tab `i`'s terminal (log_follow keeps it on the selected tab).

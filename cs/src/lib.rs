@@ -433,6 +433,115 @@ pub fn load_sessions(b: &Blocking) -> Vec<Info> {
     out
 }
 
+/// Why session `s` mustn't be deleted now, None when nothing uses it: a claude has it open (as `running` finds
+/// them, or one run with its id, `claude -p --resume ID` included), or Claude Code's background job for it isn't over.
+/// Walks the processes once (a few ms): ask on a click, not every frame.
+pub fn in_use(sessions: &[Info], s: &Info) -> Option<&'static str> {
+    let procs = claude_procs();
+    if procs.iter().any(|p| p.args.iter().any(|a| a == &s.id)) || running_among(procs, sessions).contains_key(&s.path) {
+        return Some("a claude has it open");
+    }
+    job_active(&home().join(".claude"), &s.id).then_some("its background job isn't over")
+}
+
+/// A background job of Claude Code's (~/.claude/jobs/<short>/state.json) runs session `id` or waits for an answer
+/// in it: any state but done or stopped.
+fn job_active(claude: &Path, id: &str) -> bool {
+    let Ok(jobs) = fs::read_dir(claude.join("jobs")) else { return false };
+    jobs.flatten().any(|j| {
+        let Ok(b) = fs::read(j.path().join("state.json")) else { return false };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) else { return false };
+        let ours = [&v["sessionId"], &v["resumeSessionId"]].iter().any(|x| x.as_str() == Some(id));
+        ours && !matches!(v["state"].as_str(), Some("done" | "stopped"))
+    })
+}
+
+/// Deletes session `id` for good: its transcript in every project folder, the folder beside it (subagents, tool
+/// results) and what Claude Code keeps under its id (file-history: backups of the files it edited, for rewind;
+/// session-env). Not resumable after. Check `in_use` first.
+pub fn delete_session(id: &str) -> std::io::Result<()> {
+    delete_session_in(&home().join(".claude"), id)
+}
+
+fn delete_session_in(claude: &Path, id: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    // an id with no path in it: nothing outside the session's own files can be removed from here
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(Error::new(ErrorKind::InvalidInput, format!("not a session id: {id}")));
+    }
+    let transcripts: Vec<PathBuf> =
+        fs::read_dir(claude.join("projects"))?.flatten().map(|d| d.path().join(format!("{id}.jsonl"))).filter(|t| t.is_file()).collect();
+    if transcripts.is_empty() {
+        return Err(Error::new(ErrorKind::NotFound, "its transcript is gone already"));
+    }
+    // the transcripts go last: when something fails before, the session is still listed and can be deleted again.
+    // NotFound is fine: a symlinked project folder lists the same files twice.
+    let dirs = transcripts.iter().map(|t| t.with_extension("")).chain([claude.join("file-history").join(id), claude.join("session-env").join(id)]);
+    for d in dirs {
+        match fs::remove_dir_all(&d) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    for t in &transcripts {
+        match fs::remove_file(t) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+
+    #[test]
+    fn deletes_the_session_and_nothing_else() {
+        let c = std::env::temp_dir().join(format!("cs-delete-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&c);
+        let (id, other) = ("4a1b-9c", "77e0-12");
+        let (a, b) = (c.join("projects/-home-x"), c.join("projects/-home-y"));
+        for d in [a.join(id).join("subagents"), a.join(other), c.join("file-history").join(id), c.join("file-history").join(other), c.join("session-env").join(id)] {
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("f"), "x").unwrap();
+        }
+        fs::create_dir_all(&b).unwrap();
+        // a copy of the session in a second project folder goes too
+        for t in [a.join(format!("{id}.jsonl")), b.join(format!("{id}.jsonl")), a.join(format!("{other}.jsonl"))] {
+            fs::write(t, "{}\n").unwrap();
+        }
+        assert!(delete_session_in(&c, "../-home-x/77e0-12").is_err(), "an id with a path in it");
+        assert!(delete_session_in(&c, "").is_err());
+        assert!(a.join(format!("{other}.jsonl")).exists());
+
+        delete_session_in(&c, id).unwrap();
+        for gone in [a.join(format!("{id}.jsonl")), b.join(format!("{id}.jsonl")), a.join(id), c.join("file-history").join(id), c.join("session-env").join(id)] {
+            assert!(!gone.exists(), "{} is still there", gone.display());
+        }
+        for kept in [a.join(format!("{other}.jsonl")), a.join(other), c.join("file-history").join(other)] {
+            assert!(kept.exists(), "{} was deleted", kept.display());
+        }
+        assert_eq!(delete_session_in(&c, id).unwrap_err().kind(), std::io::ErrorKind::NotFound, "gone already");
+        fs::remove_dir_all(&c).unwrap();
+    }
+
+    #[test]
+    fn a_job_not_over_keeps_its_session() {
+        let c = std::env::temp_dir().join(format!("cs-jobs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&c);
+        for (short, id, state) in [("aaaa1111", "aaaa1111-x", "blocked"), ("bbbb2222", "bbbb2222-x", "done"), ("cccc3333", "cccc3333-x", "working")] {
+            fs::create_dir_all(c.join("jobs").join(short)).unwrap();
+            fs::write(c.join("jobs").join(short).join("state.json"), format!(r#"{{"state":"{state}","sessionId":"{id}"}}"#)).unwrap();
+        }
+        assert!(job_active(&c, "aaaa1111-x"), "waits for an answer");
+        assert!(job_active(&c, "cccc3333-x"));
+        assert!(!job_active(&c, "bbbb2222-x"), "done");
+        assert!(!job_active(&c, "dddd4444-x"), "no job");
+        fs::remove_dir_all(&c).unwrap();
+    }
+}
+
 // ---------------------------------------------------------------- context window
 
 /// A model's full context when nothing lowers it (Claude 5 models have 1M).
@@ -645,7 +754,7 @@ pub fn encode(dir: &str) -> String {
     dir.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-/// A running `claude` process (not `claude -p`): its argv, working directory and start time (unix seconds).
+/// A running `claude` process (`claude -p` too): its argv, working directory and start time (unix seconds).
 struct ClaudeProc {
     pid: u32,
     args: Vec<String>,
@@ -653,9 +762,12 @@ struct ClaudeProc {
     start: Option<u64>,
 }
 
+fn is_claude(args: &[String]) -> bool {
+    args.first().is_some_and(|a| a.rsplit('/').next() == Some("claude"))
+}
+
 fn is_interactive_claude(args: &[String]) -> bool {
-    let exe = args.first().map(|a| a.rsplit('/').next().unwrap_or("")).unwrap_or_default();
-    exe == "claude" && !args.iter().any(|a| a == "-p" || a == "--print")
+    is_claude(args) && !args.iter().any(|a| a == "-p" || a == "--print")
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -669,7 +781,7 @@ fn claude_procs() -> Vec<ClaudeProc> {
         let Ok(pid) = p.file_name().to_string_lossy().parse::<u32>() else { continue };
         let Ok(cmd) = fs::read(format!("/proc/{pid}/cmdline")) else { continue };
         let args: Vec<String> = cmd.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).to_string()).collect();
-        if !is_interactive_claude(&args) {
+        if !is_claude(&args) {
             continue;
         }
         let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok();
@@ -689,7 +801,7 @@ fn claude_procs() -> Vec<ClaudeProc> {
     for pid in macos::all_pids() {
         // not the process name: the native claude is a symlink to versions/<version>, so the kernel names it "2.1.x"
         let Some(args) = macos::args(pid) else { continue };
-        if !is_interactive_claude(&args) {
+        if !is_claude(&args) {
             continue;
         }
         out.push(ClaudeProc { pid: pid as u32, args, cwd: macos::cwd(pid), start: macos::start(pid) });
@@ -851,9 +963,13 @@ fn parse_registry(bytes: &[u8], start: Option<u64>) -> Option<String> {
 /// --resume/--session-id. Only a claude with neither gets a guess: the newest session in its dir modified after
 /// it started. A claude whose session is known but not listed (no messages yet) marks nothing.
 pub fn running(sessions: &[Info]) -> HashMap<String, u32> {
+    running_among(claude_procs(), sessions)
+}
+
+fn running_among(procs: Vec<ClaudeProc>, sessions: &[Info]) -> HashMap<String, u32> {
     let mut res = HashMap::new();
     let mut unknown = vec![];
-    for p in claude_procs() {
+    for p in procs.into_iter().filter(|p| is_interactive_claude(&p.args)) {
         let from_args = || {
             let pos = p.args.iter().position(|a| a == "--resume" || a == "-r" || a == "--session-id");
             pos.and_then(|i| p.args.get(i + 1)).cloned()
