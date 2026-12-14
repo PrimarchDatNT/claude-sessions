@@ -18,6 +18,7 @@
 //! saved; a file still holding the first defaults, icons-v1.toml, is replaced by the new ones and kept as icons.toml.v1).
 
 use serde::{Deserialize, Serialize};
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -589,12 +590,13 @@ pub struct Icons {
     rules_mtime: Option<SystemTime>,
     pins: HashMap<String, String>,
     pin_dirs: HashMap<String, PinDir>,
-    uris: HashMap<String, Option<String>>,
-    sessions: HashMap<String, Option<String>>,
-    dirs: HashMap<String, DirInfo>,
-    all: Option<Vec<String>>,
+    // caches, filled while drawing (which holds the icons shared)
+    uris: RefCell<HashMap<String, Option<String>>>,
+    sessions: RefCell<HashMap<String, Option<String>>>,
+    dirs: RefCell<HashMap<String, DirInfo>>,
+    all: OnceCell<Vec<String>>,
     /// installed icon names that are plain words, lower case → the name (for app names in titles)
-    plain: Option<HashMap<String, String>>,
+    plain: OnceCell<HashMap<String, String>>,
     write_files: bool,
     /// a toast for the app: the rules file was updated to the new defaults
     pub migrated: Option<String>,
@@ -631,11 +633,11 @@ impl Icons {
             rules_mtime: None,
             pins,
             pin_dirs,
-            uris: HashMap::new(),
-            sessions: HashMap::new(),
-            dirs: HashMap::new(),
-            all: None,
-            plain: None,
+            uris: Default::default(),
+            sessions: Default::default(),
+            dirs: Default::default(),
+            all: OnceCell::new(),
+            plain: OnceCell::new(),
             write_files,
             migrated,
         };
@@ -675,8 +677,8 @@ impl Icons {
         match toml::from_str::<Rules>(&text) {
             Ok(r) => {
                 self.rules = r;
-                self.sessions.clear();
-                self.dirs.clear();
+                self.sessions.get_mut().clear();
+                self.dirs.get_mut().clear();
                 (!first).then_some(Ok(()))
             }
             Err(e) => Some(Err(format!("icons.toml has an error, keeping the old rules: {}", e.message()))),
@@ -684,35 +686,53 @@ impl Icons {
     }
 
     /// file:// URI of a Papirus icon by name, if installed.
-    pub fn uri(&mut self, name: &str) -> Option<String> {
+    pub fn uri(&self, name: &str) -> Option<String> {
         if name.is_empty() {
             return None;
         }
-        if let Some(u) = self.uris.get(name) {
+        if let Some(u) = self.uris.borrow().get(name) {
             return u.clone();
         }
         let found = self.themes.iter().find_map(|t| {
             SIZES.iter().find_map(|s| DIRS.iter().map(|d| t.join(s).join(d).join(format!("{name}.svg"))).find(|p| p.exists()))
         });
         let uri = found.map(|p| format!("file://{}", p.canonicalize().unwrap_or(p).display()));
-        self.uris.insert(name.to_string(), uri.clone());
+        self.uris.borrow_mut().insert(name.to_string(), uri.clone());
         uri
     }
 
     /// Icon for a session; recomputed when its title changes (e.g. after /rename).
-    pub fn for_session(&mut self, key: &str, cwd: &str, title: &str) -> Option<String> {
+    pub fn for_session(&self, key: &str, cwd: &str, title: &str) -> Option<String> {
         let cache_key = format!("{key}\u{1}{cwd}\u{1}{title}");
-        if let Some(u) = self.sessions.get(&cache_key) {
+        if let Some(u) = self.sessions.borrow().get(&cache_key) {
             return u.clone();
         }
         let best = self.candidates(key, cwd, title).into_iter().next();
         let uri = best.and_then(|c| self.uri(&c.icon)).or_else(|| self.uri("folder"));
-        self.sessions.insert(cache_key, uri.clone());
+        self.sessions.borrow_mut().insert(cache_key, uri.clone());
         uri
     }
 
+    /// Where the sessions pinned before pins kept their project are (`sessions`: id, folder), so their pins carry
+    /// over to their projects' other sessions. Run after each scan.
+    pub fn learn_pin_dirs<'a>(&mut self, sessions: impl Iterator<Item = (&'a str, &'a str)>) {
+        let mut learned = false;
+        for (id, cwd) in sessions {
+            if self.pins.contains_key(id) && !self.pin_dirs.contains_key(id) {
+                if let Some(root) = self.dir_info(cwd).root {
+                    self.pin_dirs.insert(id.to_string(), PinDir { root, at: 0 });
+                    learned = true;
+                }
+            }
+        }
+        if learned {
+            self.sessions.get_mut().clear();
+            self.save_pins();
+        }
+    }
+
     /// Every installed icon a session's clues point to, strongest first, one entry per icon.
-    pub fn candidates(&mut self, key: &str, cwd: &str, title: &str) -> Vec<Candidate> {
+    pub fn candidates(&self, key: &str, cwd: &str, title: &str) -> Vec<Candidate> {
         let mut v: Vec<Candidate> = vec![];
         let mut add = |icon: &str, strength: u8, why: String| {
             if !icon.is_empty() {
@@ -724,13 +744,6 @@ impl Icons {
         }
         let dir = self.dir_info(cwd);
         if let Some(root) = &dir.root {
-            if self.pins.contains_key(key) && !self.pin_dirs.contains_key(key) {
-                // a pin from before pins kept their project: learn it now (the project's sessions drawn before
-                // this one follow it from the next frame)
-                self.pin_dirs.insert(key.to_string(), PinDir { root: root.clone(), at: 0 });
-                self.sessions.clear();
-                self.save_pins();
-            }
             if let Some(icon) = self.learned(root, key) {
                 add(&icon, 72, format!("pinned on another session in {}", cs::tilde(root)));
             }
@@ -780,8 +793,8 @@ impl Icons {
 
     /// An installed app whose name is a word of `text` as written (no diacritics, 3+ letters, not in DENY):
     /// (icon, the word).
-    fn app_name(&mut self, text: &str) -> Option<(String, String)> {
-        if self.plain.is_none() {
+    fn app_name(&self, text: &str) -> Option<(String, String)> {
+        let plain = self.plain.get_or_init(|| {
             let deny: std::collections::HashSet<&str> = DENY.split_whitespace().collect();
             // apps and devices of the first theme: a quarter of all_names' reading, on the UI thread
             let mut names = vec![];
@@ -791,15 +804,13 @@ impl Icons {
                     names.extend(rd.flatten().filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".svg").map(String::from)));
                 }
             }
-            let plain = names
+            names
                 .iter()
                 .filter(|n| n.len() >= 3 && n.bytes().all(|b| b.is_ascii_alphanumeric()) && !n.bytes().all(|b| b.is_ascii_digit()))
                 .map(|n| (n.to_ascii_lowercase(), n.clone()))
                 .filter(|(l, _)| !deny.contains(l.as_str()))
-                .collect();
-            self.plain = Some(plain);
-        }
-        let plain = self.plain.as_ref()?;
+                .collect()
+        });
         // a word of a general rule stays general ("Rust" in a game's title doesn't make it about Rust)
         let general = |w: &str| self.rules.topic.iter().any(|r| r.general && r.words.iter().any(|k| cs::fold(k) == w));
         raw_words(text).into_iter().filter(|w| w.is_ascii() && w.len() >= 3).find_map(|w| {
@@ -808,8 +819,8 @@ impl Icons {
         })
     }
 
-    fn dir_info(&mut self, cwd: &str) -> DirInfo {
-        if let Some(d) = self.dirs.get(cwd) {
+    fn dir_info(&self, cwd: &str) -> DirInfo {
+        if let Some(d) = self.dirs.borrow().get(cwd) {
             return d.clone();
         }
         let home = std::env::var("HOME").unwrap_or_default();
@@ -837,7 +848,7 @@ impl Icons {
         let names: Vec<String> =
             rel.split('/').rev().filter(|n| !n.is_empty() && !GENERIC_DIRS.contains(&cs::fold(n).as_str())).take(3).map(String::from).collect();
         let d = DirInfo { root, project, names };
-        self.dirs.insert(cwd.to_string(), d.clone());
+        self.dirs.borrow_mut().insert(cwd.to_string(), d.clone());
         d
     }
 
@@ -862,7 +873,7 @@ impl Icons {
             }
         };
         // other sessions of the project may follow this pin
-        self.sessions.clear();
+        self.sessions.get_mut().clear();
         self.save_pins();
     }
 
@@ -877,8 +888,8 @@ impl Icons {
     }
 
     /// Every icon name in the installed Papirus (64px and 48px dirs), sorted, for the picker.
-    pub fn all_names(&mut self) -> &[String] {
-        if self.all.is_none() {
+    pub fn all_names(&self) -> &[String] {
+        self.all.get_or_init(|| {
             let mut names = std::collections::BTreeSet::new();
             for t in &self.themes {
                 for s in SIZES {
@@ -894,9 +905,8 @@ impl Icons {
                     }
                 }
             }
-            self.all = Some(names.into_iter().collect());
-        }
-        self.all.as_deref().unwrap_or_default()
+            names.into_iter().collect()
+        })
     }
 
     pub fn config_path() -> PathBuf {
@@ -981,7 +991,7 @@ mod tests {
         std::fs::write(repo.join("settings.gradle.kts"), "").unwrap();
         std::fs::create_dir_all(&plain).unwrap();
         std::fs::write(plain.join("Cargo.toml"), "").unwrap();
-        let mut icons = Icons { themes: vec![], rules: Rules::defaults(), rules_mtime: None, pins: HashMap::new(), pin_dirs: HashMap::new(), uris: HashMap::new(), sessions: HashMap::new(), dirs: HashMap::new(), all: Some(vec![]), plain: None, write_files: false, migrated: None };
+        let mut icons = Icons { themes: vec![], rules: Rules::defaults(), rules_mtime: None, pins: HashMap::new(), pin_dirs: HashMap::new(), uris: Default::default(), sessions: Default::default(), dirs: Default::default(), all: OnceCell::from(vec![]), plain: OnceCell::new(), write_files: false, migrated: None };
         let s = |p: &Path| p.to_string_lossy().to_string();
         // a subfolder of the repo: the project type comes from the git root
         let d = icons.dir_info(&s(&sub));
@@ -1016,12 +1026,10 @@ mod survey {
         icons.rules = super::Rules::defaults();
         let t = std::time::Instant::now();
         icons.app_name("x");
-        println!("app names: {} in {:?}", icons.plain.as_ref().map_or(0, |p| p.len()), t.elapsed());
+        println!("app names: {} in {:?}", icons.plain.get().map_or(0, |p| p.len()), t.elapsed());
         let sessions = cs::Blocking::spawn(|b| cs::load_sessions(b)).join().unwrap();
-        // a first pass learns where the older pins are, as the app's first frame does
-        for s in &sessions {
-            icons.candidates(&s.id, s.cwd.as_deref().unwrap_or(""), &cs::title(s));
-        }
+        // where the older pins are, as the app learns it after a scan
+        icons.learn_pin_dirs(sessions.iter().map(|s| (s.id.as_str(), s.cwd.as_deref().unwrap_or(""))));
         for s in &sessions {
             let cwd = s.cwd.clone().unwrap_or_default();
             let title = cs::title(&s);
