@@ -433,6 +433,26 @@ enum Act {
     SubFold(u64, bool),
     /// how many of a tab's earlier sub tasks (its id) to list too
     SubMore(u64, usize),
+    /// an icon pinned to a session (its key, its folder), or None: back to the automatic one
+    Pin(String, String, Option<String>),
+    /// icons.toml in the user's text editor
+    EditIconRules,
+    /// recent sessions (their ids) to the trash, with an Undo
+    Trash(Vec<String>),
+    /// deleted sessions back from the trash
+    Restore(Vec<cs::trash::Entry>),
+    /// these trashed sessions deleted for good
+    EmptyTrash(Vec<cs::trash::Entry>),
+    /// a tab (its id) closed, the confirmation answered
+    CloseNow(u64),
+    /// a session deleted, the confirmation answered; its tab (id), if open, closes first
+    DeleteNow(String, Option<u64>),
+    /// SIGTERM to a process, or SIGKILL when forced, the confirmation answered
+    Kill(crate::sysmon::Proc, bool),
+    /// quit, the confirmation answered
+    QuitNow,
+    /// the new build in place of this one, tabs kept (the status bar's "New build · Restart")
+    Restart,
 }
 
 pub struct App {
@@ -1395,6 +1415,52 @@ impl App {
                     self.ui.tree_hidden = !self.ui.tree_hidden;
                     self.save_ui();
                 }
+                Act::Pin(key, cwd, icon) => self.icons.pin(&key, &cwd, icon),
+                Act::EditIconRules => {
+                    let mut cmd = std::process::Command::new(if MAC { "open" } else { "xdg-open" });
+                    if MAC {
+                        cmd.arg("-t");
+                    }
+                    cmd.arg(crate::icons::Icons::config_path());
+                    term::launch(cmd);
+                }
+                Act::Trash(ids) => {
+                    let list = self.sessions.iter().filter(|s| ids.contains(&s.id)).cloned().collect();
+                    self.trash(list, ctx);
+                }
+                Act::Restore(entries) => {
+                    self.restore(entries, ctx);
+                    self.refresh_cleanup_trash();
+                }
+                Act::EmptyTrash(entries) => {
+                    if self.demo {
+                        self.toast("Demo: nothing deleted".into(), ctx);
+                    } else {
+                        let failed = entries.iter().filter(|e| cs::trash::remove(e).is_err()).count();
+                        if failed > 0 {
+                            self.toast(format!("{failed} couldn't be deleted"), ctx);
+                        }
+                        self.refresh_cleanup_trash();
+                    }
+                }
+                Act::CloseNow(id) => {
+                    if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                        self.close(i);
+                    }
+                }
+                Act::DeleteNow(id, tab) => self.delete_now(id, tab, ctx),
+                Act::Kill(p, force) => match crate::sysmon::stop(p.pid, p.start, force) {
+                    Ok(()) if force => self.toast(format!("Killed “{}”", p.name), ctx),
+                    Ok(()) => self.stopping.push((p, self.clock.elapsed().as_secs_f64())),
+                    Err(e) => self.toast(format!("Couldn't kill “{}”: {e}", p.name), ctx),
+                },
+                Act::QuitNow => {
+                    self.allow_quit = true;
+                    #[cfg(target_os = "macos")]
+                    quit_guard::ALLOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Act::Restart => self.restart(ctx),
                 Act::NewDlg(dir) => {
                     let mut dirs: Vec<String> = vec![];
                     for s in &self.sessions {
@@ -3008,7 +3074,7 @@ impl App {
         restart
     }
 
-    fn icon_picker(&mut self, ctx: &egui::Context) {
+    fn icon_picker(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let Some(mut pick) = self.icon_pick.take() else { return };
         let pal = self.pal;
         let mut done = false;
@@ -3127,13 +3193,7 @@ impl App {
                     chosen = Some(None);
                 }
                 if ui.button("Edit icons.toml rules").clicked() {
-                    let path = crate::icons::Icons::config_path();
-                    let mut cmd = std::process::Command::new(if MAC { "open" } else { "xdg-open" });
-                    if MAC {
-                        cmd.arg("-t");
-                    }
-                    cmd.arg(path);
-                    term::launch(cmd);
+                    acts.push(Act::EditIconRules);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Close").clicked() {
@@ -3149,7 +3209,7 @@ impl App {
             done = true;
         }
         if let Some(c) = chosen {
-            self.icons.pin(&pick.key, &pick.cwd, c);
+            acts.push(Act::Pin(pick.key.clone(), pick.cwd.clone(), c));
             done = true;
         }
         if !done {
@@ -3488,7 +3548,7 @@ impl App {
 
     /// Clean up: the recent sessions with their size and age, picked with a quick filter or one by one, moved to the
     /// trash at once (then Undo, as for one); the trash, to restore a session from or to empty.
-    fn cleanup_dialog(&mut self, ctx: &egui::Context) {
+    fn cleanup_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let Some(mut c) = self.cleanup.take() else { return };
         let pal = self.pal;
         let now = chrono::Utc::now().timestamp();
@@ -3608,27 +3668,16 @@ impl App {
             }
         });
         close |= resp.should_close();
-        let places = cs::trash::Places::user();
         if delete {
-            let picked: Vec<Info> = list.into_iter().filter(|s| c.picked.contains(&s.id)).collect();
+            acts.push(Act::Trash(list.iter().filter(|s| c.picked.contains(&s.id)).map(|s| s.id.clone()).collect()));
             // the dialog goes, so the Undo under it shows
             close = true;
-            self.trash(picked, ctx);
         }
         if let Some(e) = restore {
-            self.restore(vec![e], ctx);
-            c.trash = cs::trash::list(&places);
+            acts.push(Act::Restore(vec![e]));
         }
         if empty {
-            if self.demo {
-                self.toast("Demo: nothing deleted".into(), ctx);
-            } else {
-                let failed = c.trash.iter().filter(|e| cs::trash::remove(e).is_err()).count();
-                if failed > 0 {
-                    self.toast(format!("{failed} couldn't be deleted"), ctx);
-                }
-                c.trash = cs::trash::list(&places);
-            }
+            acts.push(Act::EmptyTrash(c.trash.clone()));
             c.empty_ask = false;
         }
         if close {
@@ -3685,8 +3734,33 @@ impl App {
         self.last_scan = -100.0;
     }
 
-    /// "Quit?" and "Close this terminal?" while Claude is working: Enter confirms, Esc or Cancel keeps it running
-    fn confirm_dialogs(&mut self, ctx: &egui::Context) {
+    /// The Clean up dialog's trash, read again after a Restore or Empty.
+    fn refresh_cleanup_trash(&mut self) {
+        if let Some(c) = &mut self.cleanup {
+            c.trash = cs::trash::list(&cs::trash::Places::user());
+        }
+    }
+
+    /// A session deleted once confirmed. In an open tab: the tab closes, and tick() moves it to the trash once its
+    /// claude is gone (its registry entry may go before its last write) and nothing else has it open.
+    fn delete_now(&mut self, id: String, tab: Option<u64>, ctx: &egui::Context) {
+        let Some(s) = self.sessions.iter().find(|s| s.id == id).cloned() else { return };
+        match tab {
+            Some(t) => {
+                // its tab closed meanwhile: nothing deleted, as the confirmation said the tab closes first
+                let Some(i) = self.tabs.iter().position(|x| x.id == t) else { return };
+                let path = s.path.clone();
+                let claude = self.claudes.iter().find(|(_, p)| **p == path).and_then(|(&pid, _)| Some((pid, crate::sysmon::start_of(pid)?)));
+                self.close(i);
+                self.close_then_delete.push((id, term::clock(), claude));
+            }
+            None => self.trash(vec![s], ctx),
+        }
+    }
+
+    /// "Quit?" and "Close this terminal?" while Claude is working: Enter confirms, Esc or Cancel keeps it running.
+    /// What a confirmation decides goes into `acts`.
+    fn confirm_dialogs(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let pal = self.pal;
         if self.quit_ask {
             let busy: Vec<String> = self.tabs.iter().filter_map(|t| Some(format!("•  “{}”: {}", self.tab_title(t), t.at_stake()?))).collect();
@@ -3700,10 +3774,7 @@ impl App {
             match confirm(ctx, &pal, "quit", "Quit Claude Sessions?", &body, hint, "Quit", false) {
                 Some(true) => {
                     self.quit_ask = false;
-                    self.allow_quit = true;
-                    #[cfg(target_os = "macos")]
-                    quit_guard::ALLOW.store(true, std::sync::atomic::Ordering::Relaxed);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    acts.push(Act::QuitNow);
                 }
                 Some(false) => {
                     self.quit_ask = false;
@@ -3726,7 +3797,7 @@ impl App {
             match confirm(ctx, &pal, "close", "Close this terminal?", &body, hint, "Close", false) {
                 Some(true) => {
                     self.close_ask = None;
-                    self.close(i);
+                    acts.push(Act::CloseNow(id));
                     self.refocus_terminal();
                 }
                 Some(false) => {
@@ -3757,16 +3828,7 @@ impl App {
             let (q, action) = if tab.is_some() { ("Close and delete this session?", "Close and delete") } else { ("Delete this session?", "Delete") };
             match confirm(ctx, &pal, "delete", q, &body, &hint, action, true) {
                 Some(true) => {
-                    if let Some(i) = tab_i {
-                        // its claude quits on the hang-up: tick() moves it to the trash once that process is gone (its
-                        // registry entry may go before its last write) and nothing else has it open
-                        let path = s.path.clone();
-                        let claude = self.claudes.iter().find(|(_, p)| **p == path).and_then(|(&pid, _)| Some((pid, crate::sysmon::start_of(pid)?)));
-                        self.close(i);
-                        self.close_then_delete.push((id, term::clock(), claude));
-                    } else {
-                        self.trash(vec![s], ctx);
-                    }
+                    acts.push(Act::DeleteNow(id, tab));
                     self.refocus_terminal();
                 }
                 Some(false) => self.refocus_terminal(),
@@ -3790,11 +3852,7 @@ impl App {
             };
             match confirm(ctx, &pal, "kill", &title, &body, hint, if k.force { "Force kill" } else { "Kill" }, false) {
                 Some(true) => {
-                    match crate::sysmon::stop(k.p.pid, k.p.start, k.force) {
-                        Ok(()) if k.force => self.toast(format!("Killed “{name}”"), ctx),
-                        Ok(()) => self.stopping.push((k.p.clone(), self.clock.elapsed().as_secs_f64())),
-                        Err(e) => self.toast(format!("Couldn't kill “{name}”: {e}"), ctx),
-                    }
+                    acts.push(Act::Kill(k.p.clone(), k.force));
                     self.refocus_terminal();
                 }
                 Some(false) => self.refocus_terminal(),
@@ -4116,7 +4174,7 @@ impl App {
             .frame(egui::Frame::new().fill(pal.bg_title).stroke(Stroke::new(1.0, pal.border)))
             .show(ui, |ui| {
                 if self.status_bar(ui) {
-                    self.restart(&ctx);
+                    acts.push(Act::Restart);
                 }
             });
         if self.ui.tree_hidden {
@@ -4177,9 +4235,9 @@ impl App {
             self.term_panel(ui, &ctx, &pal);
         }
         self.new_dialog(&ctx, &mut acts);
-        self.icon_picker(&ctx);
-        self.cleanup_dialog(&ctx);
-        self.confirm_dialogs(&ctx);
+        self.icon_picker(&ctx, &mut acts);
+        self.cleanup_dialog(&ctx, &mut acts);
+        self.confirm_dialogs(&ctx, &mut acts);
         // the Undo of the last delete, with the toast above it when both show
         let undo_shown = self.undo.as_ref().is_some_and(|(_, t)| now - t < UNDO_SECS);
         if let Some((entries, _)) = self.undo.as_ref().filter(|_| undo_shown) {
@@ -4260,6 +4318,84 @@ mod rule_tests {
     use super::*;
 
     /// Rules in CLAUDE.md that the compiler doesn't check: a pattern, and what to write instead.
+    /// Drawing only records what the person did, as an Act; `apply` (after the frame is drawn) and `tick` change the
+    /// tabs, the sessions' files, processes and pins. Follows the `self.name(…)` calls from `draw` through app.rs
+    /// (`apply` excluded) and looks for those changes in every method reached.
+    #[test]
+    fn drawing_only_records_acts() {
+        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app.rs")).unwrap();
+        // the methods' lines: from "    fn name" to the next "    }" (impl blocks are indented 4)
+        let mut bodies: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
+        let mut cur: Option<String> = None;
+        for (n, l) in src.lines().enumerate() {
+            if let Some(rest) = l.strip_prefix("    fn ").or_else(|| l.strip_prefix("    pub fn ")) {
+                cur = Some(rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect());
+            }
+            if let Some(name) = &cur {
+                bodies.entry(name.clone()).or_default().push((n + 1, l));
+            }
+            if l == "    }" {
+                cur = None;
+            }
+        }
+        let calls = |l: &str| -> Vec<String> {
+            let mut v = vec![];
+            let mut rest = l;
+            while let Some(i) = rest.find("self.") {
+                rest = &rest[i + 5..];
+                let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if rest[id.len()..].starts_with('(') {
+                    v.push(id);
+                }
+            }
+            v
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut todo = vec!["draw".to_string()];
+        while let Some(f) = todo.pop() {
+            if f == "apply" || !seen.insert(f.clone()) {
+                continue;
+            }
+            for (_, l) in bodies.get(&f).into_iter().flatten() {
+                todo.extend(calls(l));
+            }
+        }
+        // the walk reached the dialogs: it isn't vacuous
+        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar"] {
+            assert!(seen.contains(f), "draw no longer reaches {f}: update this test");
+        }
+        let effects = [
+            ("self.open(", "push Act::Open"),
+            ("self.close(", "push Act::Close (asks first) or Act::CloseNow"),
+            ("self.trash(", "push Act::Trash or Act::DeleteNow"),
+            ("self.delete_now(", "push Act::DeleteNow"),
+            ("self.restore(", "push Act::Restore or Act::Undo"),
+            ("self.restart(", "push Act::Restart"),
+            ("self.quit_for_real(", "push Act::Quit"),
+            ("allow_quit = true", "push Act::QuitNow"),
+            ("close_then_delete.push(", "push Act::DeleteNow"),
+            ("self.icons.pin(", "push Act::Pin"),
+            ("sysmon::stop(", "push Act::Kill"),
+            ("cs::trash::delete(", "push Act::Trash"),
+            ("cs::trash::remove(", "push Act::EmptyTrash"),
+            ("cs::trash::restore(", "push Act::Restore"),
+            ("cs::trash::purge(", "leave it to tick"),
+            ("term::launch(", "push Act::OpenDir or Act::EditIconRules"),
+        ];
+        let mut found = vec![];
+        for f in &seen {
+            for (n, l) in bodies.get(f).into_iter().flatten() {
+                for (pat, fix) in effects {
+                    if l.contains(pat) {
+                        found.push(format!("src/app.rs:{n} (fn {f}, drawn every frame): {pat} → {fix}"));
+                    }
+                }
+            }
+        }
+        found.sort();
+        assert!(found.is_empty(), "drawing changes state; record an Act instead:\n{}", found.join("\n"));
+    }
+
     #[test]
     fn sources_follow_the_rules() {
         let rules = [
