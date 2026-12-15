@@ -733,22 +733,22 @@ pub fn own_colors_path() -> std::path::PathBuf {
     format!("{base}/claude-sessions/terminal.toml").into()
 }
 
-/// terminal.toml's colors (`text`) over `pal`; Err (what's wrong in it) changes nothing.
+/// terminal.toml's colors (`text`) over `pal`; Err (what's wrong in it: a bad file, an unknown key, a value
+/// that isn't a color) changes nothing.
 pub fn own_colors(pal: &mut Palette, text: &str) -> Result<(), String> {
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Own {
         foreground: Option<String>,
         background: Option<String>,
     }
-    let own: Own = match toml::from_str(text) {
-        Ok(o) => o,
-        Err(e) => return Err(e.message().to_string()),
+    let own: Own = toml::from_str(text).map_err(|e| e.message().to_string())?;
+    let color = |key: &str, v: &Option<String>| {
+        let Some(v) = v.as_deref() else { return Ok(None) };
+        let h = v.trim().trim_start_matches('#');
+        parse_hex(if h.len() == 8 { h.get(..6).unwrap_or(h) } else { h }).map(Some).ok_or_else(|| format!("{key} = \"{v}\" isn't a #RRGGBB color"))
     };
-    let color = |v: &Option<String>| {
-        let h = v.as_deref()?.trim().trim_start_matches('#');
-        parse_hex(if h.len() == 8 { h.get(..6)? } else { h })
-    };
-    let (fg, bg) = (color(&own.foreground), color(&own.background));
+    let (fg, bg) = (color("foreground", &own.foreground)?, color("background", &own.background)?);
     if let Some(c) = fg {
         pal.fg = c;
     }
@@ -2214,9 +2214,11 @@ mod own_color_tests {
         assert_eq!(pal.bg, Color32::from_rgb(0x08, 0x08, 0x08));
         assert_eq!(pal.fg_faint, mix(pal.fg, pal.bg, 0.5));
         assert_eq!(pal.faint[1], mix(pal.ansi[1], pal.bg, 0.5));
-        // a bad value or file changes nothing
+        // a bad value, key or file is an error and changes nothing
         let before = (pal.fg, pal.bg);
-        own_colors(&mut pal, "foreground = \"blue\"").unwrap();
+        assert!(own_colors(&mut pal, "foreground = \"blue\"").is_err());
+        assert!(own_colors(&mut pal, "foreground = \"#CDD0D5\"\nbackground = \"#08080\"").is_err());
+        assert!(own_colors(&mut pal, "backgrond = \"#080808\"").is_err());
         assert!(own_colors(&mut pal, "foreground = ").is_err());
         assert_eq!((pal.fg, pal.bg), before);
     }

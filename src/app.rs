@@ -787,8 +787,14 @@ impl Model {
             return None;
         }
         self.colors_mtime = mtime;
+        // gone: the look alone; there but unreadable (not UTF-8, no permission): an error like a bad value
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Some(Err(e.to_string())),
+        };
         let mut pal = self.tpal_base.clone();
-        let read = term::own_colors(&mut pal, &std::fs::read_to_string(path).unwrap_or_default());
+        let read = term::own_colors(&mut pal, &text);
         if read.is_ok() {
             self.tpal = pal;
         }
@@ -5449,6 +5455,10 @@ mod color_reload_tests {
         write("foreground = ");
         assert!(matches!(m.reload_colors(), Some(Err(_))));
         assert_eq!(m.tpal.fg, light, "an error keeps the colors");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, b"# caf\xe9\nforeground = \"#000000\"\n").unwrap();
+        assert!(matches!(m.reload_colors(), Some(Err(_))), "a file that isn't UTF-8 is an error, not an empty file");
+        assert_eq!(m.tpal.fg, light);
         std::fs::remove_file(&file).unwrap();
         assert_eq!(m.reload_colors(), Some(Ok(())));
         assert_eq!((m.tpal.fg, m.tpal.bg), (look.fg, look.bg));
