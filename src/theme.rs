@@ -2,7 +2,7 @@
 //! fonts: Google Sans Medium for the UI, the Konsole profile's RobotoMono Nerd Font for the terminal.
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, TextStyle, vec2};
-use eframe::epaint::text::Blob;
+use eframe::epaint::text::{Blob, FontTweak, VariationCoords};
 use std::sync::Arc;
 
 pub const fn hex(c: u32) -> Color32 {
@@ -106,13 +106,19 @@ fn system_mono() -> Option<Blob> {
     font_file("/System/Library/Fonts/SFNSMono.ttf")
 }
 
+/// The UI font at Medium. Google Sans as Google ships it now is one variable font for every weight, which draws
+/// at its default, Regular, unless asked for another; a static Medium file has no weight axis and ignores this.
+fn ui_font_data(b: Blob) -> FontData {
+    FontData::from_blob(b, 0).tweak(FontTweak { coords: VariationCoords::new([(b"wght", 500.0)]), ..Default::default() })
+}
+
 /// `mono_pattern`: the terminal font as a fontconfig pattern (from the Konsole profile), else RobotoMono Nerd Font.
 pub fn install_fonts(ctx: &egui::Context, mono_pattern: Option<&str>) {
     let mut fonts = FontDefinitions::default();
     let home = std::env::var("HOME").unwrap_or_default();
     let ui_font = font_file(&format!("{home}/.local/share/fonts/GoogleSans/GoogleSans-Medium.ttf")).or_else(|| fc_file("Google Sans:style=Medium"));
     if let Some(b) = ui_font {
-        fonts.font_data.insert("ui".into(), Arc::new(FontData::from_blob(b, 0)));
+        fonts.font_data.insert("ui".into(), Arc::new(ui_font_data(b)));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ui".into());
     }
     let pattern = mono_pattern.unwrap_or("RobotoMono Nerd Font:style=Medium");
@@ -208,4 +214,16 @@ pub fn apply(ctx: &egui::Context, pal: &Palette) {
         s.spacing.menu_margin = Margin::same(4);
         s.spacing.interact_size.y = 24.0;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The UI font is Medium also when it is a variable font (fontconfig gives the one file for every weight)
+    #[test]
+    fn the_ui_font_is_medium() {
+        let ui = ui_font_data(Arc::new(Vec::<u8>::new()));
+        assert_eq!(ui.tweak.coords, VariationCoords::new([(b"wght", 500.0)]));
+    }
 }
