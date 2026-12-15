@@ -536,17 +536,25 @@ struct Outside {
     /// None: the programs run (a tab's shell, the file manager, the editor). Some: they're listed here instead, and
     /// a tab runs `cat`
     started: Option<Vec<String>>,
+    /// the terminal's own colors (terminal.toml), read at start and again when it changes; None: the look alone
+    colors_file: Option<PathBuf>,
 }
 
 impl Outside {
     fn user(demo: bool) -> Outside {
-        Outside { places: cs::trash::Places::user(), tabs_file: (!demo).then(state_file), write_icons: !demo, started: None }
+        Outside {
+            places: cs::trash::Places::user(),
+            tabs_file: (!demo).then(state_file),
+            write_icons: !demo,
+            started: None,
+            colors_file: Some(term::own_colors_path()),
+        }
     }
 
     /// A test's: its sessions and trash in `places`, nothing kept, programs listed instead of started.
     #[cfg(test)]
     fn test(places: cs::trash::Places) -> Outside {
-        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]) }
+        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]), colors_file: None }
     }
 
     /// Opens what the person asked for (a folder, icons.toml) in its program.
@@ -601,6 +609,9 @@ impl Owned<Option<&'static crate::ptyd::Client>> {
 struct Model {
     pal: Palette,
     tpal: term::Palette,
+    /// the terminal's look before terminal.toml's colors (Ghostty's or Konsole's), and that file's mtime when last read
+    tpal_base: term::Palette,
+    colors_mtime: Option<std::time::SystemTime>,
     sessions: Vec<Info>,
     elsewhere: HashMap<String, u32>,
     last_scan: f64,
@@ -715,16 +726,15 @@ impl Model {
     fn new(ctx: &egui::Context, konsole: Option<&term::KonsoleLook>, out: Outside, demo: bool, real_tasks: bool) -> Model {
         let pal = Palette::default();
         let write_icons = out.write_icons;
-        Model {
+        let tpal = match konsole {
+            Some(k) => term::Palette { selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..k.palette.clone() },
+            None => term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
+        };
+        let mut m = Model {
         pal,
-        tpal: {
-            let mut t = match konsole {
-                Some(k) => term::Palette { selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..k.palette.clone() },
-                None => term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
-            };
-            term::apply_own_colors(&mut t);
-            t
-        },
+        tpal_base: tpal.clone(),
+        tpal,
+        colors_mtime: None,
         sessions: vec![],
         elsewhere: HashMap::new(),
         last_scan: -100.0,
@@ -761,8 +771,30 @@ impl Model {
         stopping: vec![],
         stop_check: 0.0,
         claudes: HashMap::new(),
+        };
+        if let Some(Err(e)) = m.reload_colors() {
+            eprintln!("terminal.toml: {e}");
         }
+        m
     }
+
+    /// The terminal's colors again when terminal.toml changed (or went) since it was last read: Some then. An error
+    /// in it keeps the colors as they were.
+    fn reload_colors(&mut self) -> Option<Result<(), String>> {
+        let path = self.out.colors_file.as_ref()?;
+        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if mtime == self.colors_mtime {
+            return None;
+        }
+        self.colors_mtime = mtime;
+        let mut pal = self.tpal_base.clone();
+        let read = term::own_colors(&mut pal, &std::fs::read_to_string(path).unwrap_or_default());
+        if read.is_ok() {
+            self.tpal = pal;
+        }
+        Some(read)
+    }
+
     fn info(&self, session: &Option<String>) -> Option<&Info> {
         let id = session.as_deref()?;
         self.sessions.iter().find(|s| s.id == id)
@@ -4219,11 +4251,17 @@ impl App {
                 self.m.tabs[s].attention = false;
             }
         }
+        // icons.toml and terminal.toml, read again when they change
         if now - self.m.last_icon_check > 2.0 {
             self.m.last_icon_check = now;
             match self.m.icons.reload_if_changed() {
                 Some(Ok(())) => self.v.toast("Reloaded the icon rules (icons.toml)".into(), ctx),
                 Some(Err(e)) => self.v.toast(e, ctx),
+                None => {}
+            }
+            match self.m.reload_colors() {
+                Some(Ok(())) => self.v.toast("Reloaded the terminal colors (terminal.toml)".into(), ctx),
+                Some(Err(e)) => self.v.toast(format!("terminal.toml has an error, keeping the old colors: {e}"), ctx),
                 None => {}
             }
         }
@@ -5377,5 +5415,43 @@ mod act_tests {
         for real in [format!("Outside::{}(", "user"), format!("Places::{}(", "user"), format!("App::{}(", "new"), format!("Icons::new({})", "true")] {
             assert!(!tests.contains(&real), "an Act test reaches the user's own files through {real}: use fn t");
         }
+    }
+}
+
+#[cfg(test)]
+mod color_reload_tests {
+    use super::*;
+
+    /// terminal.toml is read again when it changes: its colors over the look, an error keeps them, the file gone
+    /// leaves the look's own
+    #[test]
+    fn terminal_colors_follow_their_file() {
+        let dir = std::env::temp_dir().join(format!("csa-colors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("terminal.toml");
+        let mut out = Outside::test(cs::trash::Places { claude: dir.join("claude"), trash: dir.join("trash") });
+        out.colors_file = Some(file.clone());
+        // the mtime moves on the kernel's coarse clock: a few ms apart, so each write is a change
+        let write = |text: &str| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&file, text).unwrap();
+        };
+        write("background = \"#181818\"\n");
+        let mut m = Model::new(&egui::Context::default(), None, out, false, false);
+        let look = m.tpal_base.clone();
+        let light = Color32::from_rgb(0xe0, 0xe3, 0xe8);
+        assert_eq!(m.tpal.bg, Color32::from_rgb(0x18, 0x18, 0x18), "read at start");
+        assert_eq!(m.reload_colors(), None, "unchanged");
+        write("foreground = \"#E0E3E8\"\n");
+        assert_eq!(m.reload_colors(), Some(Ok(())));
+        assert_eq!((m.tpal.fg, m.tpal.bg), (light, look.bg), "the background it no longer sets is the look's again");
+        write("foreground = ");
+        assert!(matches!(m.reload_colors(), Some(Err(_))));
+        assert_eq!(m.tpal.fg, light, "an error keeps the colors");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(m.reload_colors(), Some(Ok(())));
+        assert_eq!((m.tpal.fg, m.tpal.bg), (look.fg, look.bg));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -726,16 +726,15 @@ impl KonsoleLook {
 
 /// The app's own terminal colors, over the Ghostty (macOS) or Konsole look:
 /// ~/.config/claude-sessions/terminal.toml with `foreground` and/or `background` as "#RRGGBB" (or "#RRGGBBAA",
-/// the alpha ignored: the terminal is opaque). Read at start. Dim text follows them as in Ghostty: halfway to
-/// the background.
-pub fn apply_own_colors(pal: &mut Palette) {
+/// the alpha ignored: the terminal is opaque). Read at start and again when it changes (App::tick). Dim text
+/// follows them as in Ghostty: halfway to the background.
+pub fn own_colors_path() -> std::path::PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{}/.config", std::env::var("HOME").unwrap_or_default()));
-    if let Ok(text) = std::fs::read_to_string(format!("{base}/claude-sessions/terminal.toml")) {
-        own_colors(pal, &text);
-    }
+    format!("{base}/claude-sessions/terminal.toml").into()
 }
 
-fn own_colors(pal: &mut Palette, text: &str) {
+/// terminal.toml's colors (`text`) over `pal`; Err (what's wrong in it) changes nothing.
+pub fn own_colors(pal: &mut Palette, text: &str) -> Result<(), String> {
     #[derive(serde::Deserialize)]
     struct Own {
         foreground: Option<String>,
@@ -743,7 +742,7 @@ fn own_colors(pal: &mut Palette, text: &str) {
     }
     let own: Own = match toml::from_str(text) {
         Ok(o) => o,
-        Err(e) => return eprintln!("terminal.toml: {}", e.message()),
+        Err(e) => return Err(e.message().to_string()),
     };
     let color = |v: &Option<String>| {
         let h = v.as_deref()?.trim().trim_start_matches('#');
@@ -762,6 +761,7 @@ fn own_colors(pal: &mut Palette, text: &str) {
     if fg.is_some() || bg.is_some() {
         pal.fg_faint = mix(pal.fg, pal.bg, 0.5);
     }
+    Ok(())
 }
 
 /// The user's Ghostty config files, joined (later lines win, as in Ghostty); None without any.
@@ -2209,15 +2209,15 @@ mod own_color_tests {
     #[test]
     fn own_colors_over_the_look() {
         let mut pal = Palette::default();
-        own_colors(&mut pal, "foreground = \"A9B7C6FF\"\nbackground = \"#080808\"\n");
+        own_colors(&mut pal, "foreground = \"A9B7C6FF\"\nbackground = \"#080808\"\n").unwrap();
         assert_eq!(pal.fg, Color32::from_rgb(0xa9, 0xb7, 0xc6));
         assert_eq!(pal.bg, Color32::from_rgb(0x08, 0x08, 0x08));
         assert_eq!(pal.fg_faint, mix(pal.fg, pal.bg, 0.5));
         assert_eq!(pal.faint[1], mix(pal.ansi[1], pal.bg, 0.5));
         // a bad value or file changes nothing
         let before = (pal.fg, pal.bg);
-        own_colors(&mut pal, "foreground = \"blue\"");
-        own_colors(&mut pal, "foreground = ");
+        own_colors(&mut pal, "foreground = \"blue\"").unwrap();
+        assert!(own_colors(&mut pal, "foreground = ").is_err());
         assert_eq!((pal.fg, pal.bg), before);
     }
 }
