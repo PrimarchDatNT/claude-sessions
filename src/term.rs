@@ -96,6 +96,7 @@ pub struct Terminal {
     pub focus_next: bool,
     shown: Arc<AtomicBool>,
     rows: RowCache,
+    spin: Spin,
     /// waits for the PTY reader thread to end (after Msg::Shutdown)
     reader: Option<Box<dyn FnOnce() + Send>>,
     /// the context the waker asks for frames, if there's a window (`rebind`)
@@ -105,24 +106,45 @@ pub struct Terminal {
 /// The braille spinner (Node's ora `dots`) drawn in place of the star of Claude's spinner line.
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-/// Whether a row is Claude's spinner line (`✻ Calculating… (12s · ↓ 300 tokens)`): at its start a star of the
-/// animation (`*` in place of `✳` off macOS) and a space, then a word or words ending in an ellipsis. The line
-/// that closes a turn (`✻ Baked for 3s`) has none, so it stays a star.
-/// shortcut: told by its text alone, so another program's line of that shape (`* Building…`) turns too.
+/// Whether a row has the shape of Claude's spinner line (`✻ Calculating… (12s · ↓ 300 tokens)`): at its start a
+/// star of the animation (`*` in place of `✳` off macOS), a space, then a word. Whether it is live is `Spin`'s.
 fn is_claude_spinner(row: &[CellLook]) -> bool {
-    let [star, rest @ ..] = row else { return false };
-    if star.col != 0 || !"·✢✳*✶✻✽".contains(star.c) || rest.first().is_none_or(|c| c.col != 2) {
-        return false;
+    match row {
+        [star, word, ..] => star.col == 0 && "·✢✳*✶✻✽".contains(star.c) && word.col == 2 && word.c.is_alphabetic(),
+        _ => false,
     }
-    // blank cells aren't in the row: words with spaces between are letters with gaps
-    for (i, c) in rest.iter().enumerate() {
-        match c.c {
-            '…' => return i > 0,
-            ch if ch.is_alphabetic() || ch == '-' || ch == '\'' => {}
-            _ => return false,
+}
+
+/// Claude's spinner line as seen over the frames: its words (up to the ellipsis or the parenthesis) and its star,
+/// and when that star last changed.
+struct Spin {
+    word: String,
+    star: char,
+    /// the times of the star's last two changes, older first
+    changed: [f64; 2],
+}
+
+impl Default for Spin {
+    fn default() -> Self {
+        Self { word: String::new(), star: ' ', changed: [f64::NEG_INFINITY; 2] }
+    }
+}
+
+impl Spin {
+    /// The braille frame to draw in place of the star of a spinner-shaped `row` at `now`, or None: its star
+    /// hasn't changed twice since its words were first seen, the last time within the last second, so Claude
+    /// isn't animating it (the line that closes a turn,
+    /// a claude stopped or gone mid-turn, another program's line of that shape, reduced motion).
+    fn frame(&mut self, row: &[CellLook], now: f64) -> Option<char> {
+        let word: String = row[1..].iter().map(|c| c.c).take_while(|&c| c != '…' && c != '(').collect();
+        if word != self.word {
+            *self = Self { word, star: row[0].c, ..Self::default() };
+        } else if row[0].c != self.star {
+            self.star = row[0].c;
+            self.changed = [self.changed[1], now];
         }
+        (self.changed[0].is_finite() && now - self.changed[1] < 1.0).then(|| SPINNER[(now / 0.08) as usize % SPINNER.len()])
     }
-    false
 }
 
 /// Seconds since the app started, on a clock that goes on across windows (egui's input time starts again with
@@ -1002,6 +1024,7 @@ impl Terminal {
             focus_next: true,
             shown,
             rows: RowCache::default(),
+            spin: Spin::default(),
             reader: Some(reader),
             repaint,
         })
@@ -1497,15 +1520,15 @@ impl Terminal {
             }
             (content.cursor, content.mode, offset)
         };
-        // Claude's spinner line: its star drawn as a braille spinner, turning on the app's own clock
-        let frame = SPINNER[(clock() / 0.08) as usize % SPINNER.len()];
-        let mut spinning = false;
-        for row in grid.iter_mut().filter(|r| is_claude_spinner(r)) {
-            row[0].c = frame;
-            spinning = true;
-        }
-        if spinning {
-            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        // Claude's spinner line, the lowest on screen and not in the scrollback: its star drawn as a braille
+        // spinner, turning on the app's own clock, while Claude animates it
+        if offset == 0 {
+            if let Some(row) = grid.iter_mut().rev().find(|r| is_claude_spinner(r)) {
+                if let Some(frame) = self.spin.frame(row, clock()) {
+                    row[0].c = frame;
+                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                }
+            }
         }
 
         // second pass half a device pixel right at half opacity: against Ghostty with font-thicken (same text,
@@ -2386,38 +2409,69 @@ mod paint_tests {
         assert_eq!(cached, fresh);
     }
 
-    /// Claude's spinner line turns as a braille spinner, nothing else does: not the line that closes a turn, a
-    /// star elsewhere in a line, or text that only ends in an ellipsis.
+    fn row(text: &str) -> Vec<CellLook> {
+        let look = |(col, c)| CellLook { col, c, zw: None, fg: Color32::WHITE, bg: Color32::BLACK, bold: false, underline: false, wide: false };
+        (0u16..).zip(text.chars()).filter(|&(_, c)| c != ' ').map(look).collect()
+    }
+
+    /// The shape of Claude's spinner line, also with a todo's words (digits, punctuation) or wrapped before the
+    /// ellipsis; nothing that doesn't start that way.
+    #[test]
+    fn claude_spinner_shape() {
+        let yes = ["✻ Calculating… (1m 34s · ↓ 749 tokens)", "✶ Adding tests for term.rs… (1m 3s)", "* Running `cargo test`…", "· Updating a very long"];
+        for t in yes {
+            assert!(is_claude_spinner(&row(t)), "{t}");
+        }
+        for t in ["  ✻ Calculating…", "✻Calculating…", "✻ (12s…", "✻ 3 files…", "● off  $67.48", "✻", ""] {
+            assert!(!is_claude_spinner(&row(t)), "{t}");
+        }
+    }
+
+    /// Only a star Claude is animating turns: not a line that stopped changing (a claude stopped or gone
+    /// mid-turn), not the line that closes the turn in its place, not a line seen once.
+    #[test]
+    fn only_a_live_spinner_turns() {
+        let mut spin = Spin::default();
+        assert_eq!(spin.frame(&row("✻ Calculating… (1s)"), 10.0), None, "seen once");
+        assert_eq!(spin.frame(&row("✶ Calculating… (1s)"), 10.1), None, "changed once");
+        assert!(spin.frame(&row("✳ Calculating… (2s)"), 10.2).is_some());
+        assert!(spin.frame(&row("✳ Calculating… (2s)"), 11.1).is_some(), "the star repeats at the animation's ends");
+        assert_eq!(spin.frame(&row("✳ Calculating… (2s)"), 11.3), None, "stopped mid-turn");
+        let mut spin = Spin::default();
+        spin.frame(&row("✻ Calculating…"), 10.0);
+        spin.frame(&row("✶ Calculating…"), 10.1);
+        spin.frame(&row("✳ Calculating…"), 10.2);
+        assert_eq!(spin.frame(&row("✻ Baked for 3s"), 10.3), None, "the closing line in its place");
+    }
+
+    /// On screen, a live spinner's star is a braille frame, and the closing line above it keeps its star.
     #[test]
     fn claude_spinner_is_drawn_as_braille() {
-        let row = |text: &str| -> Vec<CellLook> {
-            let look = |(col, c)| CellLook { col, c, zw: None, fg: Color32::WHITE, bg: Color32::BLACK, bold: false, underline: false, wide: false };
-            (0u16..).zip(text.chars()).filter(|&(_, c)| c != ' ').map(look).collect()
-        };
-        for yes in ["✻ Calculating… (1m 34s · ↓ 749 tokens)", "* Compacting conversation…", "· Thinking…", "✽ Self-checking…"] {
-            assert!(is_claude_spinner(&row(yes)), "{yes}");
-        }
-        for no in ["✻ Baked for 3s", "✻ Welcome to Claude Code!", "  ✻ Calculating…", "✻Calculating…", "✻ (12s…", "✻ …", "● off  $67.48", ""] {
-            assert!(!is_claude_spinner(&row(no)), "{no}");
-        }
-        // on screen: the spinner's star is a braille frame, the closing line's star stays
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx, None);
         let mut term = Terminal::spawn(&ctx, "/bin/sleep", &["60".into()], "/", HashMap::new()).unwrap();
         let (font, bold) = (crate::theme::mono(13.5), crate::theme::mono_bold(13.5));
         let pal = Palette::default();
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))), ..Default::default() };
+        let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))), ..Default::default() };
         let mut parser: Processor = Processor::new();
-        parser.advance(&mut *term.term.lock(), "✻ Baked for 3s\r\n\r\n\x1b[32m✻ Calculating… \x1b[0m(3s · ↓ 10 tokens)".as_bytes());
-        let mut out = ctx.run_ui(input, |ui| {
-            egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
-                term.ui(ui, &font, &bold, &pal, true);
+        let mut frame = |term: &mut Terminal, bytes: &str| {
+            parser.advance(&mut *term.term.lock(), bytes.as_bytes());
+            let mut out = ctx.run_ui(input(), |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                    term.ui(ui, &font, &bold, &pal, true);
+                });
             });
-        });
-        out.textures_delta.clear();
-        let texts = drawn(&out);
+            out.textures_delta.clear();
+            drawn(&out)
+        };
+        let texts = frame(&mut term, "✻ Baked for 3s\r\n\r\n\x1b[32m✻ Calculating… \x1b[0m(3s · ↓ 10 tokens)");
+        let braille = |texts: &[String]| texts.iter().any(|t| t.chars().any(|c| SPINNER.contains(&c)));
+        assert!(!braille(&texts), "not yet seen animating: {texts:?}");
+        frame(&mut term, "\r\x1b[32m✶");
+        let texts = frame(&mut term, "\r\x1b[32m✳");
         assert!(texts.iter().any(|t| t.contains(" Calculating…") && t.chars().any(|c| SPINNER.contains(&c))), "{texts:?}");
-        assert!(!texts.iter().any(|t| t.contains("✻ Calculating")), "{texts:?}");
+        // ✻ ✶ ✳ come from a fallback font, each drawn alone
+        assert!(!texts.iter().any(|t| t.ends_with("\"✳\"")), "{texts:?}");
         assert!(texts.iter().any(|t| t.ends_with("\"✻\"")), "the closing line's star stays: {texts:?}");
     }
 
