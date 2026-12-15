@@ -102,6 +102,29 @@ pub struct Terminal {
     repaint: Arc<std::sync::Mutex<Option<egui::Context>>>,
 }
 
+/// The braille spinner (Node's ora `dots`) drawn in place of the star of Claude's spinner line.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// Whether a row is Claude's spinner line (`✻ Calculating… (12s · ↓ 300 tokens)`): at its start a star of the
+/// animation (`*` in place of `✳` off macOS) and a space, then a word or words ending in an ellipsis. The line
+/// that closes a turn (`✻ Baked for 3s`) has none, so it stays a star.
+/// shortcut: told by its text alone, so another program's line of that shape (`* Building…`) turns too.
+fn is_claude_spinner(row: &[CellLook]) -> bool {
+    let [star, rest @ ..] = row else { return false };
+    if star.col != 0 || !"·✢✳*✶✻✽".contains(star.c) || rest.first().is_none_or(|c| c.col != 2) {
+        return false;
+    }
+    // blank cells aren't in the row: words with spaces between are letters with gaps
+    for (i, c) in rest.iter().enumerate() {
+        match c.c {
+            '…' => return i > 0,
+            ch if ch.is_alphabetic() || ch == '-' || ch == '\'' => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Seconds since the app started, on a clock that goes on across windows (egui's input time starts again with
 /// each window, see `Terminal::rebind`).
 pub fn clock() -> f64 {
@@ -1474,6 +1497,16 @@ impl Terminal {
             }
             (content.cursor, content.mode, offset)
         };
+        // Claude's spinner line: its star drawn as a braille spinner, turning on the app's own clock
+        let frame = SPINNER[(clock() / 0.08) as usize % SPINNER.len()];
+        let mut spinning = false;
+        for row in grid.iter_mut().filter(|r| is_claude_spinner(r)) {
+            row[0].c = frame;
+            spinning = true;
+        }
+        if spinning {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
 
         // second pass half a device pixel right at half opacity: against Ghostty with font-thicken (same text,
         // 1x screen) the same ink and contrast per glyph; at full opacity it looked too heavy
@@ -2351,6 +2384,41 @@ mod paint_tests {
         let fresh = drawn(&frame(&mut term));
         assert!(cached.len() > 50, "{}", cached.len());
         assert_eq!(cached, fresh);
+    }
+
+    /// Claude's spinner line turns as a braille spinner, nothing else does: not the line that closes a turn, a
+    /// star elsewhere in a line, or text that only ends in an ellipsis.
+    #[test]
+    fn claude_spinner_is_drawn_as_braille() {
+        let row = |text: &str| -> Vec<CellLook> {
+            let look = |(col, c)| CellLook { col, c, zw: None, fg: Color32::WHITE, bg: Color32::BLACK, bold: false, underline: false, wide: false };
+            (0u16..).zip(text.chars()).filter(|&(_, c)| c != ' ').map(look).collect()
+        };
+        for yes in ["✻ Calculating… (1m 34s · ↓ 749 tokens)", "* Compacting conversation…", "· Thinking…", "✽ Self-checking…"] {
+            assert!(is_claude_spinner(&row(yes)), "{yes}");
+        }
+        for no in ["✻ Baked for 3s", "✻ Welcome to Claude Code!", "  ✻ Calculating…", "✻Calculating…", "✻ (12s…", "✻ …", "● off  $67.48", ""] {
+            assert!(!is_claude_spinner(&row(no)), "{no}");
+        }
+        // on screen: the spinner's star is a braille frame, the closing line's star stays
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, None);
+        let mut term = Terminal::spawn(&ctx, "/bin/sleep", &["60".into()], "/", HashMap::new()).unwrap();
+        let (font, bold) = (crate::theme::mono(13.5), crate::theme::mono_bold(13.5));
+        let pal = Palette::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))), ..Default::default() };
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *term.term.lock(), "✻ Baked for 3s\r\n\r\n\x1b[32m✻ Calculating… \x1b[0m(3s · ↓ 10 tokens)".as_bytes());
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                term.ui(ui, &font, &bold, &pal, true);
+            });
+        });
+        out.textures_delta.clear();
+        let texts = drawn(&out);
+        assert!(texts.iter().any(|t| t.contains(" Calculating…") && t.chars().any(|c| SPINNER.contains(&c))), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("✻ Calculating")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.ends_with("\"✻\"")), "the closing line's star stays: {texts:?}");
     }
 
     /// A selection dragged above the top scrolls back through the scrollback and takes the lines it passes,
