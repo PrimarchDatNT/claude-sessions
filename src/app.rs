@@ -536,8 +536,9 @@ struct Outside {
     /// None: the programs run (a tab's shell, the file manager, the editor). Some: they're listed here instead, and
     /// a tab runs `cat`
     started: Option<Vec<String>>,
-    /// the terminal's own colors (terminal.toml), read at start and again when it changes; None: the look alone
-    colors_file: Option<PathBuf>,
+    /// the terminal's own colors and font size (terminal.toml), read at start and again when it changes; None: the
+    /// look alone
+    own_look_file: Option<PathBuf>,
 }
 
 impl Outside {
@@ -547,14 +548,14 @@ impl Outside {
             tabs_file: (!demo).then(state_file),
             write_icons: !demo,
             started: None,
-            colors_file: Some(term::own_colors_path()),
+            own_look_file: Some(term::own_look_path()),
         }
     }
 
     /// A test's: its sessions and trash in `places`, nothing kept, programs listed instead of started.
     #[cfg(test)]
     fn test(places: cs::trash::Places) -> Outside {
-        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]), colors_file: None }
+        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]), own_look_file: None }
     }
 
     /// Opens what the person asked for (a folder, icons.toml) in its program.
@@ -611,7 +612,7 @@ struct Model {
     tpal: term::Palette,
     /// the terminal's look before terminal.toml's colors (Ghostty's or Konsole's), and that file's mtime when last read
     tpal_base: term::Palette,
-    colors_mtime: Option<std::time::SystemTime>,
+    own_look_mtime: Option<std::time::SystemTime>,
     sessions: Vec<Info>,
     elsewhere: HashMap<String, u32>,
     last_scan: f64,
@@ -649,7 +650,9 @@ struct Model {
     purged: f64,
     demo: bool,
     claude: String,
+    /// the terminal's font size: terminal.toml's, else the look's (`term_font_base`)
     term_font: f32,
+    term_font_base: f32,
     term_thicken: bool,
     icons: crate::icons::Icons,
     /// every open tab's sub tasks, read on a thread of its own
@@ -734,7 +737,7 @@ impl Model {
         pal,
         tpal_base: tpal.clone(),
         tpal,
-        colors_mtime: None,
+        own_look_mtime: None,
         sessions: vec![],
         elsewhere: HashMap::new(),
         last_scan: -100.0,
@@ -758,6 +761,7 @@ impl Model {
         demo,
         claude: default_claude(),
         term_font: konsole.and_then(|k| k.font_px).unwrap_or(13.5),
+        term_font_base: konsole.and_then(|k| k.font_px).unwrap_or(13.5),
         term_thicken: konsole.is_some_and(|k| k.thicken),
         icons: crate::icons::Icons::new(write_icons),
         watch: crate::subtasks::Watch::new(ctx, !demo || real_tasks),
@@ -772,21 +776,21 @@ impl Model {
         stop_check: 0.0,
         claudes: HashMap::new(),
         };
-        if let Some(Err(e)) = m.reload_colors() {
+        if let Some(Err(e)) = m.reload_own_look() {
             eprintln!("terminal.toml: {e}");
         }
         m
     }
 
-    /// The terminal's colors again when terminal.toml changed (or went) since it was last read: Some then. An error
-    /// in it keeps the colors as they were.
-    fn reload_colors(&mut self) -> Option<Result<(), String>> {
-        let path = self.out.colors_file.as_ref()?;
+    /// The terminal's colors and font size again when terminal.toml changed (or went) since it was last read: Some
+    /// then. An error in it keeps them as they were.
+    fn reload_own_look(&mut self) -> Option<Result<(), String>> {
+        let path = self.out.own_look_file.as_ref()?;
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        if mtime == self.colors_mtime {
+        if mtime == self.own_look_mtime {
             return None;
         }
-        self.colors_mtime = mtime;
+        self.own_look_mtime = mtime;
         // gone: the look alone; there but unreadable (not UTF-8, no permission): an error like a bad value
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -794,11 +798,12 @@ impl Model {
             Err(e) => return Some(Err(e.to_string())),
         };
         let mut pal = self.tpal_base.clone();
-        let read = term::own_colors(&mut pal, &text);
-        if read.is_ok() {
+        let read = term::own_look(&mut pal, &text);
+        if let Ok(size) = read {
             self.tpal = pal;
+            self.term_font = size.unwrap_or(self.term_font_base);
         }
-        Some(read)
+        Some(read.map(|_| ()))
     }
 
     fn info(&self, session: &Option<String>) -> Option<&Info> {
@@ -4265,9 +4270,9 @@ impl App {
                 Some(Err(e)) => self.v.toast(e, ctx),
                 None => {}
             }
-            match self.m.reload_colors() {
-                Some(Ok(())) => self.v.toast("Reloaded the terminal colors (terminal.toml)".into(), ctx),
-                Some(Err(e)) => self.v.toast(format!("terminal.toml has an error, keeping the old colors: {e}"), ctx),
+            match self.m.reload_own_look() {
+                Some(Ok(())) => self.v.toast("Reloaded the terminal colors and font size (terminal.toml)".into(), ctx),
+                Some(Err(e)) => self.v.toast(format!("terminal.toml has an error, keeping the old look: {e}"), ctx),
                 None => {}
             }
         }
@@ -5428,16 +5433,16 @@ mod act_tests {
 mod color_reload_tests {
     use super::*;
 
-    /// terminal.toml is read again when it changes: its colors over the look, an error keeps them, the file gone
-    /// leaves the look's own
+    /// terminal.toml is read again when it changes: its colors and font size over the look, an error keeps them,
+    /// the file gone leaves the look's own
     #[test]
-    fn terminal_colors_follow_their_file() {
+    fn terminal_look_follows_its_file() {
         let dir = std::env::temp_dir().join(format!("csa-colors-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("terminal.toml");
         let mut out = Outside::test(cs::trash::Places { claude: dir.join("claude"), trash: dir.join("trash") });
-        out.colors_file = Some(file.clone());
+        out.own_look_file = Some(file.clone());
         // the mtime moves on the kernel's coarse clock: a few ms apart, so each write is a change
         let write = |text: &str| {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -5448,20 +5453,27 @@ mod color_reload_tests {
         let look = m.tpal_base.clone();
         let light = Color32::from_rgb(0xe0, 0xe3, 0xe8);
         assert_eq!(m.tpal.bg, Color32::from_rgb(0x18, 0x18, 0x18), "read at start");
-        assert_eq!(m.reload_colors(), None, "unchanged");
+        assert_eq!(m.reload_own_look(), None, "unchanged");
         write("foreground = \"#E0E3E8\"\n");
-        assert_eq!(m.reload_colors(), Some(Ok(())));
+        assert_eq!(m.reload_own_look(), Some(Ok(())));
         assert_eq!((m.tpal.fg, m.tpal.bg), (light, look.bg), "the background it no longer sets is the look's again");
+        assert_eq!(m.term_font, m.term_font_base, "no font-size: the look's");
+        write("foreground = \"#E0E3E8\"\nfont-size = 18\n");
+        assert_eq!(m.reload_own_look(), Some(Ok(())));
+        assert_eq!(m.term_font, 18.0);
+        write("foreground = \"#E0E3E8\"\nfont-size = 1\n");
+        assert!(matches!(m.reload_own_look(), Some(Err(_))));
+        assert_eq!(m.term_font, 18.0, "an error keeps the size");
         write("foreground = ");
-        assert!(matches!(m.reload_colors(), Some(Err(_))));
+        assert!(matches!(m.reload_own_look(), Some(Err(_))));
         assert_eq!(m.tpal.fg, light, "an error keeps the colors");
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&file, b"# caf\xe9\nforeground = \"#000000\"\n").unwrap();
-        assert!(matches!(m.reload_colors(), Some(Err(_))), "a file that isn't UTF-8 is an error, not an empty file");
+        assert!(matches!(m.reload_own_look(), Some(Err(_))), "a file that isn't UTF-8 is an error, not an empty file");
         assert_eq!(m.tpal.fg, light);
         std::fs::remove_file(&file).unwrap();
-        assert_eq!(m.reload_colors(), Some(Ok(())));
-        assert_eq!((m.tpal.fg, m.tpal.bg), (look.fg, look.bg));
+        assert_eq!(m.reload_own_look(), Some(Ok(())));
+        assert_eq!((m.tpal.fg, m.tpal.bg, m.term_font), (look.fg, look.bg, m.term_font_base));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

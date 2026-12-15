@@ -769,25 +769,30 @@ impl KonsoleLook {
     }
 }
 
-/// The app's own terminal colors, over the Ghostty (macOS) or Konsole look:
+/// The app's own terminal look, over the Ghostty (macOS) or Konsole one, which stay as they are:
 /// ~/.config/claude-sessions/terminal.toml with `foreground` and/or `background` as "#RRGGBB" (or "#RRGGBBAA",
-/// the alpha ignored: the terminal is opaque). Read at start and again when it changes (App::tick). Dim text
-/// follows them as in Ghostty: halfway to the background.
-pub fn own_colors_path() -> std::path::PathBuf {
+/// the alpha ignored: the terminal is opaque) and `font-size` (points, as Ghostty's). Read at start and again when
+/// it changes (App::tick). Dim text follows the colors as in Ghostty: halfway to the background.
+pub fn own_look_path() -> std::path::PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{}/.config", std::env::var("HOME").unwrap_or_default()));
     format!("{base}/claude-sessions/terminal.toml").into()
 }
 
-/// terminal.toml's colors (`text`) over `pal`; Err (what's wrong in it: a bad file, an unknown key, a value
-/// that isn't a color) changes nothing.
-pub fn own_colors(pal: &mut Palette, text: &str) -> Result<(), String> {
+/// terminal.toml (`text`): its colors over `pal`, and its font size (Some when it sets one); Err (what's wrong in
+/// it: a bad file, an unknown key, a value that isn't a color or a size) changes nothing.
+pub fn own_look(pal: &mut Palette, text: &str) -> Result<Option<f32>, String> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Own {
         foreground: Option<String>,
         background: Option<String>,
+        #[serde(rename = "font-size")]
+        font_size: Option<f32>,
     }
     let own: Own = toml::from_str(text).map_err(|e| e.message().to_string())?;
+    if let Some(size) = own.font_size.filter(|s| !(6.0..=72.0).contains(s)) {
+        return Err(format!("font-size = {size} isn't a size from 6 to 72"));
+    }
     let color = |key: &str, v: &Option<String>| {
         let Some(v) = v.as_deref() else { return Ok(None) };
         let h = v.trim().trim_start_matches('#');
@@ -806,7 +811,7 @@ pub fn own_colors(pal: &mut Palette, text: &str) -> Result<(), String> {
     if fg.is_some() || bg.is_some() {
         pal.fg_faint = mix(pal.fg, pal.bg, 0.5);
     }
-    Ok(())
+    Ok(own.font_size)
 }
 
 /// The user's Ghostty config files, joined (later lines win, as in Ghostty); None without any.
@@ -2265,18 +2270,32 @@ mod own_color_tests {
     #[test]
     fn own_colors_over_the_look() {
         let mut pal = Palette::default();
-        own_colors(&mut pal, "foreground = \"A9B7C6FF\"\nbackground = \"#080808\"\n").unwrap();
+        assert_eq!(own_look(&mut pal, "foreground = \"A9B7C6FF\"\nbackground = \"#080808\"\n"), Ok(None));
         assert_eq!(pal.fg, Color32::from_rgb(0xa9, 0xb7, 0xc6));
         assert_eq!(pal.bg, Color32::from_rgb(0x08, 0x08, 0x08));
         assert_eq!(pal.fg_faint, mix(pal.fg, pal.bg, 0.5));
         assert_eq!(pal.faint[1], mix(pal.ansi[1], pal.bg, 0.5));
         // a bad value, key or file is an error and changes nothing
         let before = (pal.fg, pal.bg);
-        assert!(own_colors(&mut pal, "foreground = \"blue\"").is_err());
-        assert!(own_colors(&mut pal, "foreground = \"#CDD0D5\"\nbackground = \"#08080\"").is_err());
-        assert!(own_colors(&mut pal, "backgrond = \"#080808\"").is_err());
-        assert!(own_colors(&mut pal, "foreground = ").is_err());
+        assert!(own_look(&mut pal, "foreground = \"blue\"").is_err());
+        assert!(own_look(&mut pal, "foreground = \"#CDD0D5\"\nbackground = \"#08080\"").is_err());
+        assert!(own_look(&mut pal, "backgrond = \"#080808\"").is_err());
+        assert!(own_look(&mut pal, "foreground = ").is_err());
+        assert!(own_look(&mut pal, "foreground = \"#CDD0D5\"\nfont-size = 0").is_err(), "a size that can't be read");
+        assert!(own_look(&mut pal, "font-size = \"18\"").is_err());
         assert_eq!((pal.fg, pal.bg), before);
+    }
+
+    /// font-size: points as in Ghostty, whole or not
+    #[test]
+    fn own_font_size() {
+        let mut pal = Palette::default();
+        assert_eq!(own_look(&mut pal, "font-size = 18\n"), Ok(Some(18.0)));
+        assert_eq!(own_look(&mut pal, "font-size = 15.5\nforeground = \"#CFD7E0\""), Ok(Some(15.5)));
+        assert_eq!(pal.fg, Color32::from_rgb(0xcf, 0xd7, 0xe0));
+        for bad in ["font-size = 4", "font-size = 100", "font-size = -18", "font-size = nan", "fontsize = 18"] {
+            assert!(own_look(&mut pal, bad).is_err(), "{bad}");
+        }
     }
 }
 
