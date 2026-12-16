@@ -4981,7 +4981,8 @@ mod act_tests {
         fn apply(&mut self, acts: Vec<Act>) -> Vec<egui::ViewportCommand> {
             self.ctx.begin_pass(egui::RawInput::default());
             self.app.apply(&self.ctx, acts);
-            let out = self.ctx.end_pass();
+            let mut out = self.ctx.end_pass();
+            out.textures_delta.clear(); // a debug build panics on unapplied deltas
             out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default()
         }
 
