@@ -2253,13 +2253,20 @@ mod process_tests {
     #[test]
     fn finds_a_child_by_name() {
         let me = std::process::id();
-        let wait_for = |want: bool| (0..50).any(|_| super::child_named(me, "sleep") == want || { std::thread::sleep(std::time::Duration::from_millis(20)); false });
-        let mut c = std::process::Command::new("sleep").arg("2").spawn().unwrap();
-        assert!(wait_for(true), "sleep not seen"); // right after fork it still carries this thread's name
+        // sleep under a name of its own: other tests of this process start a `sleep` too (act_kill, stops_only_live_processes)
+        let dir = std::env::temp_dir().join(format!("csa-child-{me}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nap = dir.join("csa-nap");
+        std::os::unix::fs::symlink("/bin/sleep", &nap).unwrap();
+        let wait_for = |want: bool| (0..50).any(|_| super::child_named(me, "csa-nap") == want || { std::thread::sleep(std::time::Duration::from_millis(20)); false });
+        let mut c = std::process::Command::new(&nap).arg("2").spawn().unwrap();
+        assert!(wait_for(true), "csa-nap not seen"); // right after fork it still carries this thread's name
         assert!(!super::child_named(me, "claude"));
         let _ = c.kill();
         let _ = c.wait();
-        assert!(wait_for(false), "sleep still seen");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wait_for(false), "csa-nap still seen");
     }
 }
 
