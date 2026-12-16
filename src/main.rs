@@ -156,7 +156,6 @@ fn main() -> eframe::Result {
     // The App outlives its window: closed to the tray (tray.rs), the window goes, the app goes on without one,
     // and a new window takes it up again when asked back.
     let mut app: Option<app::App> = None;
-    let mut shot = shot;
     // Linux: OpenGL (glow, see renderer); where it can't draw the window, wgpu: Vulkan alone, then its OpenGL.
     // WGPU_BACKEND set means wgpu, and it decides the backend.
     let mut glow = cfg!(target_os = "linux") && std::env::var_os("WGPU_BACKEND").is_none();
@@ -171,11 +170,24 @@ fn main() -> eframe::Result {
             ..Default::default()
         };
         let slot = &mut app;
-        let shot = shot.take();
+        // cloned, not taken: a window that fails to come up (GL or Vulkan can't draw) leaves it for the next try
+        let shot = shot.clone();
         let run = eframe::run_native(
             "claude-sessions",
             options,
             Box::new(move |cc| {
+                // GL only on the GPU: with software GL alone (no GPU driver for GL, a VM) wgpu draws instead
+                // (Vulkan, then its GL), as before glow. glutin's HardwareAcceleration::Required doesn't do
+                // this: Mesa doesn't mark llvmpipe's EGL configs slow.
+                #[cfg(target_os = "linux")]
+                if let Some(gl) = &cc.gl {
+                    use eframe::glow::HasContext as _;
+                    // SAFETY: eframe made the context current before calling us
+                    let name = unsafe { gl.get_parameter_string(eframe::glow::RENDERER) };
+                    if name.starts_with("llvmpipe") || name.starts_with("softpipe") {
+                        return Err(format!("software GL ({name})").into());
+                    }
+                }
                 let fresh = slot.is_none();
                 if fresh {
                     *slot = Some(app::App::new(cc, shot));

@@ -4541,6 +4541,9 @@ impl App {
                     c.request_repaint();
                 });
                 ctx.request_repaint();
+            } else {
+                // until the pixels are in: wgpu reads them back only when polled, which a frame does
+                ctx.request_repaint();
             }
         }
     }
