@@ -1289,10 +1289,12 @@ pub(crate) mod tests {
         }
         let _ = sender.send(alacritty_terminal::event_loop::Msg::Input(b"hello\r".to_vec().into()));
         let mut status = None;
+        // ChildExit comes before the event loop reads the program's last output, Exit after it
         while let Ok(e) = rx.recv_timeout(Duration::from_secs(5)) {
-            if let TermEvent::ChildExit(s) = e {
-                status = Some(s);
-                break;
+            match e {
+                TermEvent::ChildExit(s) => status = Some(s),
+                TermEvent::Exit => break,
+                _ => {}
             }
         }
         assert_eq!(status.and_then(|s| s.code()), Some(5), "the exit, with its status, through the exit socket");
