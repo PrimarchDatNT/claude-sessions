@@ -649,12 +649,8 @@ fn ini_get<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
         let l = line.trim();
         if l.starts_with('[') {
             in_sec = l == format!("[{section}]");
-        } else if in_sec {
-            if let Some((k, v)) = l.split_once('=') {
-                if k.trim() == key {
-                    return Some(v.trim());
-                }
-            }
+        } else if in_sec && let Some((k, v)) = l.split_once('=') && k.trim() == key {
+            return Some(v.trim());
         }
     }
     None
@@ -737,12 +733,8 @@ impl KonsoleLook {
                 "background" => pal.bg = parse_hex(v).unwrap_or(pal.bg),
                 "foreground" => pal.fg = parse_hex(v).unwrap_or(pal.fg),
                 "palette" => {
-                    if let Some((i, c)) = v.split_once('=') {
-                        if let (Ok(i), Some(c)) = (i.trim().parse::<usize>(), parse_hex(c)) {
-                            if i < 16 {
-                                pal.ansi[i] = c;
-                            }
-                        }
+                    if let Some((i, c)) = v.split_once('=') && let (Ok(i), Some(c)) = (i.trim().parse::<usize>(), parse_hex(c)) && i < 16 {
+                        pal.ansi[i] = c;
                     }
                 }
                 "font-family" if family.is_none() && !v.is_empty() => family = Some(v.to_string()),
@@ -847,7 +839,7 @@ fn option_as_alt_in(config: &str) -> Option<String> {
         .filter_map(|l| l.trim().split_once('='))
         .filter(|(k, _)| k.trim() == "macos-option-as-alt")
         .map(|(_, v)| v.trim().trim_matches('"').to_ascii_lowercase())
-        .last()
+        .next_back()
 }
 
 fn rgb(c: Rgb) -> Color32 {
@@ -1300,13 +1292,11 @@ impl Terminal {
         }
         // link under the pointer while the modifier is held: underline + hand cursor
         self.hover_link.clear();
-        if ui.input(|i| i.modifiers.command) {
-            if let Some(p) = resp.hover_pos() {
-                let (pt, _) = self.point_at(rect, p, offset);
-                if let Some(link) = link_at(&self.term.lock(), pt) {
-                    self.hover_link = link.cells;
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
+        if ui.input(|i| i.modifiers.command) && let Some(p) = resp.hover_pos() {
+            let (pt, _) = self.point_at(rect, p, offset);
+            if let Some(link) = link_at(&self.term.lock(), pt) {
+                self.hover_link = link.cells;
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
         resp.context_menu(|ui| {
@@ -1473,6 +1463,7 @@ impl Terminal {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint(&mut self, ui: &egui::Ui, rect: Rect, font: &FontId, bold: &FontId, pal: &Palette, focused: bool, thicken: bool) {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, pal.bg);
@@ -1527,13 +1518,9 @@ impl Terminal {
         };
         // Claude's spinner line, the lowest on screen and not in the scrollback: its star drawn as a braille
         // spinner, turning on the app's own clock, while Claude animates it
-        if offset == 0 {
-            if let Some(row) = grid.iter_mut().rev().find(|r| is_claude_spinner(r)) {
-                if let Some(frame) = self.spin.frame(row, clock()) {
-                    row[0].c = frame;
-                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
-                }
-            }
+        if offset == 0 && let Some(row) = grid.iter_mut().rev().find(|r| is_claude_spinner(r)) && let Some(frame) = self.spin.frame(row, clock()) {
+            row[0].c = frame;
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
 
         // second pass half a device pixel right at half opacity: against Ghostty with font-thicken (same text,
@@ -1685,6 +1672,11 @@ fn moved(s: &egui::Shape, d: Vec2) -> egui::Shape {
     }
 }
 
+/// `row_shapes`' text run being gathered: first cell's x, the column after its last cell, color, bold
+type TextRun = Option<(f32, u16, Color32, bool)>;
+/// `row_shapes`' `draw`: text, x, the width to center it in, bold, color
+type DrawText<'a> = dyn FnMut(&str, f32, Option<f32>, bool, Color32) + 'a;
+
 /// One row's shapes, relative to its top-left corner: background spans, underlines, then text.
 /// Text goes in runs of one color and weight, the blanks between words included, every glyph advanced by
 /// exactly one cell (letter spacing makes up the font's advance to the whole-pixel cell). A glyph whose
@@ -1736,8 +1728,8 @@ fn row_shapes(painter: &egui::Painter, cells: &[CellLook], p: &RowParams) -> Vec
     };
     // the run being gathered: its text, first cell's x, the column after its last cell, color, bold
     let mut run = String::new();
-    let mut at: Option<(f32, u16, Color32, bool)> = None;
-    let flush = |run: &mut String, at: &mut Option<(f32, u16, Color32, bool)>, draw: &mut dyn FnMut(&str, f32, Option<f32>, bool, Color32)| {
+    let mut at: TextRun = None;
+    let flush = |run: &mut String, at: &mut TextRun, draw: &mut DrawText<'_>| {
         if let Some((x, _, c, b)) = at.take() {
             draw(run.as_str(), x, None, b, c);
         }
@@ -1896,7 +1888,6 @@ fn url_span(chars: &[char], i: usize) -> Option<(usize, usize)> {
         return None;
     }
     // trailing punctuation belongs to the sentence; a closing paren only when it has no partner in the URL
-    let mut end = end;
     while end > start {
         let c = chars[end - 1];
         let count = |x: char| chars[start..end].iter().filter(|&&y| y == x).count();

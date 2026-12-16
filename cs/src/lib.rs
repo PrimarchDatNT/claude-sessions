@@ -126,21 +126,17 @@ pub fn clean_prompt(s: &str) -> Option<String> {
 
 pub fn handle_line(line: &[u8], info: &mut Info) {
     let has = |pat: &[u8]| memmem::find(line, pat).is_some();
-    if info.sdk.is_none() {
-        if let Some(e) = json_string_at(line, b"\"entrypoint\":") {
-            info.sdk = Some(e.starts_with("sdk"));
-        }
+    if info.sdk.is_none() && let Some(e) = json_string_at(line, b"\"entrypoint\":") {
+        info.sdk = Some(e.starts_with("sdk"));
     }
-    if info.cwd.is_none() {
-        if let Some(c) = json_string_at(line, b"\"cwd\":") {
-            info.cwd = Some(c);
-        }
+    if info.cwd.is_none() && let Some(c) = json_string_at(line, b"\"cwd\":") {
+        info.cwd = Some(c);
     }
     if let Some(ts) = json_string_at(line, b"\"timestamp\":") {
         if info.first_ts.is_none() {
             info.first_ts = Some(ts.clone());
         }
-        if info.last_ts.as_deref().map_or(true, |l| ts.as_str() > l) {
+        if info.last_ts.as_deref().is_none_or(|l| ts.as_str() > l) {
             info.last_ts = Some(ts);
         }
     }
@@ -168,10 +164,8 @@ pub fn handle_line(line: &[u8], info: &mut Info) {
         }
         return;
     }
-    if let Some(b) = json_rfind_string(line, b"\"gitBranch\":") {
-        if !b.is_empty() {
-            info.branch = Some(b);
-        }
+    if let Some(b) = json_rfind_string(line, b"\"gitBranch\":") && !b.is_empty() {
+        info.branch = Some(b);
     }
     // /compact (or auto-compact): the context is now the summary and what was kept, no longer the last reply's
     // usage, which would show a full context until the next reply (forever after a /compact nobody follows up)
@@ -195,10 +189,8 @@ pub fn handle_line(line: &[u8], info: &mut Info) {
                 info.ctx = ctx;
             }
         }
-        if let Some(m) = json_string_at(line, b"\"model\":") {
-            if m.starts_with("claude") {
-                info.model = Some(m);
-            }
+        if let Some(m) = json_string_at(line, b"\"model\":") && m.starts_with("claude") {
+            info.model = Some(m);
         }
         return;
     }
@@ -579,10 +571,8 @@ pub fn canonical_model(m: &str) -> String {
 fn window_in(settings: &serde_json::Value, model: &str) -> Option<Win> {
     if let Some(per) = settings.get("modelSettings").and_then(|m| m.as_object()) {
         for (k, v) in per {
-            if canonical_model(k) == model {
-                if let Some(w) = v.get("autoCompactWindow").and_then(parse_tokens) {
-                    return Some(w);
-                }
+            if canonical_model(k) == model && let Some(w) = v.get("autoCompactWindow").and_then(parse_tokens) {
+                return Some(w);
             }
         }
     }
@@ -661,7 +651,7 @@ pub fn ctx_level(ctx: u64, window: u64) -> u8 {
 
 /// 400k, 1M, 1.5M
 pub fn tokens_short(n: u64) -> String {
-    if n >= 1_000_000 && n % 100_000 == 0 {
+    if n >= 1_000_000 && n.is_multiple_of(100_000) {
         let m = n as f64 / 1e6;
         if m.fract() == 0.0 { format!("{m:.0}M") } else { format!("{m:.1}M") }
     } else {
@@ -925,10 +915,8 @@ fn parse_registry(bytes: &[u8], start: Option<u64>) -> Option<String> {
         started_at: u64,
     }
     let e: Entry = serde_json::from_slice(bytes).ok()?;
-    if let Some(st) = start {
-        if e.started_at > 0 && e.started_at / 1000 + 5 < st {
-            return None;
-        }
+    if let Some(st) = start && e.started_at > 0 && e.started_at / 1000 + 5 < st {
+        return None;
     }
     (!e.session_id.is_empty()).then_some(e.session_id)
 }
@@ -963,7 +951,7 @@ fn running_among(procs: Vec<ClaudeProc>, sessions: &[Info]) -> HashMap<String, u
         let start = p.start;
         let cand = sessions
             .iter()
-            .filter(|s| s.folder == folder && start.map_or(true, |st| s.mtime + 5 >= st) && !res.contains_key(&s.path))
+            .filter(|s| s.folder == folder && start.is_none_or(|st| s.mtime + 5 >= st) && !res.contains_key(&s.path))
             .max_by_key(|s| s.mtime);
         if let Some(s) = cand {
             res.insert(s.path.clone(), p.pid);

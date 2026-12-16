@@ -108,10 +108,8 @@ impl List {
         if t.status != Status::Running {
             return t.status;
         }
-        if let Some(p) = t.parent.as_deref().and_then(|p| self.tasks.iter().position(|x| x.id == p)) {
-            if depth < 8 && self.now_depth(p, claude, depth + 1) != Status::Running {
-                return Status::Lost;
-            }
+        if let Some(p) = t.parent.as_deref().and_then(|p| self.tasks.iter().position(|x| x.id == p)) && depth < 8 && self.now_depth(p, claude, depth + 1) != Status::Running {
+            return Status::Lost;
         }
         match claude {
             None => Status::Lost,
@@ -158,8 +156,8 @@ impl List {
             v
         };
         let mut kids: Vec<Vec<usize>> = vec![vec![]; n];
-        for j in 0..n {
-            if let Some(p) = parent[j] {
+        for (j, &p) in parent.iter().enumerate() {
+            if let Some(p) = p {
                 kids[p].push(j);
             }
         }
@@ -326,13 +324,9 @@ impl Tasks {
         let has = |p: &[u8]| memmem::find(line, p).is_some();
         // Claude Code's own records: of those, only a notification queued for Claude counts
         if record(line) {
-            if line.starts_with(b"{\"type\":\"queue-operation\"") && has(b"<task-notification>") {
-                if let Ok(e) = serde_json::from_slice::<Value>(line) {
-                    if s(&e, "operation") == "enqueue" {
-                        let ts = s(&e, "timestamp").to_string();
-                        return self.notification(&text_of(&e["content"]), &ts, false);
-                    }
-                }
+            if line.starts_with(b"{\"type\":\"queue-operation\"") && has(b"<task-notification>") && let Ok(e) = serde_json::from_slice::<Value>(line) && s(&e, "operation") == "enqueue" {
+                let ts = s(&e, "timestamp").to_string();
+                return self.notification(&text_of(&e["content"]), &ts, false);
             }
             return false;
         }

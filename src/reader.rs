@@ -8,8 +8,11 @@ use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The newest copy and the read's error, if any; empty once a view took it.
+pub type Slot<T> = Arc<Mutex<Option<(T, Option<String>)>>>;
+
 pub struct Reader<T> {
-    pub slot: Arc<Mutex<Option<(T, Option<String>)>>>,
+    pub slot: Slot<T>,
     pub stop: Sender<()>,
     pub thread: std::thread::JoinHandle<()>,
 }

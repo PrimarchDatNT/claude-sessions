@@ -61,9 +61,9 @@ pub fn first_line(text: &str) -> String {
     let mut code = false;
     for line in text.lines() {
         let l = line.trim();
-        if l.starts_with("```") {
+        if let Some(rest) = l.strip_prefix("```") {
             // a fence line; "```npm ci``` fixed it" opens nothing
-            if code || !l[3..].contains("```") {
+            if code || !rest.contains("```") {
                 code = !code;
                 continue;
             }
@@ -132,10 +132,8 @@ fn user_row(e: &Value) -> Option<Typed> {
         return None;
     }
     let content = e.pointer("/message/content")?;
-    if let Value::Array(parts) = content {
-        if parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("tool_result")) {
-            return None;
-        }
+    if let Value::Array(parts) = content && parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("tool_result")) {
+        return None;
     }
     // Claude Code may put a <system-reminder> part before what was typed
     let text = drop_blocks(&text_of(content), "system-reminder", "");

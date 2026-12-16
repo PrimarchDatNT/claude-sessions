@@ -494,9 +494,9 @@ mod tests {
 
     #[test]
     fn stops_only_live_processes() {
+        let Ok(mut s) = System::new() else { return };
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         let pid = child.id();
-        let Ok(mut s) = System::new() else { return };
         s.refresh_processes_specifics(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true, proc_kind());
         let start = s.process(Pid::from_u32(pid)).unwrap().start_time();
         assert!(alive(pid, start));

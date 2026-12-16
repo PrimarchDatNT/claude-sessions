@@ -169,8 +169,8 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         let run = app.running.get(&s.path).map(|p| format!(" · OPEN (pid {p})")).unwrap_or_default();
         let model = s.model.as_deref().unwrap_or("?").trim_start_matches("claude-");
         lines.push(Line::from(Span::styled(
-            format!(" {} · {} request{} · since {} · {} · ctx {} · {:.1} MB · {}{}", tilde(s.cwd.as_deref().unwrap_or("?")), s.prompts, if s.prompts == 1 { "" } else { "s" },
-                    local(&s.first_ts), model, format!("{} / {}", kfmt(s.ctx), tokens_short(s.window.max(1))), s.size as f64 / 1e6, &s.id[..8.min(s.id.len())], run),
+            format!(" {} · {} request{} · since {} · {} · ctx {} / {} · {:.1} MB · {}{}", tilde(s.cwd.as_deref().unwrap_or("?")), s.prompts, if s.prompts == 1 { "" } else { "s" },
+                    local(&s.first_ts), model, kfmt(s.ctx), tokens_short(s.window.max(1)), s.size as f64 / 1e6, &s.id[..8.min(s.id.len())], run),
             Style::default().fg(Color::DarkGray),
         )));
         let hint = if !app.msg.is_empty() {
@@ -199,15 +199,13 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
 /// in ~/.zshrc / ~/.bashrc, run from an interactive shell) if there is one, else `claude`.
 /// macOS: the window's first shell is a login shell that doesn't read .zshrc, so `cl` means what the alias says.
 fn claude_cmd() -> String {
-    if let Ok(c) = std::env::var("CS_CLAUDE") {
-        if !c.trim().is_empty() {
-            return c;
-        }
+    if let Ok(c) = std::env::var("CS_CLAUDE") && !c.trim().is_empty() {
+        return c;
     }
     if cfg!(target_os = "macos") {
         for f in [".zshrc", ".bashrc", ".bash_profile"] {
             let Ok(text) = fs::read_to_string(home().join(f)) else { continue };
-            if let Some(v) = text.lines().filter_map(|l| l.trim_start().strip_prefix("alias cl=")).last() {
+            if let Some(v) = text.lines().filter_map(|l| l.trim_start().strip_prefix("alias cl=")).next_back() {
                 let v = v.trim();
                 let v = v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).or_else(|| v.strip_prefix('"').and_then(|v| v.strip_suffix('"'))).unwrap_or(v);
                 if !v.trim().is_empty() {
@@ -330,12 +328,10 @@ fn run_ui(all: Vec<Info>) -> std::io::Result<Option<String>> {
             KeyCode::Enter => {
                 let Some(i) = app.state.selected() else { continue };
                 let s = app.all[app.view[i]].clone();
-                if let Some(pid) = app.running.get(&s.path) {
-                    if app.confirm != Some(i) {
-                        app.confirm = Some(i);
-                        app.msg = format!("this session is open in another window (pid {pid}): Enter again to open it anyway (two places writing one session)");
-                        continue;
-                    }
+                if let Some(pid) = app.running.get(&s.path) && app.confirm != Some(i) {
+                    app.confirm = Some(i);
+                    app.msg = format!("this session is open in another window (pid {pid}): Enter again to open it anyway (two places writing one session)");
+                    continue;
                 }
                 match spawn_window(&s, Action::Resume) {
                     Ok(m) => break Some(m),

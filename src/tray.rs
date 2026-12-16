@@ -212,7 +212,7 @@ mod linux {
         let host = || -> zbus::Result<bool> {
             let c = session()?;
             let p = zbus::blocking::Proxy::new(c, "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher")?;
-            p.get_property::<bool>("IsStatusNotifierHostRegistered").map_err(Into::into)
+            p.get_property::<bool>("IsStatusNotifierHostRegistered")
         };
         host().unwrap_or(false)
     }

@@ -718,11 +718,9 @@ impl Icons {
     pub fn learn_pin_dirs<'a>(&mut self, sessions: impl Iterator<Item = (&'a str, &'a str)>) {
         let mut learned = false;
         for (id, cwd) in sessions {
-            if self.pins.contains_key(id) && !self.pin_dirs.contains_key(id) {
-                if let Some(root) = self.dir_info(cwd).root {
-                    self.pin_dirs.insert(id.to_string(), PinDir { root, at: 0 });
-                    learned = true;
-                }
+            if self.pins.contains_key(id) && !self.pin_dirs.contains_key(id) && let Some(root) = self.dir_info(cwd).root {
+                self.pin_dirs.insert(id.to_string(), PinDir { root, at: 0 });
+                learned = true;
             }
         }
         if learned {
@@ -743,10 +741,8 @@ impl Icons {
             add(p, 100, "pinned to this session".into());
         }
         let dir = self.dir_info(cwd);
-        if let Some(root) = &dir.root {
-            if let Some(icon) = self.learned(root, key) {
-                add(&icon, 72, format!("pinned on another session in {}", cs::tilde(root)));
-            }
+        if let Some(root) = &dir.root && let Some(icon) = self.learned(root, key) {
+            add(&icon, 72, format!("pinned on another session in {}", cs::tilde(root)));
         }
         let tw = words(title);
         let fw: Vec<Vec<String>> = dir.names.iter().map(|n| words(n)).collect();
@@ -1027,12 +1023,12 @@ mod survey {
         let t = std::time::Instant::now();
         icons.app_name("x");
         println!("app names: {} in {:?}", icons.plain.get().map_or(0, |p| p.len()), t.elapsed());
-        let sessions = cs::Blocking::spawn(|b| cs::load_sessions(b)).join().unwrap();
+        let sessions = cs::Blocking::spawn(cs::load_sessions).join().unwrap();
         // where the older pins are, as the app learns it after a scan
         icons.learn_pin_dirs(sessions.iter().map(|s| (s.id.as_str(), s.cwd.as_deref().unwrap_or(""))));
         for s in &sessions {
             let cwd = s.cwd.clone().unwrap_or_default();
-            let title = cs::title(&s);
+            let title = cs::title(s);
             let c = icons.candidates(&s.id, &cwd, &title);
             let best = c.first().map_or(String::new(), |c| format!("{} ({})", c.icon, c.why));
             let rest: Vec<&str> = c.iter().skip(1).map(|c| c.icon.as_str()).collect();

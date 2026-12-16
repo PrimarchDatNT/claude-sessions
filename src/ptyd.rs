@@ -838,7 +838,7 @@ impl Client {
     }
 
     fn request(&self, req: &Req, start: bool) -> io::Result<(Resp, Vec<OwnedFd>)> {
-        self.exchange(req, start, |s| recv(s))
+        self.exchange(req, start, recv)
     }
 
     /// Starts `program` in a new session; returns its id and its PTY. `env`: the whole environment.

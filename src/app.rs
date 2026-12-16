@@ -606,6 +606,11 @@ impl Owned<Option<&'static crate::ptyd::Client>> {
     }
 }
 
+/// A process told apart from a later one with its pid: (pid, start time).
+type PidStart = (u32, u64);
+/// The cleanup dialog's quick selections: label, which sessions it picks.
+type SessionFilter<'a> = (&'a str, &'a dyn Fn(&Info) -> bool);
+
 /// What the app knows and runs (see App::m).
 struct Model {
     pal: Palette,
@@ -644,7 +649,7 @@ struct Model {
     allow_quit: bool,
     /// sessions whose tab was closed to delete them, when, and the tab's claude (pid, start): moved to the trash
     /// once that claude has quit
-    close_then_delete: Vec<(String, f64, Option<(u32, u64)>)>,
+    close_then_delete: Vec<(String, f64, Option<PidStart>)>,
     close_check: f64,
     /// when the trash was last purged (self.clock)
     purged: f64,
@@ -1086,7 +1091,7 @@ impl Draw<'_> {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(muted("Select".into()));
                     let day = 86_400;
-                    let filters: [(&str, &dyn Fn(&Info) -> bool); 4] = [
+                    let filters: [SessionFilter; 4] = [
                         ("Unused 30+ days", &|s| age(s) > 30 * day),
                         ("Unused 7+ days", &|s| age(s) > 7 * day),
                         ("0–1 request", &|s| s.prompts <= 1),
@@ -1321,9 +1326,11 @@ impl Draw<'_> {
 
     /// The selected tab's details, under its row in the same card (`bg` = the row's box; the caller paints the
     /// card from its top to the returned bottom): a hairline, then model, context bar and buttons.
-    fn details(&self, ui: &mut egui::Ui, i: usize, bg: Rect, sid: Option<String>, pid: u32, cwd: &str, acts: &mut Vec<Act>) -> f32 {
+    fn details(&self, ui: &mut egui::Ui, i: usize, bg: Rect, acts: &mut Vec<Act>) -> f32 {
         let pal = self.m.pal;
-        let info = self.m.info(&sid);
+        let t = &self.m.tabs[i];
+        let (pid, cwd) = (t.term.pid, t.cwd.as_str());
+        let info = self.m.info(&t.session);
         let left = bg.left() + 1.0;
         let width = bg.width() - 2.0;
         let frame = egui::Frame::new().inner_margin(egui::Margin { left: 9, right: 9, top: 0, bottom: 10 });
@@ -1686,11 +1693,9 @@ impl Draw<'_> {
             if up {
                 dlg.sel = dlg.sel.and_then(|i| i.checked_sub(1));
             }
-            if tab {
-                if let Some(s) = dlg.sel.or((n > 0).then_some(0)).and_then(|i| dlg.shown.get(i)) {
-                    dlg.path = format!("{}/", s.path);
-                    dlg.cursor_end = true;
-                }
+            if tab && let Some(s) = dlg.sel.or((n > 0).then_some(0)).and_then(|i| dlg.shown.get(i)) {
+                dlg.path = format!("{}/", s.path);
+                dlg.cursor_end = true;
             }
             if enter {
                 pick = match dlg.sel.and_then(|i| dlg.shown.get(i)) {
@@ -1884,10 +1889,8 @@ impl Draw<'_> {
                 kill = Some(true);
             }
             ui.separator();
-            if let Some(i) = whose.as_ref().and_then(|w| w.tab) {
-                if ui.button("Go to its tab").clicked() {
-                    acts.push(Act::Select(i));
-                }
+            if let Some(i) = whose.as_ref().and_then(|w| w.tab) && ui.button("Go to its tab").clicked() {
+                acts.push(Act::Select(i));
             }
             if ui.button("Copy command").clicked() {
                 ui.ctx().copy_text(line.clone());
@@ -2020,7 +2023,7 @@ impl Draw<'_> {
             ui.painter().rect_filled(b, 6.0, Color32::from_white_alpha(18));
         }
         ui.painter().text(b.center(), Align2::CENTER_CENTER, "+", FontId::proportional(18.0), pal.fg_muted);
-        if r.on_hover_text(&k("New session (Ctrl+Shift+T)")).clicked() {
+        if r.on_hover_text(k("New session (Ctrl+Shift+T)")).clicked() {
             acts.push(Act::NewDlg(None));
         }
     }
@@ -2171,10 +2174,8 @@ impl Draw<'_> {
             if !MAC && i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Q) {
                 acts.push(Act::Quit);
             }
-            if hit(i, Key::W) {
-                if let Some(s) = self.v.sel {
-                    acts.push(Act::Close(s));
-                }
+            if hit(i, Key::W) && let Some(s) = self.v.sel {
+                acts.push(Act::Close(s));
             }
             if hit(i, Key::K) {
                 self.v.focus_search = true;
@@ -2457,7 +2458,7 @@ impl Draw<'_> {
             let mut mids = vec![];
             let n = if self.v.ui.folded[0] { 0 } else { self.m.tabs.len() };
             for i in 0..n {
-                let (kind, title, sub, ctx, status, selected, sid, pid, cwd) = {
+                let (kind, title, sub, ctx, status, selected, sid, cwd) = {
                     let cwd = self.m.tabs[i].cwd.clone();
                     let kind = self.m.kind(&cwd);
                     let t = &self.m.tabs[i];
@@ -2471,7 +2472,7 @@ impl Draw<'_> {
                         State::Idle => None, // nothing to say: less text
                     };
                     (kind, self.m.tab_title(t), format!("{}{branch}", cs::tilde(&cwd)), info.filter(|s| s.ctx > 0).map(|s| (s.ctx, s.window)), status,
-                     self.v.sel == Some(i), t.session.clone(), t.term.pid, cwd)
+                     self.v.sel == Some(i), t.session.clone(), cwd)
                 };
                 let jobs = match self.m.tabs[i].jobs() {
                     0 => None,
@@ -2527,7 +2528,7 @@ impl Draw<'_> {
                     if let Some(b) = sub_bottom {
                         bg.max.y = bg.max.y.max(b + 2.0);
                     }
-                    let bottom = self.details(ui, i, bg, sid, pid, &cwd, acts);
+                    let bottom = self.details(ui, i, bg, acts);
                     let r = Rect::from_min_max(bg.min, pos2(bg.right(), bottom));
                     let stroke = Stroke::new(1.0, alpha(pal.accent, 0.65));
                     ui.painter().set(card, egui::epaint::RectShape::new(r, 8.0, alpha(pal.accent, 0.12), stroke, egui::StrokeKind::Inside));
@@ -2691,10 +2692,8 @@ fn default_claude() -> String {
     if !MAC && cs::rc_defines("cl") {
         return "cl".into();
     }
-    if MAC {
-        if let Some(a) = [".zshrc", ".bashrc", ".bash_profile"].iter().find_map(|f| shell_alias(&format!("{h}/{f}"), "cl")) {
-            return a;
-        }
+    if MAC && let Some(a) = [".zshrc", ".bashrc", ".bash_profile"].iter().find_map(|f| shell_alias(&format!("{h}/{f}"), "cl")) {
+        return a;
     }
     "claude".into()
 }
@@ -2708,7 +2707,7 @@ fn in_path(name: &str) -> bool {
 fn shell_alias(file: &str, name: &str) -> Option<String> {
     let text = std::fs::read_to_string(file).ok()?;
     let prefix = format!("alias {name}=");
-    let v = text.lines().filter_map(|l| l.trim_start().strip_prefix(&prefix)).last()?.trim();
+    let v = text.lines().filter_map(|l| l.trim_start().strip_prefix(&prefix)).next_back()?.trim();
     let v = v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).or_else(|| v.strip_prefix('"').and_then(|v| v.strip_suffix('"'))).unwrap_or(v);
     (!v.trim().is_empty()).then(|| v.trim().to_string())
 }
@@ -2772,7 +2771,6 @@ impl App {
                 machine_folded: std::env::var("CSA_MACHINE").as_deref() == Ok("folded"),
                 // CSA_FOLD=open,recent folds those sections
                 folded: ["open", "recent"].map(|n| std::env::var("CSA_FOLD").is_ok_and(|v| v.split(',').any(|x| x == n))),
-                ..Default::default()
             };
             // CSA_PROCS=cpu or mem opens the process list
             app.v.procs = match std::env::var("CSA_PROCS").as_deref() {
@@ -2961,15 +2959,13 @@ impl App {
     }
 
     fn open(&mut self, ctx: &egui::Context, cwd: String, resume: Option<String>, select: bool) {
-        if let Some(id) = &resume {
-            if let Some(i) = self.m.tabs.iter().position(|t| t.session.as_deref() == Some(id)) {
-                if select {
-                    self.v.sel = Some(i);
-                    self.v.drop_panes();
-                    self.m.tabs[i].term.focus_next = true;
-                }
-                return;
+        if let Some(id) = &resume && let Some(i) = self.m.tabs.iter().position(|t| t.session.as_deref() == Some(id)) {
+            if select {
+                self.v.sel = Some(i);
+                self.v.drop_panes();
+                self.m.tabs[i].term.focus_next = true;
             }
+            return;
         }
         let id = self.m.next_id;
         self.m.next_id += 1;
@@ -3370,10 +3366,8 @@ impl App {
                 Act::NewDlg(dir) => {
                     let mut dirs: Vec<String> = vec![];
                     for s in &self.m.sessions {
-                        if let Some(c) = &s.cwd {
-                            if !dirs.contains(c) && Path::new(c).is_dir() {
-                                dirs.push(c.clone());
-                            }
+                        if let Some(c) = &s.cwd && !dirs.contains(c) && Path::new(c).is_dir() {
+                            dirs.push(c.clone());
                         }
                         if dirs.len() >= 12 {
                             break;
@@ -4144,12 +4138,10 @@ impl App {
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, "Drop to paste the path into the terminal", FontId::proportional(16.0), pal.fg_strong);
             }
             let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().to_string()).collect());
-            if !dropped.is_empty() {
-                if let Some(s) = self.v.sel {
-                    let quoted: Vec<String> = dropped.iter().map(|p| format!("'{}'", p.replace('\'', "'\\''"))).collect();
-                    self.m.tabs[s].term.paste(&(quoted.join(" ") + " "));
-                    self.m.tabs[s].term.focus_next = true;
-                }
+            if !dropped.is_empty() && let Some(s) = self.v.sel {
+                let quoted: Vec<String> = dropped.iter().map(|p| format!("'{}'", p.replace('\'', "'\\''"))).collect();
+                self.m.tabs[s].term.paste(&(quoted.join(" ") + " "));
+                self.m.tabs[s].term.focus_next = true;
             }
         });
     }
@@ -4164,11 +4156,9 @@ impl App {
 
     /// View::refocus (a dialog closed, the tray's Show) → the selected tab's terminal takes the keyboard.
     fn pass_refocus(&mut self, ctx: &egui::Context) {
-        if std::mem::take(&mut self.v.refocus) {
-            if let Some(t) = self.v.sel.and_then(|s| self.m.tabs.get_mut(s)) {
-                t.term.focus_next = true;
-                ctx.request_repaint();
-            }
+        if std::mem::take(&mut self.v.refocus) && let Some(t) = self.v.sel.and_then(|s| self.m.tabs.get_mut(s)) {
+            t.term.focus_next = true;
+            ctx.request_repaint();
         }
     }
 }
@@ -4246,10 +4236,8 @@ impl App {
             self.rescan_in_background(ctx);
             self.m.update_ready = self.m.keeper.is_some() && crate::ptyd::exe_changed();
             // testing aid: CSA_RESTART_FILE=path restarts (sessions kept) once that file appears
-            if let Some(f) = std::env::var_os("CSA_RESTART_FILE").filter(|_| self.m.keeper.is_some()) {
-                if std::fs::remove_file(&f).is_ok() {
-                    self.restart(ctx);
-                }
+            if let Some(f) = std::env::var_os("CSA_RESTART_FILE").filter(|_| self.m.keeper.is_some()) && std::fs::remove_file(&f).is_ok() {
+                self.restart(ctx);
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -4257,10 +4245,8 @@ impl App {
         // the tab on screen draws frames for its output
         let window_shown = !self.m.hiding && ctx.input(|i| i.viewport().visible() != Some(false) && i.viewport().minimized != Some(true));
         // the selected tab is seen: its attention mark goes
-        if let Some(s) = self.v.sel.filter(|&s| window_shown && !self.v.covered(&self.m, s)) {
-            if ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
-                self.m.tabs[s].attention = false;
-            }
+        if let Some(s) = self.v.sel.filter(|&s| window_shown && !self.v.covered(&self.m, s)) && ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+            self.m.tabs[s].attention = false;
         }
         // icons.toml and terminal.toml, read again when they change
         if now - self.m.last_icon_check > 2.0 {
@@ -4548,10 +4534,8 @@ impl App {
                 ctx.request_screenshot(move |img| {
                     let [w, h] = img.size;
                     let bytes: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
-                    if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
-                        if let Err(e) = buf.save(&path) {
-                            eprintln!("screenshot failed: {e}");
-                        }
+                    if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) && let Err(e) = buf.save(&path) {
+                        eprintln!("screenshot failed: {e}");
                     }
                     c.send_viewport_cmd(egui::ViewportCommand::Close);
                     c.request_repaint();
@@ -4687,7 +4671,7 @@ mod rule_tests {
         }
         read.extend(blocks(&icon_grid, "impl AllTab {").into_iter().map(|(n, l)| ("icon_grid.rs AllTab".to_string(), n, l)));
         // the free fns all that calls, in app.rs and the task view's subtasks.rs
-        let free: Vec<(&str, HashMap<String, Vec<(usize, &str)>>)> = vec![("app.rs", free_fns(&src)), ("subtasks.rs", free_fns(&subtasks))];
+        let free = vec![("app.rs", free_fns(&src)), ("subtasks.rs", free_fns(&subtasks))];
         let mut todo: Vec<String> = read.iter().flat_map(|(_, _, l)| calls(l, false)).collect();
         let mut seen_free: HashSet<String> = HashSet::new();
         while let Some(f) = todo.pop() {
