@@ -2249,10 +2249,18 @@ mod process_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let nap = dir.join("csa-nap");
-        std::os::unix::fs::symlink("/bin/sleep", &nap).unwrap();
+        let sleep = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).map(|d| d.join("sleep")).find(|p| p.is_file()).expect("no sleep on PATH");
+        std::os::unix::fs::symlink(&sleep, &nap).unwrap();
         let wait_for = |want: bool| (0..50).any(|_| super::child_named(me, "csa-nap") == want || { std::thread::sleep(std::time::Duration::from_millis(20)); false });
-        let mut c = std::process::Command::new(&nap).arg("2").spawn().unwrap();
+        let mut cmd = std::process::Command::new(&nap);
+        // busybox and other multi-call builds pick the tool by argv[0]. Linux's comm comes from the file name;
+        // macOS's child_named also matches argv[0], so there it stays the link's path
+        #[cfg(target_os = "linux")]
+        std::os::unix::process::CommandExt::arg0(&mut cmd, "sleep");
+        let mut c = cmd.arg("2").spawn().unwrap();
         assert!(wait_for(true), "csa-nap not seen"); // right after fork it still carries this thread's name
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(c.try_wait().unwrap().is_none(), "csa-nap exited: its sleep didn't run"); // a dead child is still listed until reaped
         assert!(!super::child_named(me, "claude"));
         let _ = c.kill();
         let _ = c.wait();
