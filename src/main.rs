@@ -62,6 +62,23 @@ fn wgpu_options(vulkan_only: bool) -> eframe::egui_wgpu::WgpuConfiguration {
     WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() }
 }
 
+/// Linux: OpenGL (glow), not Vulkan. Mesa's Vulkan driver on Intel (anv over i915) puts every buffer the app owns
+/// into every GPU submit and locks them all for its length; buffers the kernel moved to swap while the app sat idle
+/// are read back inside that lock. The compositor, which needs the window's last frame to show the screen, waits
+/// with it: 269 ms with the whole screen still in a TRE trace (16-12-2026, swap full). Mesa's GL driver submits and
+/// locks only the buffers a frame uses. Measured against Vulkan (4K, scale 2.25): same CPU, the same pixels (at most 1
+/// step of rounding), 39 MB more RSS (Mesa's GL driver maps LLVM, 6 MB of it the process's own) but 120 MB less GPU
+/// memory (system RAM on an integrated GPU) and ~20% less GPU time.
+#[cfg(target_os = "linux")]
+fn renderer(glow: bool) -> eframe::Renderer {
+    if glow { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn renderer(_glow: bool) -> eframe::Renderer {
+    eframe::Renderer::Wgpu
+}
+
 fn main() -> eframe::Result {
     mem::tune();
     match std::env::args().nth(1).as_deref() {
@@ -140,15 +157,16 @@ fn main() -> eframe::Result {
     // and a new window takes it up again when asked back.
     let mut app: Option<app::App> = None;
     let mut shot = shot;
-    // Linux: Vulkan alone, without also bringing up OpenGL for nothing (Mesa's GL driver loads LLVM: 40 MB more RSS,
-    // 6 MB of it the process's own, and 4 threads); where Vulkan can't draw the window, OpenGL as before.
-    // WGPU_BACKEND still decides when set.
+    // Linux: OpenGL (glow, see renderer); where it can't draw the window, wgpu: Vulkan alone, then its OpenGL.
+    // WGPU_BACKEND set means wgpu, and it decides the backend.
+    let mut glow = cfg!(target_os = "linux") && std::env::var_os("WGPU_BACKEND").is_none();
     let mut vulkan_only = cfg!(target_os = "linux") && std::env::var_os("WGPU_BACKEND").is_none();
     let result = loop {
         let options = eframe::NativeOptions {
             viewport: viewport.clone(),
             persist_window: !test,
             persistence_path: Some(state.clone()),
+            renderer: renderer(glow),
             wgpu_options: wgpu_options(vulkan_only),
             ..Default::default()
         };
@@ -170,6 +188,11 @@ fn main() -> eframe::Result {
             }),
         );
         let Some(a) = app.as_mut() else {
+            if glow && let Err(e) = &run {
+                eprintln!("claude-sessions: OpenGL can't draw here ({e}); wgpu then");
+                glow = false;
+                continue;
+            }
             if vulkan_only && matches!(run, Err(eframe::Error::Wgpu(_))) {
                 eprintln!("claude-sessions: Vulkan can't draw here ({}); OpenGL then", run.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
                 vulkan_only = false;

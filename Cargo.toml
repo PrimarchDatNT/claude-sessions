@@ -40,6 +40,8 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 [target.'cfg(target_os = "linux")'.dependencies]
 # the icon in the panel's tray (StatusNotifierItem + its menu), over the zbus above
 ksni = { version = "0.3.8", default-features = false, features = ["async-io", "blocking"] }
+# OpenGL draws the window on Linux (main.rs, renderer); wgpu stays for macOS and as the fallback
+eframe = { version = "0.37", features = ["glow"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # already in the tree through egui-winit; text only
