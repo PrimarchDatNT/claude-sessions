@@ -78,12 +78,36 @@ struct Tab {
     account: Account,
     /// what that was called when it started ("login", a token's name…); None: not known (a tab from before)
     started_with: Option<String>,
+    /// which token that was, for telling a change from a rename: "login", or the token's last 6 characters; None: not known
+    started_key: Option<String>,
+    /// its claude was asked to end and the same session starts again on another account once the terminal has exited
+    reopening: Option<Reopening>,
 }
 
+/// A tab waiting for its claude to end before the session resumes on `account`.
+struct Reopening {
+    account: Account,
+    /// when it was asked (`term::clock`)
+    since: f64,
+    /// "still waiting" said
+    told: bool,
+}
+
+/// The Add token dialog's token field
+const TOKEN_FIELD: &str = "add-token-field";
+
+fn token_field() -> egui::Id {
+    egui::Id::unique(TOKEN_FIELD)
+}
+
+/// How long a reopening tab waits for its claude to end before saying so
+const REOPEN_WAIT: f64 = 10.0;
+
 impl Tab {
-    /// Runs on the machine's token and the machine has changed since it started.
+    /// Runs on the machine's token and the machine has changed since it started (`machine`: its key). A tab that doesn't
+    /// know what it started on isn't stale.
     fn stale(&self, machine: &str) -> bool {
-        self.account == Account::Machine && self.started_with.as_deref().is_some_and(|l| l != machine)
+        self.account == Account::Machine && self.started_key.as_deref().is_some_and(|k| k != machine)
     }
 
     /// background jobs that don't wake Claude soon: shells (servers, training), monitors
@@ -119,6 +143,9 @@ struct Saved {
     account: Account,
     #[serde(default)]
     started_with: Option<String>,
+    /// unknown (an old file) is not stale
+    #[serde(default)]
+    started_key: Option<String>,
 }
 
 /// A tab's own state across a restart (with its screen, in the keeper's snapshot): what the hooks had said.
@@ -571,6 +598,9 @@ struct Outside {
     settings_file: PathBuf,
     /// what happens to a `claude-switch` call
     switch: SwitchBy,
+    /// tests: a tab's program that can't start
+    #[cfg(test)]
+    broken_shell: bool,
 }
 
 /// What a `claude-switch` call does.
@@ -600,6 +630,8 @@ impl Outside {
                 std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(home()).join(".claude")).join("settings.json")
             }),
             switch: if demo { SwitchBy::Never } else { SwitchBy::Run },
+            #[cfg(test)]
+            broken_shell: false,
         }
     }
 
@@ -607,7 +639,7 @@ impl Outside {
     #[cfg(test)]
     fn test(places: cs::trash::Places) -> Outside {
         let (tokens_dir, settings_file) = (places.claude.with_file_name("tokens"), places.claude.join("settings.json"));
-        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]), own_look_file: None, tokens_dir, settings_file, switch: SwitchBy::List }
+        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]), own_look_file: None, tokens_dir, settings_file, switch: SwitchBy::List, broken_shell: false }
     }
 
     /// The saved tokens and the machine's, read now; None when nothing changed since `stamp`.
@@ -618,7 +650,7 @@ impl Outside {
         }
         *stamp = Some(now);
         let mut t = tokens::read(&self.tokens_dir, &self.settings_file);
-        t.switch_ok = self.switch != SwitchBy::Run || tokens::switch_on_path();
+        t.switch_ok = self.switch != SwitchBy::Run || tokens::switch_path().is_some();
         Some(t)
     }
 
@@ -661,6 +693,10 @@ impl Outside {
             None => shell_for(cmd),
             Some(list) => {
                 list.push(format!("tab: {cmd}"));
+                #[cfg(test)]
+                if self.broken_shell {
+                    return ("/no/such/shell".into(), vec![]);
+                }
                 ("/bin/cat".into(), vec![])
             }
         }
@@ -939,8 +975,9 @@ impl Model {
 
     /// Tabs running on the machine's token that has changed since they started.
     fn stale_tabs(&self) -> Vec<usize> {
-        let machine = self.tokens.label();
-        (0..self.tabs.len()).filter(|&i| self.tabs[i].stale(&machine)).collect()
+        let machine = self.tokens.machine_key();
+        // a tab with no session can't be resumed, so it is never counted
+        (0..self.tabs.len()).filter(|&i| self.tabs[i].session.is_some() && self.tabs[i].stale(&machine)).collect()
     }
 
     fn info(&self, session: &Option<String>) -> Option<&Info> {
@@ -1456,8 +1493,9 @@ impl Draw<'_> {
         }
     }
 
-    /// The Add token dialog: a name and the token (masked). Add hands both to `claude-switch -add` (an Act) and the
-    /// token leaves the dialog at once.
+    /// The Add token dialog: a name and the token (masked). Add hands both to `claude-switch -add` (an Act); the dialog
+    /// clears its own copy, and the text field's state (egui keeps typed text and its undo history under the widget's id)
+    /// is removed when the dialog closes.
     fn add_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let Some(mut d) = self.v.add_dlg.take() else { return };
         let pal = self.m.pal;
@@ -1486,7 +1524,7 @@ impl Draw<'_> {
                 String::new()
             };
             ui.label(egui::RichText::new(hint).size(12.0).color(if name_ok { pal.wait } else { pal.danger }));
-            let t = ui.add(egui::TextEdit::singleline(&mut d.token).password(true).hint_text("Token (sk-ant-oat…)").desired_width(f32::INFINITY));
+            let t = ui.add(egui::TextEdit::singleline(&mut d.token).id(token_field()).password(true).hint_text("Token (sk-ant-oat…)").desired_width(f32::INFINITY));
             if t.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && ready {
                 add = true;
             }
@@ -1503,8 +1541,9 @@ impl Draw<'_> {
             self.v.add_dlg = Some(d);
             return;
         }
-        // closed: nothing typed stays
+        // closed: nothing typed stays, nor in the field's own state
         d.token.clear();
+        ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(token_field()));
         self.v.refocus_terminal();
     }
 
@@ -1518,7 +1557,7 @@ impl Draw<'_> {
             return;
         }
         let machine = self.m.tokens.label();
-        let stale = t.stale(&machine);
+        let stale = t.stale(&self.m.tokens.machine_key());
         let items = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
             if ui.radio(t.account == Account::Machine, format!("Whole machine ({machine})")).clicked() && t.account != Account::Machine {
                 acts.push(Act::Reopen(i, Account::Machine));
@@ -1634,10 +1673,11 @@ impl Draw<'_> {
                             ui.add(small(format!("{} scheduled wakeup{}", t.crons, if t.crons == 1 { "" } else { "s" }), pal.bg_work));
                         }
                         let machine = self.m.tokens.label();
+                        let machine_key = self.m.tokens.machine_key();
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.add(small(format!("Token · {}", self.tab_token(t)), pal.fg_muted));
-                            if t.stale(&machine) {
+                            if t.stale(&machine_key) {
                                 ui.label(egui::RichText::new("old token").size(11.5).color(pal.wait))
                                     .on_hover_text(format!("The whole machine is on {machine} now; this tab started on {}. Right-click → Token → Reopen with {machine}.", t.started_with.as_deref().unwrap_or("?")));
                             }
@@ -2529,13 +2569,10 @@ impl Draw<'_> {
         let label = egui::RichText::new(text).size(11.5).color(col);
         let b = match self.m.icons.uri("dialog-password") {
             Some(uri) => egui::Button::new((egui::Image::new(uri).fit_to_exact_size(vec2(14.0, 14.0)), label)),
-            None => egui::Button::new(egui::RichText::new(format!("Token · {}", tk.label())).size(11.5).color(col)),
+            None => egui::Button::new(label),
         };
         let mut resp = ui.add(b.frame(false)).on_hover_text("The account every claude on this machine runs on. Click to switch it.");
         resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if self.m.switching.is_some() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
-        }
         if resp.clicked() {
             acts.push(Act::TokensRefresh);
         }
@@ -3282,7 +3319,7 @@ impl App {
 
     fn save_tabs(&self) {
         let Some(path) = &self.m.out.tabs_file else { return };
-        let saved: Vec<Saved> = self.m.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid, seen: t.claude_seen, account: t.account.clone(), started_with: t.started_with.clone() }).collect();
+        let saved: Vec<Saved> = self.m.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid, seen: t.claude_seen, account: t.account.clone(), started_with: t.started_with.clone(), started_key: t.started_key.clone() }).collect();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         if let Ok(b) = serde_json::to_vec_pretty(&saved) {
             let _ = std::fs::write(path, b);
@@ -3329,7 +3366,7 @@ impl App {
         match self.spawn_tab(ctx, id, &cwd, &cmd) {
             Ok((term, sid)) => {
                 let opened = term::clock();
-                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, stopped_ms: 0, account: shown, started_with: Some(label) });
+                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, stopped_ms: 0, started_key: self.m.tokens.key_of(&shown), account: shown, started_with: Some(label), reopening: None });
                 if select || self.v.sel.is_none() {
                     self.v.sel = Some(self.m.tabs.len() - 1);
                 }
@@ -3344,12 +3381,8 @@ impl App {
     fn spawn_tab(&mut self, ctx: &egui::Context, id: u64, cwd: &str, cmd: &str) -> Result<(Terminal, Option<u64>), String> {
         let mut env = HashMap::new();
         env.insert(ENV_TAB.to_string(), id.to_string());
-        if MAC {
-            let local_bin = format!("{}/.local/bin", home());
-            let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
-            if !path.split(':').any(|p| p == local_bin) {
-                env.insert("PATH".into(), format!("{local_bin}:{path}"));
-            }
+        if MAC && let Some(path) = tokens::path_with_local_bin(&home()) {
+            env.insert("PATH".into(), path);
         }
         let (shell, args) = self.m.out.tab_program(cmd);
         match self.m.keeper.get().map(|k| Terminal::spawn_kept(k, id, ctx, &shell, &args, cwd, env.clone())) {
@@ -3363,42 +3396,75 @@ impl App {
         }
     }
 
-    /// Tab `i` started again on `account`: its claude ends (as closing does) and `--resume` runs in the same place of
-    /// the list, selection kept. A new tab id: what the old claude's hooks still say isn't the new one's. False: not done.
+    /// Tab `i` started again on `account`, in two steps so two claudes never write one transcript: here its claude is
+    /// asked to end (as closing does) and the tab waits, showing it; `finish_reopens` (tick) resumes the session in the
+    /// same place of the list once the terminal has exited, selection kept. False: not started.
     fn reopen(&mut self, ctx: &egui::Context, i: usize, account: Account) -> bool {
         let Some(t) = self.m.tabs.get(i) else { return false };
-        let Some(session) = t.session.clone() else {
+        if t.reopening.is_some() {
+            return false;
+        }
+        if t.session.is_none() {
             self.v.toast("This tab has no session yet: nothing to resume".into(), ctx);
             return false;
-        };
+        }
         if self.m.demo {
             self.v.toast("Demo: nothing reopened".into(), ctx);
             return false;
         }
-        let cwd = t.cwd.clone();
-        let (cmd, shown, label, gone) = self.claude_command(Some(&session), &account);
-        let old = t.id;
         self.hang_up(i);
-        let id = self.m.next_id;
-        self.m.next_id += 1;
-        match self.spawn_tab(ctx, id, &cwd, &cmd) {
-            Ok((term, sid)) => {
-                if self.v.log_view.as_ref().is_some_and(|v| v.tab == old) || self.v.task_view.as_ref().is_some_and(|v| v.tab == old) {
-                    self.v.drop_panes();
+        let t = &mut self.m.tabs[i];
+        if t.sid.is_none() {
+            t.term.hang_up(); // inside the app there is no keeper to do it
+        }
+        t.opened = term::clock();
+        t.reopening = Some(Reopening { account, since: term::clock(), told: false });
+        true
+    }
+
+    /// The tabs whose claude has ended resume their session on the account asked for (tick). A new tab id: what the old
+    /// claude's hooks still say isn't the new one's. When the terminal can't start, the tab is closed and the session is
+    /// left in Recent.
+    fn finish_reopens(&mut self, ctx: &egui::Context) {
+        for i in 0..self.m.tabs.len() {
+            let t = &mut self.m.tabs[i];
+            let Some(r) = t.reopening.as_mut() else { continue };
+            if !t.term.exited {
+                if !r.told && term::clock() - r.since >= REOPEN_WAIT {
+                    r.told = true;
+                    let title = short(&self.m.tab_title(&self.m.tabs[i]));
+                    self.v.toast(format!("“{title}” hasn't ended yet; it reopens when it does"), ctx);
                 }
-                self.v.sub_open.remove(&old);
-                self.v.sub_more.remove(&old);
-                let mut tab = Tab { id, sid, cwd, session: Some(session), term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened: term::clock(), loaded: false, bg: vec![], crons: 0, stopped_ms: 0, account: shown, started_with: Some(label) };
-                tab.term.focus_next = self.v.sel == Some(i);
-                self.m.tabs[i] = tab;
-                self.save_tabs();
-                let msg = gone.unwrap_or_else(|| format!("Reopened on {}", self.m.tabs[i].started_with.as_deref().unwrap_or("?")));
-                self.v.toast(msg, ctx);
-                true
+                continue;
             }
-            Err(e) => {
-                self.v.toast(format!("couldn't reopen the terminal: {e}"), ctx);
-                false
+            let t = &mut self.m.tabs[i];
+            let Some(Reopening { account, .. }) = t.reopening.take() else { continue };
+            let (cwd, old, session) = (t.cwd.clone(), t.id, t.session.clone());
+            let (cmd, shown, label, gone) = self.claude_command(session.as_deref(), &account);
+            let id = self.m.next_id;
+            self.m.next_id += 1;
+            match self.spawn_tab(ctx, id, &cwd, &cmd) {
+                Ok((term, sid)) => {
+                    if self.v.log_view.as_ref().is_some_and(|v| v.tab == old) || self.v.task_view.as_ref().is_some_and(|v| v.tab == old) {
+                        self.v.drop_panes();
+                    }
+                    self.v.sub_open.remove(&old);
+                    self.v.sub_more.remove(&old);
+                    let started_key = self.m.tokens.key_of(&shown);
+                    let mut tab = Tab { id, sid, cwd, session, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened: term::clock(), loaded: false, bg: vec![], crons: 0, stopped_ms: 0, account: shown, started_with: Some(label), started_key, reopening: None };
+                    tab.term.focus_next = self.v.sel == Some(i);
+                    self.m.tabs[i] = tab;
+                    self.save_tabs();
+                    let msg = gone.unwrap_or_else(|| format!("Reopened on {}", self.m.tabs[i].started_with.as_deref().unwrap_or("?")));
+                    self.v.toast(msg, ctx);
+                }
+                Err(e) => {
+                    eprintln!("claude-sessions: couldn't reopen tab {old}: {e}");
+                    let title = short(&self.m.tab_title(&self.m.tabs[i]));
+                    self.close(i);
+                    self.v.toast(format!("couldn't reopen {title}; it's in Recent"), ctx);
+                    return; // the tabs after it moved down one: the rest finish next tick
+                }
             }
         }
     }
@@ -3423,8 +3489,7 @@ impl App {
         let (mut done, mut skipped) = (0, vec![]);
         for i in self.m.stale_tabs() {
             let t = &self.m.tabs[i];
-            let why = t.at_stake().or_else(|| t.session.is_none().then(|| "no session yet".to_string()));
-            match why {
+            match t.at_stake() {
                 Some(why) => skipped.push(format!("“{}” ({why})", short(&self.m.tab_title(t)))),
                 None if self.reopen(ctx, i, Account::Machine) => done += 1,
                 None => {}
@@ -3538,7 +3603,7 @@ impl App {
             }
         };
         let cwd = saved.as_ref().map(|s| s.cwd.clone()).filter(|c| !c.is_empty()).unwrap_or(kept.cwd);
-        let (account, started_with) = saved.as_ref().map(|s| (s.account.clone(), s.started_with.clone())).unwrap_or_default();
+        let (account, started_with, started_key) = saved.as_ref().map(|s| (s.account.clone(), s.started_with.clone(), s.started_key.clone())).unwrap_or_default();
         let session = saved.and_then(|s| s.session).or(kept.session);
         let (state, attention) = if snap.is_some() { (kept.state, kept.attention) } else { (State::Idle, false) };
         eprintln!("claude-sessions: took session {} (tab {}) back, {}", a.sid, a.tab, if snap.is_some() { "screen restored" } else { "no snapshot: redrawn by its program" });
@@ -3563,6 +3628,8 @@ impl App {
             stopped_ms: kept.stopped_ms,
             account,
             started_with,
+            started_key,
+            reopening: None,
         });
     }
 
@@ -3913,13 +3980,15 @@ impl App {
                 }
                 // the tokens (CSA_TOKENS_DIR, CSA_SETTINGS): the second tab on the login account, the third on the first
                 // saved token, the fourth started before the machine's changed
-                let (account, started_with) = match k {
-                    1 => (Account::Login, Some("login".to_string())),
-                    2 => self.m.tokens.list.first().map_or((Account::Machine, None), |t| (Account::Token(t.name.clone()), Some(t.name.clone()))),
-                    3 => (Account::Machine, Some("older token".to_string())),
-                    _ => (Account::Machine, Some(self.m.tokens.label())),
+                let (account, started_with, started_key) = match k {
+                    1 => (Account::Login, Some("login".to_string()), Some("login".to_string())),
+                    2 => self.m.tokens.list.first().map_or((Account::Machine, None, None), |t| (Account::Token(t.name.clone()), Some(t.name.clone()), Some(t.last6.clone()))),
+                    3 => (Account::Machine, Some("older token".to_string()), Some("older".to_string())),
+                    _ => (Account::Machine, Some(self.m.tokens.label()), Some(self.m.tokens.machine_key())),
                 };
-                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, stopped_ms: 0, account, started_with });
+                // CSA_REOPENING=1: the first tab waiting for its claude to end, on the login account
+                let reopening = (k == 0 && std::env::var_os("CSA_REOPENING").is_some()).then(|| Reopening { account: Account::Login, since: term::clock(), told: false });
+                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, stopped_ms: 0, account, started_with, started_key, reopening });
             }
         }
         // screenshots of another tab's details: CSA_SEL=N (from 0)
@@ -4424,6 +4493,10 @@ impl App {
         // over the whole terminal: the cursor block isn't drawn at the line's start
         p.rect_filled(rect, 0.0, self.m.tpal.bg);
         let what = match &t.session {
+            _ if t.reopening.is_some() => {
+                let to = t.reopening.as_ref().map_or(String::new(), |r| tokens::label_of(&r.account, &self.m.tokens));
+                format!("Reopening {} on {to}", self.m.tab_title(t))
+            }
             Some(_) => format!("Resuming {}", self.m.tab_title(t)),
             None => "Starting Claude Code".to_string(),
         };
@@ -4629,7 +4702,7 @@ impl App {
                 Some(s) if s < self.m.tabs.len() => {
                     let tpal = &self.m.tpal;
                     let rect = self.m.tabs[s].term.ui(ui, &font, &bold, tpal, self.m.term_thicken).rect;
-                    if !self.m.tabs[s].loaded {
+                    if !self.m.tabs[s].loaded || self.m.tabs[s].reopening.is_some() {
                         self.loading(ui, rect, &self.m.tabs[s], &font);
                     }
                 }
@@ -4883,11 +4956,14 @@ impl App {
         self.close_untrusted(ctx);
         // tabs whose shell exited (`exit`, or the terminal died) go away
         let before = self.m.tabs.len();
-        let exited: Vec<usize> = (0..self.m.tabs.len()).filter(|&i| self.m.tabs[i].term.exited).collect();
+        // (a tab reopening has exited on purpose: `finish_reopens` resumes it in its place)
+        self.finish_reopens(ctx);
+        let gone = |t: &Tab| t.term.exited && t.reopening.is_none();
+        let exited: Vec<usize> = (0..self.m.tabs.len()).filter(|&i| gone(&self.m.tabs[i])).collect();
         for i in exited {
             self.hang_up(i);
         }
-        self.m.tabs.retain(|t| !t.term.exited);
+        self.m.tabs.retain(|t| !gone(t));
         if self.m.tabs.len() != before {
             self.v.sel = if self.m.tabs.is_empty() { None } else { Some(self.v.sel.unwrap_or(0).min(self.m.tabs.len() - 1)) };
             self.save_tabs();
@@ -5493,6 +5569,13 @@ mod act_tests {
             out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default()
         }
 
+        /// One tick, as after a frame (the exited tabs removed, the reopening ones resumed).
+        fn tick(&mut self) {
+            self.ctx.begin_pass(egui::RawInput::default());
+            self.app.tick(&self.ctx);
+            let _ = self.ctx.end_pass();
+        }
+
         fn work(&self) -> String {
             self.root.join("work").to_string_lossy().into()
         }
@@ -5956,23 +6039,28 @@ mod act_tests {
         t.apply(vec![Act::Select(a)]);
         let old = t.app.m.tabs[a].id;
         t.apply(vec![Act::Reopen(a, Account::Token("b".into()))]);
+        t.tick();
         assert_eq!(t.started().last().unwrap(), &format!("tab: claude --resume s-alpha {}", t.token_arg("b")));
         let tab = &t.app.m.tabs[a];
         assert_eq!((tab.account.clone(), tab.started_with.as_deref(), tab.session.as_deref()), (Account::Token("b".into()), Some("b"), Some("s-alpha")));
         assert_ne!(tab.id, old, "a new tab id: the old claude's hooks aren't the new one's");
         assert_eq!((t.app.m.tabs.len(), t.app.v.sel, t.app.m.tabs[b].session.as_deref()), (2, Some(a), Some("s-beta")), "same place, selection kept");
         t.apply(vec![Act::Reopen(a, Account::Login)]);
+        t.tick();
         assert_eq!(t.started().last().unwrap(), &format!("tab: claude --resume s-alpha {LOGIN_ARG}"));
         assert_eq!(t.app.m.tabs[a].started_with.as_deref(), Some("login"));
         t.apply(vec![Act::Reopen(a, Account::Machine)]);
+        t.tick();
         assert_eq!(t.started().last().unwrap(), "tab: claude --resume s-alpha");
         // a token whose file is gone: the machine's, and said so
         t.apply(vec![Act::Reopen(a, Account::Token("gone".into()))]);
+        t.tick();
         assert_eq!(t.started().last().unwrap(), "tab: claude --resume s-alpha");
         assert_eq!(t.app.m.tabs[a].account, Account::Machine);
         assert!(t.toast().contains("“gone” is gone"), "{}", t.toast());
         // a name that isn't one never reaches a path
         t.apply(vec![Act::Reopen(a, Account::Token("../x".into()))]);
+        t.tick();
         assert_eq!(t.app.m.tabs[a].account, Account::Machine);
         // Claude working in it: asked first, nothing started
         let n = t.started().len();
@@ -5994,6 +6082,7 @@ mod act_tests {
         t.app.m.tabs[a].state = State::Running;
         let id = t.app.m.tabs[a].id;
         t.apply(vec![Act::ReopenNow(id, Account::Token("b".into()))]);
+        t.tick();
         assert_eq!(t.started().last().unwrap(), &format!("tab: claude --resume s-alpha {}", t.token_arg("b")));
         assert!(t.app.m.tabs[a].state == State::Idle && t.app.m.tabs[a].account == Account::Token("b".into()));
         assert_eq!(t.toast(), "Reopened on b");
@@ -6052,18 +6141,94 @@ mod act_tests {
         assert!(t.app.m.stale_tabs().is_empty());
         // the machine moves to b: the tabs started on login are stale (the new one has no session)
         t.machine(Some("fake-oat-bbbbbb123456"));
-        assert_eq!(t.app.m.stale_tabs(), vec![0, 1, 2]);
+        assert_eq!(t.app.m.stale_tabs(), vec![0, 1], "the tab with no session can't be reopened: not counted");
         t.app.m.tabs[a].account = Account::Login;
-        assert_eq!(t.app.m.stale_tabs(), vec![1, 2], "a tab on its own account is never stale");
+        assert_eq!(t.app.m.stale_tabs(), vec![1], "a tab on its own account is never stale");
         t.app.m.tabs[a].account = Account::Machine;
         let n = t.started().len();
         t.apply(vec![Act::ReopenStale]);
+        let toast = t.toast();
+        t.tick();
         assert_eq!(t.started().len(), n + 1, "only the idle one");
         assert_eq!(t.started().last().unwrap(), "tab: claude --resume s-alpha");
         assert_eq!(t.app.m.tabs[a].started_with.as_deref(), Some("b"));
-        let toast = t.toast();
-        assert!(toast.starts_with("Reopened 1 tab ·") && toast.contains("“beta” (Claude is working)") && toast.contains("no session yet"), "{toast}");
-        assert_eq!(t.app.m.stale_tabs(), vec![1, 2]);
+        assert!(toast.starts_with("Reopened 1 tab ·") && toast.contains("“beta” (Claude is working)"), "{toast}");
+        assert_eq!(t.app.m.stale_tabs(), vec![1]);
+    }
+
+    #[test]
+    fn a_reopening_tab_waits_for_its_claude_to_end() {
+        let mut t = t("reopen-wait");
+        let (a, b) = (t.tab(Some("s-alpha")), t.tab(Some("s-beta")));
+        t.apply(vec![Act::Select(a)]);
+        let (old, n) = (t.app.m.tabs[a].id, t.started().len());
+        t.apply(vec![Act::Reopen(a, Account::Login)]);
+        // its claude hasn't ended: nothing resumed, and the tab isn't swept away
+        t.app.m.tabs[a].term.exited = false;
+        t.tick();
+        assert_eq!((t.started().len(), t.app.m.tabs.len(), t.app.m.tabs[a].id), (n, 2, old));
+        assert!(t.app.m.tabs[a].reopening.is_some());
+        // still not ended after 10 s: said once, still waiting
+        t.app.m.tabs[a].reopening.as_mut().unwrap().since -= 11.0;
+        t.tick();
+        assert!(t.toast().contains("hasn't ended yet"), "{}", t.toast());
+        assert_eq!((t.started().len(), t.app.m.tabs.len()), (n, 2));
+        // ended: resumed in the same place, selection kept
+        t.app.m.tabs[a].term.exited = true;
+        t.tick();
+        assert_eq!(t.started().last().unwrap(), &format!("tab: claude --resume s-alpha {LOGIN_ARG}"));
+        assert_eq!((t.app.m.tabs.len(), t.app.v.sel, t.app.m.tabs[b].session.as_deref()), (2, Some(a), Some("s-beta")));
+        assert!(t.app.m.tabs[a].reopening.is_none() && t.app.m.tabs[a].id != old);
+    }
+
+    #[test]
+    fn a_reopen_that_cannot_start_closes_the_tab_and_says_so() {
+        let mut t = t("reopen-fail");
+        let a = t.tab(Some("s-alpha"));
+        t.apply(vec![Act::Reopen(a, Account::Login)]);
+        t.app.m.out.broken_shell = true;
+        t.tick();
+        assert!(t.app.m.tabs.is_empty(), "the tab stays dead otherwise");
+        assert_eq!(t.toast(), "couldn't reopen alpha; it's in Recent");
+    }
+
+    #[test]
+    fn a_failed_reopen_before_another_tab_does_not_panic() {
+        let mut t = t("reopen-fail-two");
+        let a = t.tab(Some("s-alpha"));
+        t.tab(Some("s-beta"));
+        t.apply(vec![Act::Reopen(a, Account::Login)]);
+        t.app.m.out.broken_shell = true;
+        t.tick(); // closing tab 0 shifts tab 1 down: indexing past the end panicked
+        assert_eq!(t.app.m.tabs.len(), 1);
+        assert_eq!(t.app.m.tabs[0].session.as_deref(), Some("s-beta"));
+    }
+
+    #[test]
+    fn a_tab_is_old_when_the_token_changed_not_when_it_was_renamed() {
+        let mut t = t("stale-key");
+        t.token("b", "fake-oat-bbbbbb123456");
+        t.machine(Some("fake-oat-bbbbbb123456"));
+        let a = t.tab(Some("s-alpha"));
+        assert_eq!(t.app.m.tabs[a].started_key.as_deref(), Some("123456"));
+        // the file renamed, then the token saved under no name at all: the same token
+        std::fs::rename(t.app.m.out.token_file("b"), t.app.m.out.token_file("renamed")).unwrap();
+        t.app.m.reload_tokens(true);
+        assert!(t.app.m.stale_tabs().is_empty(), "renamed, not changed");
+        std::fs::remove_file(t.app.m.out.token_file("renamed")).unwrap();
+        t.app.m.reload_tokens(true);
+        assert!(t.app.m.stale_tabs().is_empty(), "no name now, same token");
+        // a tab from before keys: unknown, not old
+        t.app.m.tabs[a].started_key = None;
+        t.machine(Some("fake-oat-cccccc999999"));
+        assert!(t.app.m.stale_tabs().is_empty());
+        t.app.m.tabs[a].started_key = Some("123456".into());
+        assert_eq!(t.app.m.stale_tabs(), vec![a], "another token");
+        // a token called login isn't the /login account
+        t.token("login", "fake-oat-llllll000000");
+        t.machine(Some("fake-oat-llllll000000"));
+        t.app.m.tabs[a].started_key = Some("login".into());
+        assert_eq!(t.app.m.stale_tabs(), vec![a]);
     }
 
     #[test]
@@ -6086,9 +6251,10 @@ mod act_tests {
         let old = r#"[{"cwd":"/x","session":"s","tab":3,"sid":9,"seen":true},{"cwd":"/y","session":null}]"#;
         let saved: Vec<Saved> = serde_json::from_str(old).unwrap();
         assert_eq!((saved[0].account.clone(), saved[0].started_with.clone()), (Account::Machine, None));
-        let now = Saved { cwd: "/x".into(), session: None, tab: 1, sid: None, seen: false, account: Account::Token("b".into()), started_with: Some("b".into()) };
+        let now = Saved { cwd: "/x".into(), session: None, tab: 1, sid: None, seen: false, account: Account::Token("b".into()), started_with: Some("b".into()), started_key: Some("123456".into()) };
         let back: Saved = serde_json::from_str(&serde_json::to_string(&now).unwrap()).unwrap();
-        assert_eq!((back.account, back.started_with.as_deref()), (Account::Token("b".into()), Some("b")));
+        assert_eq!((back.account, back.started_with.as_deref(), back.started_key.as_deref()), (Account::Token("b".into()), Some("b"), Some("123456")));
+        assert_eq!(saved[0].started_key, None, "an old file: unknown");
     }
 
     /// Each Act has its test here, `act_` and its name in snake case.

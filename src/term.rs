@@ -1041,6 +1041,13 @@ impl Terminal {
 
     /// Stops reading the PTY and waits until the reader has: what the program writes from now on stays in the
     /// PTY for whoever reads it next (the app after a restart), and the screen no longer changes.
+    /// Ends a terminal that lives inside the app (no keeper to hang it up): the PTY is dropped, which sends SIGHUP to its
+    /// program, and the terminal counts as exited.
+    pub fn hang_up(&mut self) {
+        let _ = self.sender.send(Msg::Shutdown);
+        self.exited = true;
+    }
+
     pub fn stop_reading(&mut self) {
         let _ = self.sender.send(Msg::Shutdown);
         if let Some(join) = self.reader.take() {
