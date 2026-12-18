@@ -5,6 +5,7 @@
 use crate::hooks::{ENV_TAB, Tail};
 use crate::term::{self, Terminal};
 use crate::theme::{self, Palette, alpha};
+use crate::tokens::{self, Account};
 use cs::Info;
 use cs::tasks::Status;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Rect, Sense, Stroke, pos2, vec2};
@@ -73,9 +74,18 @@ struct Tab {
     crons: usize,
     /// when Claude last stopped or asked for you (ms): a "busy" status from before is stale
     stopped_ms: u64,
+    /// the token its claude was started on (Machine: whatever the whole machine used then)
+    account: Account,
+    /// what that was called when it started ("login", a token's name…); None: not known (a tab from before)
+    started_with: Option<String>,
 }
 
 impl Tab {
+    /// Runs on the machine's token and the machine has changed since it started.
+    fn stale(&self, machine: &str) -> bool {
+        self.account == Account::Machine && self.started_with.as_deref().is_some_and(|l| l != machine)
+    }
+
     /// background jobs that don't wake Claude soon: shells (servers, training), monitors
     fn jobs(&self) -> usize {
         self.bg.iter().filter(|t| !t.wakes_claude()).count()
@@ -104,6 +114,11 @@ struct Saved {
     /// Claude started at least once in this tab (a fresh "New session" tab is `false`: nothing to resume)
     #[serde(default)]
     seen: bool,
+    /// the token the tab runs on, and what the machine's was called when it started (old files have neither)
+    #[serde(default)]
+    account: Account,
+    #[serde(default)]
+    started_with: Option<String>,
 }
 
 /// A tab's own state across a restart (with its screen, in the keeper's snapshot): what the hooks had said.
@@ -513,6 +528,18 @@ enum Act {
     Rescan,
     /// a plain shell's scrollback, a page up or down (Shift+PageUp/PageDown)
     Scroll(usize, alacritty_terminal::grid::Scroll),
+    /// read the saved tokens and the machine's account again now (the status bar's chip opened)
+    TokensRefresh,
+    /// a tab (its index) started again on another account, with `--resume`: asks first while Claude works in it
+    Reopen(usize, Account),
+    /// the same, the confirmation answered (the tab's id)
+    ReopenNow(u64, Account),
+    /// the whole machine on a saved token (Some(name)) or the /login account (None), by `claude-switch`
+    SwitchMachine(Option<String>),
+    /// the tabs running on the machine's token, started before it changed, started again (those Claude isn't working in)
+    ReopenStale,
+    /// a token added (its name, its value) through `claude-switch -add`
+    AddToken(String, String),
 }
 
 pub struct App {
@@ -539,6 +566,22 @@ struct Outside {
     /// the terminal's own colors and font size (terminal.toml), read at start and again when it changes; None: the
     /// look alone
     own_look_file: Option<PathBuf>,
+    /// the saved tokens (claude-switch's folder, only read) and Claude's settings.json (what the machine runs on)
+    tokens_dir: PathBuf,
+    settings_file: PathBuf,
+    /// what happens to a `claude-switch` call
+    switch: SwitchBy,
+}
+
+/// What a `claude-switch` call does.
+#[derive(Clone, Copy, PartialEq)]
+enum SwitchBy {
+    /// it runs (on a thread)
+    Run,
+    /// listed in `Outside::started`, and reported done (tests)
+    List,
+    /// not run: a demo or screenshot must never change the machine
+    Never,
 }
 
 impl Outside {
@@ -549,13 +592,54 @@ impl Outside {
             write_icons: !demo,
             started: None,
             own_look_file: Some(term::own_look_path()),
+            // CSA_TOKENS_DIR and CSA_SETTINGS: screenshots with made-up tokens
+            tokens_dir: std::env::var_os("CSA_TOKENS_DIR").map(PathBuf::from).unwrap_or_else(|| {
+                std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(home()).join(".config")).join("claude-switch/tokens")
+            }),
+            settings_file: std::env::var_os("CSA_SETTINGS").map(PathBuf::from).unwrap_or_else(|| {
+                std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(home()).join(".claude")).join("settings.json")
+            }),
+            switch: if demo { SwitchBy::Never } else { SwitchBy::Run },
         }
     }
 
     /// A test's: its sessions and trash in `places`, nothing kept, programs listed instead of started.
     #[cfg(test)]
     fn test(places: cs::trash::Places) -> Outside {
-        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]), own_look_file: None }
+        let (tokens_dir, settings_file) = (places.claude.with_file_name("tokens"), places.claude.join("settings.json"));
+        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]), own_look_file: None, tokens_dir, settings_file, switch: SwitchBy::List }
+    }
+
+    /// The saved tokens and the machine's, read now; None when nothing changed since `stamp`.
+    fn read_tokens(&self, stamp: &mut Option<tokens::Stamp>) -> Option<tokens::Tokens> {
+        let now = tokens::stamp(&self.tokens_dir, &self.settings_file);
+        if stamp.as_ref() == Some(&now) {
+            return None;
+        }
+        *stamp = Some(now);
+        let mut t = tokens::read(&self.tokens_dir, &self.settings_file);
+        t.switch_ok = self.switch != SwitchBy::Run || tokens::switch_on_path();
+        Some(t)
+    }
+
+    fn token_file(&self, name: &str) -> PathBuf {
+        self.tokens_dir.join(format!("{name}.json"))
+    }
+
+    /// `claude-switch ARGS` (a token on `stdin`, never in the arguments): on a thread, the reply through the receiver.
+    fn switch_run(&mut self, args: &[&str], stdin: Option<String>, ctx: &egui::Context) -> std::sync::mpsc::Receiver<Result<(), String>> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        match self.switch {
+            SwitchBy::Run => tokens::run_switch(args, stdin, ctx.clone()),
+            by => {
+                if let Some(list) = self.started.as_mut().filter(|_| by == SwitchBy::List) {
+                    list.push(format!("claude-switch {}", args.join(" ")));
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                let _ = tx.send(if by == SwitchBy::List { Ok(()) } else { Err("demo: claude-switch isn't run".into()) });
+                rx
+            }
+        }
     }
 
     /// Opens what the person asked for (a folder, icons.toml) in its program.
@@ -679,6 +763,19 @@ struct Model {
     stop_check: f64,
     /// running claudes: pid → session file, to name them and what they started in the process list
     claudes: HashMap<u32, String>,
+    /// the saved tokens and what the machine runs on, and the files' times when last read
+    tokens: tokens::Tokens,
+    tokens_stamp: Option<tokens::Stamp>,
+    /// a `claude-switch` call running (one at a time): what it is, for the status bar; its reply
+    switching: Option<String>,
+    switch_job: Owned<Option<SwitchJob>>,
+}
+
+/// A `claude-switch` call in flight.
+struct SwitchJob {
+    rx: std::sync::mpsc::Receiver<Result<(), String>>,
+    /// Some(name): a token being added; None: the machine switched
+    add: Option<String>,
 }
 
 /// What is on screen (see App::v).
@@ -726,6 +823,20 @@ struct View {
     proc_rect: Rect,
     proc_held: bool,
     kill_ask: Option<KillAsk>,
+    /// "Reopen with another token?" asked: the tab (id), the account, while Claude works in it
+    reopen_ask: Option<(u64, Account)>,
+    /// the Add token dialog
+    add_dlg: Option<AddDlg>,
+    /// screenshots (CSA_TOKEN_UI): chip = the status bar's popup open, menu = the selected tab's menu (right-clicked), submenu = its Token
+    /// submenu shown in it, add = the Add token dialog
+    demo_ui: Option<String>,
+}
+
+/// The Add token dialog: the name and the token being typed (the token is cleared when it is submitted).
+#[derive(Default)]
+struct AddDlg {
+    name: String,
+    token: String,
 }
 
 impl Model {
@@ -780,7 +891,12 @@ impl Model {
         stopping: vec![],
         stop_check: 0.0,
         claudes: HashMap::new(),
+        tokens: Default::default(),
+        tokens_stamp: None,
+        switching: None,
+        switch_job: Owned(None),
         };
+        m.reload_tokens(true);
         if let Some(Err(e)) = m.reload_own_look() {
             eprintln!("terminal.toml: {e}");
         }
@@ -809,6 +925,22 @@ impl Model {
             self.term_font = size.unwrap_or(self.term_font_base);
         }
         Some(read.map(|_| ()))
+    }
+
+    /// Reads the tokens again when their files changed (`force`: whatever the times say).
+    fn reload_tokens(&mut self, force: bool) {
+        if force {
+            self.tokens_stamp = None;
+        }
+        if let Some(t) = self.out.read_tokens(&mut self.tokens_stamp) {
+            self.tokens = t;
+        }
+    }
+
+    /// Tabs running on the machine's token that has changed since they started.
+    fn stale_tabs(&self) -> Vec<usize> {
+        let machine = self.tokens.label();
+        (0..self.tabs.len()).filter(|&i| self.tabs[i].stale(&machine)).collect()
     }
 
     fn info(&self, session: &Option<String>) -> Option<&Info> {
@@ -931,6 +1063,9 @@ impl View {
         proc_rect: Rect::NOTHING,
         proc_held: false,
         kill_ask: None,
+        reopen_ask: None,
+        add_dlg: None,
+        demo_ui: None,
         ui,
         ui_file,
         }
@@ -981,6 +1116,8 @@ impl View {
             || self.delete_ask.is_some()
             || self.cleanup.is_some()
             || self.kill_ask.is_some()
+            || self.reopen_ask.is_some()
+            || self.add_dlg.is_some()
             || self.quit_ask
     }
 
@@ -1303,6 +1440,121 @@ impl Draw<'_> {
                 Some(false) => self.v.refocus_terminal(),
                 None => self.v.kill_ask = Some(k),
             }
+        } else if let Some((id, account)) = self.v.reopen_ask.take() {
+            let Some(t) = self.m.tabs.iter().find(|t| t.id == id) else { return };
+            let to = tokens::label_of(&account, &self.m.tokens);
+            let body = format!("“{}”: {}.", self.m.tab_title(t), t.at_stake().unwrap_or_else(|| "nothing running".into()));
+            let hint = format!("Reopening on {to} ends Claude here, background jobs included, and resumes the session. The terminal keeps its place.");
+            match confirm(ctx, &pal, "reopen", &format!("Reopen this terminal on {to}?"), &body, &hint, "Reopen", false) {
+                Some(true) => {
+                    acts.push(Act::ReopenNow(id, account));
+                    self.v.refocus_terminal();
+                }
+                Some(false) => self.v.refocus_terminal(),
+                None => self.v.reopen_ask = Some((id, account)),
+            }
+        }
+    }
+
+    /// The Add token dialog: a name and the token (masked). Add hands both to `claude-switch -add` (an Act) and the
+    /// token leaves the dialog at once.
+    fn add_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let Some(mut d) = self.v.add_dlg.take() else { return };
+        let pal = self.m.pal;
+        let name = d.name.trim().to_string();
+        let name_ok = tokens::valid_name(&name);
+        let replaces = self.m.tokens.get(&name).is_some();
+        let ready = name_ok && !d.token.trim().is_empty();
+        let (mut add, mut cancel) = (false, false);
+        let resp = egui::Modal::new(egui::Id::unique("add-token")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(egui::RichText::new("Add token").size(15.0).color(pal.fg_strong));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("From `claude setup-token`. claude-switch stores it in its own folder; this app never keeps it.").size(12.0).color(pal.fg_muted));
+            ui.add_space(8.0);
+            let n = ui.add(egui::TextEdit::singleline(&mut d.name).hint_text("Name (work, personal…)").desired_width(f32::INFINITY));
+            if d.name.is_empty() && d.token.is_empty() && ui.memory(|m| m.focused().is_none()) {
+                n.request_focus();
+            }
+            let hint = if name.is_empty() {
+                String::new()
+            } else if !name_ok {
+                "Letters, digits, . _ - ; up to 32, starting with a letter or digit".to_string()
+            } else if replaces {
+                format!("“{name}” exists: its token is replaced")
+            } else {
+                String::new()
+            };
+            ui.label(egui::RichText::new(hint).size(12.0).color(if name_ok { pal.wait } else { pal.danger }));
+            let t = ui.add(egui::TextEdit::singleline(&mut d.token).password(true).hint_text("Token (sk-ant-oat…)").desired_width(f32::INFINITY));
+            if t.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && ready {
+                add = true;
+            }
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let go = egui::Button::new(egui::RichText::new("Add").color(pal.fg_strong)).fill(alpha(pal.accent, 0.22)).min_size(vec2(72.0, 26.0));
+                add |= ui.add_enabled(ready, go).clicked();
+                cancel = ui.add(egui::Button::new("Cancel").min_size(vec2(72.0, 26.0))).clicked();
+            });
+        });
+        if add {
+            acts.push(Act::AddToken(name, std::mem::take(&mut d.token)));
+        } else if !cancel && !resp.should_close() {
+            self.v.add_dlg = Some(d);
+            return;
+        }
+        // closed: nothing typed stays
+        d.token.clear();
+        self.v.refocus_terminal();
+    }
+
+    /// The "Token" submenu of an open tab's menu: the whole machine's, the /login account and each saved token, the
+    /// tab's checked; picking another reopens the tab on it. A Machine tab started before the machine changed
+    /// gets "Reopen with …".
+    fn token_menu(&self, ui: &mut egui::Ui, i: usize, acts: &mut Vec<Act>) {
+        let t = &self.m.tabs[i];
+        if t.session.is_none() {
+            ui.add_enabled(false, egui::Button::new("Token")).on_disabled_hover_text("No session yet: the tab can be reopened on another token once Claude has started it");
+            return;
+        }
+        let machine = self.m.tokens.label();
+        let stale = t.stale(&machine);
+        let items = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
+            if ui.radio(t.account == Account::Machine, format!("Whole machine ({machine})")).clicked() && t.account != Account::Machine {
+                acts.push(Act::Reopen(i, Account::Machine));
+            }
+            if ui.radio(t.account == Account::Login, "Login").clicked() && t.account != Account::Login {
+                acts.push(Act::Reopen(i, Account::Login));
+            }
+            for k in &self.m.tokens.list {
+                let a = Account::Token(k.name.clone());
+                if ui.radio(t.account == a, format!("{} …{}", k.name, k.last6)).clicked() && t.account != a {
+                    acts.push(Act::Reopen(i, a));
+                }
+            }
+            if stale {
+                ui.separator();
+                if ui.button(egui::RichText::new(format!("Reopen with {machine}")).color(self.m.pal.wait)).clicked() {
+                    acts.push(Act::Reopen(i, Account::Machine));
+                }
+            }
+        };
+        if self.v.demo_ui.as_deref() == Some("submenu") {
+            // a screenshot can't hover: the submenu's items in the menu itself
+            ui.label(egui::RichText::new(format!("Token · {}", self.tab_token(t))).size(11.5).color(self.m.pal.header));
+            items(ui, acts);
+        } else {
+            ui.menu_button(format!("Token · {}", self.tab_token(t)), |ui| items(ui, acts));
+        }
+    }
+
+    /// What a tab runs on, for its menu and details: "login", "name …last6", "name (machine)".
+    fn tab_token(&self, t: &Tab) -> String {
+        let named = |n: &str| self.m.tokens.get(n).map_or_else(|| n.to_string(), |k| format!("{n} …{}", k.last6));
+        match &t.account {
+            Account::Login => "login".into(),
+            Account::Token(n) => named(n),
+            Account::Machine => format!("{} (machine)", t.started_with.clone().unwrap_or_else(|| self.m.tokens.label())),
         }
     }
 
@@ -1381,6 +1633,15 @@ impl Draw<'_> {
                         } else if t.crons > 0 {
                             ui.add(small(format!("{} scheduled wakeup{}", t.crons, if t.crons == 1 { "" } else { "s" }), pal.bg_work));
                         }
+                        let machine = self.m.tokens.label();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add(small(format!("Token · {}", self.tab_token(t)), pal.fg_muted));
+                            if t.stale(&machine) {
+                                ui.label(egui::RichText::new("old token").size(11.5).color(pal.wait))
+                                    .on_hover_text(format!("The whole machine is on {machine} now; this tab started on {}. Right-click → Token → Reopen with {machine}.", t.started_with.as_deref().unwrap_or("?")));
+                            }
+                        });
                         ui.add_space(2.0);
                         // wraps instead of clipping when the tree is narrow
                         ui.horizontal_wrapped(|ui| {
@@ -2015,6 +2276,8 @@ impl Draw<'_> {
                 if pinned && ui.button("Remove custom icon").clicked() {
                     acts.push(Act::Unpin(key.clone()));
                 }
+                ui.separator();
+                self.token_menu(ui, i, acts);
             });
         }
         let (rect, r) = ui.allocate_exact_size(vec2(w, 44.0), Sense::click());
@@ -2222,7 +2485,7 @@ impl Draw<'_> {
     }
 
     /// Returns true when "Restart" (into a new build) was clicked.
-    fn status_bar(&self, ui: &mut egui::Ui) -> bool {
+    fn status_bar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) -> bool {
         let pal = self.m.pal;
         let mut restart = false;
         ui.horizontal_centered(|ui| {
@@ -2237,6 +2500,7 @@ impl Draw<'_> {
             ui.label(t(k("Ctrl+Shift+B tree · Ctrl+Shift+K search · Ctrl+Shift+J next waiting · Ctrl+Shift+T new session · Alt+1–9 switch tab"), pal.fg_dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
+                self.token_chip(ui, acts);
                 ui.label(t(format!("{} sessions", self.m.sessions.len()), pal.fg_muted));
                 if self.m.update_ready {
                     let b = egui::Button::new(t("New build · Restart".into(), pal.accent)).fill(alpha(pal.accent, 0.14)).corner_radius(9.0);
@@ -2248,6 +2512,67 @@ impl Draw<'_> {
             });
         });
         restart
+    }
+
+    /// The whole machine's account in the status bar: its label with a key (Papirus), amber while a `claude-switch`
+    /// runs or tabs are on an old token. Click: the accounts to switch the machine to, reopening the tabs on the old
+    /// token, Add token…
+    fn token_chip(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let pal = self.m.pal;
+        let tk = &self.m.tokens;
+        let stale = self.m.stale_tabs().len();
+        let (text, col) = match &self.m.switching {
+            Some(what) => (format!("{what}…"), pal.wait),
+            None if stale > 0 => (format!("{} · {stale} old", tk.label()), pal.wait),
+            None => (tk.label(), pal.fg_muted),
+        };
+        let label = egui::RichText::new(text).size(11.5).color(col);
+        let b = match self.m.icons.uri("dialog-password") {
+            Some(uri) => egui::Button::new((egui::Image::new(uri).fit_to_exact_size(vec2(14.0, 14.0)), label)),
+            None => egui::Button::new(egui::RichText::new(format!("Token · {}", tk.label())).size(11.5).color(col)),
+        };
+        let mut resp = ui.add(b.frame(false)).on_hover_text("The account every claude on this machine runs on. Click to switch it.");
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if self.m.switching.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+        }
+        if resp.clicked() {
+            acts.push(Act::TokensRefresh);
+        }
+        if self.v.demo_ui.as_deref() == Some("chip") {
+            self.v.demo_ui = None;
+            egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&resp));
+        }
+        egui::Popup::menu(&resp).align(egui::RectAlign::TOP_END).show(|ui| {
+            ui.set_min_width(230.0);
+            ui.label(egui::RichText::new("WHOLE MACHINE").size(10.5).color(pal.header));
+            let idle = self.m.switching.is_none() && tk.switch_ok;
+            let now = &tk.machine;
+            let mut rows: Vec<(Option<String>, String, bool)> = vec![(None, "Login".into(), *now == tokens::Machine::Login)];
+            rows.extend(tk.list.iter().map(|k| (Some(k.name.clone()), format!("{} …{}", k.name, k.last6), *now == tokens::Machine::Token(k.name.clone()))));
+            for (name, text, on) in rows {
+                if ui.add_enabled(idle, egui::RadioButton::new(on, text)).clicked() && !on {
+                    acts.push(Act::SwitchMachine(name));
+                }
+            }
+            if let tokens::Machine::Other(_) = now {
+                ui.label(egui::RichText::new(tk.label()).size(12.0).color(pal.fg_dim));
+            }
+            if !tk.switch_ok {
+                ui.label(egui::RichText::new("claude-switch isn't on PATH: tabs can still pick a token").size(12.0).color(pal.fg_dim));
+            }
+            if stale > 0 {
+                ui.separator();
+                let n = format!("Reopen {stale} tab{} on {}", if stale == 1 { "" } else { "s" }, tk.label());
+                if ui.button(egui::RichText::new(n).color(pal.wait)).on_hover_text("Tabs started before the machine's account changed. Those Claude is working in are skipped.").clicked() {
+                    acts.push(Act::ReopenStale);
+                }
+            }
+            ui.separator();
+            if ui.add_enabled(idle, egui::Button::new("Add token…")).on_disabled_hover_text("Needs claude-switch, and no switch running").clicked() {
+                self.v.add_dlg = Some(AddDlg::default());
+            }
+        });
     }
 
     /// Tab `i`'s sub tasks under its row (src/subtasks.rs): a line saying what runs and what is done (a click folds the
@@ -2507,6 +2832,8 @@ impl Draw<'_> {
                     if pinned && ui.button("Remove custom icon").clicked() {
                         acts.push(Act::Unpin(key.clone()));
                     }
+                    ui.separator();
+                    self.token_menu(ui, i, acts);
                     ui.separator();
                     if ui.button(if MAC { "Show in Finder" } else { "Open folder in file manager" }).clicked() {
                         acts.push(Act::OpenDir(cwd.clone()));
@@ -2773,6 +3100,10 @@ impl App {
                 folded: ["open", "recent"].map(|n| std::env::var("CSA_FOLD").is_ok_and(|v| v.split(',').any(|x| x == n))),
             };
             // CSA_PROCS=cpu or mem opens the process list
+            app.v.demo_ui = std::env::var("CSA_TOKEN_UI").ok();
+            if app.v.demo_ui.as_deref() == Some("add") {
+                app.v.add_dlg = Some(AddDlg { name: "personal".into(), token: "fake-oat-demo".into() });
+            }
             app.v.procs = match std::env::var("CSA_PROCS").as_deref() {
                 Ok("cpu") => Some(Sort::Cpu),
                 Ok("mem" | "ram") => Some(Sort::Mem),
@@ -2895,7 +3226,7 @@ impl App {
                     }
                     app.take_back(&cc.egui_ctx, a, Some(s));
                 } else if s.session.is_some() && Path::new(&s.cwd).is_dir() {
-                    app.open(&cc.egui_ctx, s.cwd, s.session, false);
+                    app.open_as(&cc.egui_ctx, s.cwd, s.session, false, s.account);
                 }
             }
             for a in kept {
@@ -2951,7 +3282,7 @@ impl App {
 
     fn save_tabs(&self) {
         let Some(path) = &self.m.out.tabs_file else { return };
-        let saved: Vec<Saved> = self.m.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid, seen: t.claude_seen }).collect();
+        let saved: Vec<Saved> = self.m.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid, seen: t.claude_seen, account: t.account.clone(), started_with: t.started_with.clone() }).collect();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         if let Ok(b) = serde_json::to_vec_pretty(&saved) {
             let _ = std::fs::write(path, b);
@@ -2959,6 +3290,28 @@ impl App {
     }
 
     fn open(&mut self, ctx: &egui::Context, cwd: String, resume: Option<String>, select: bool) {
+        self.open_as(ctx, cwd, resume, select, Account::Machine);
+    }
+
+    /// The claude command for `resume` on `account`, the account it really runs on (a token whose file is gone runs on
+    /// the machine's: the Err says so) and what that is called now.
+    fn claude_command(&self, resume: Option<&str>, account: &Account) -> (String, Account, String, Option<String>) {
+        let (account, gone) = match account {
+            Account::Token(n) if !tokens::valid_name(n) || !self.m.out.token_file(n).is_file() => (Account::Machine, Some(format!("Token “{n}” is gone: using the whole machine's account"))),
+            a => (a.clone(), None),
+        };
+        let mut cmd = self.m.claude.clone();
+        if let Some(s) = resume {
+            cmd += &format!(" --resume {s}");
+        }
+        if let Some(arg) = tokens::settings_arg(&account, &self.m.out.tokens_dir) {
+            cmd += &format!(" {arg}");
+        }
+        let label = tokens::label_of(&account, &self.m.tokens);
+        (cmd, account, label, gone)
+    }
+
+    fn open_as(&mut self, ctx: &egui::Context, cwd: String, resume: Option<String>, select: bool, account: Account) {
         if let Some(id) = &resume && let Some(i) = self.m.tabs.iter().position(|t| t.session.as_deref() == Some(id)) {
             if select {
                 self.v.sel = Some(i);
@@ -2969,10 +3322,26 @@ impl App {
         }
         let id = self.m.next_id;
         self.m.next_id += 1;
-        let cmd = match &resume {
-            Some(s) => format!("{} --resume {}", self.m.claude, s),
-            None => self.m.claude.clone(),
-        };
+        let (cmd, shown, label, gone) = self.claude_command(resume.as_deref(), &account);
+        if let Some(msg) = gone {
+            self.v.toast(msg, ctx);
+        }
+        match self.spawn_tab(ctx, id, &cwd, &cmd) {
+            Ok((term, sid)) => {
+                let opened = term::clock();
+                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, stopped_ms: 0, account: shown, started_with: Some(label) });
+                if select || self.v.sel.is_none() {
+                    self.v.sel = Some(self.m.tabs.len() - 1);
+                }
+                self.save_tabs();
+            }
+            Err(e) => self.v.toast(format!("couldn't open a terminal: {e}"), ctx),
+        }
+    }
+
+    /// A terminal running `cmd` in `cwd` for tab `id`: in the keeper, so the session outlives the app; inside the app
+    /// when there's none (or it failed).
+    fn spawn_tab(&mut self, ctx: &egui::Context, id: u64, cwd: &str, cmd: &str) -> Result<(Terminal, Option<u64>), String> {
         let mut env = HashMap::new();
         env.insert(ENV_TAB.to_string(), id.to_string());
         if MAC {
@@ -2982,28 +3351,147 @@ impl App {
                 env.insert("PATH".into(), format!("{local_bin}:{path}"));
             }
         }
-        let (shell, args) = self.m.out.tab_program(&cmd);
-        // in the keeper, so the session outlives the app; inside the app when there's none (or it failed)
-        let spawned = match self.m.keeper.get().map(|k| Terminal::spawn_kept(k, id, ctx, &shell, &args, &cwd, env.clone())) {
+        let (shell, args) = self.m.out.tab_program(cmd);
+        match self.m.keeper.get().map(|k| Terminal::spawn_kept(k, id, ctx, &shell, &args, cwd, env.clone())) {
             Some(Ok((term, sid))) => Ok((term, Some(sid))),
             other => {
                 if let Some(Err(e)) = other {
                     eprintln!("claude-sessions: the PTY keeper couldn't start the tab ({e}); running it inside the app");
                 }
-                Terminal::spawn(ctx, &shell, &args, &cwd, env).map(|t| (t, None))
+                Terminal::spawn(ctx, &shell, &args, cwd, env).map(|t| (t, None)).map_err(|e| e.to_string())
             }
-        };
-        match spawned {
-            Ok((term, sid)) => {
-                let opened = term::clock();
-                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, stopped_ms: 0 });
-                if select || self.v.sel.is_none() {
-                    self.v.sel = Some(self.m.tabs.len() - 1);
-                }
-                self.save_tabs();
-            }
-            Err(e) => self.v.toast(format!("couldn't open a terminal: {e}"), ctx),
         }
+    }
+
+    /// Tab `i` started again on `account`: its claude ends (as closing does) and `--resume` runs in the same place of
+    /// the list, selection kept. A new tab id: what the old claude's hooks still say isn't the new one's. False: not done.
+    fn reopen(&mut self, ctx: &egui::Context, i: usize, account: Account) -> bool {
+        let Some(t) = self.m.tabs.get(i) else { return false };
+        let Some(session) = t.session.clone() else {
+            self.v.toast("This tab has no session yet: nothing to resume".into(), ctx);
+            return false;
+        };
+        if self.m.demo {
+            self.v.toast("Demo: nothing reopened".into(), ctx);
+            return false;
+        }
+        let cwd = t.cwd.clone();
+        let (cmd, shown, label, gone) = self.claude_command(Some(&session), &account);
+        let old = t.id;
+        self.hang_up(i);
+        let id = self.m.next_id;
+        self.m.next_id += 1;
+        match self.spawn_tab(ctx, id, &cwd, &cmd) {
+            Ok((term, sid)) => {
+                if self.v.log_view.as_ref().is_some_and(|v| v.tab == old) || self.v.task_view.as_ref().is_some_and(|v| v.tab == old) {
+                    self.v.drop_panes();
+                }
+                self.v.sub_open.remove(&old);
+                self.v.sub_more.remove(&old);
+                let mut tab = Tab { id, sid, cwd, session: Some(session), term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened: term::clock(), loaded: false, bg: vec![], crons: 0, stopped_ms: 0, account: shown, started_with: Some(label) };
+                tab.term.focus_next = self.v.sel == Some(i);
+                self.m.tabs[i] = tab;
+                self.save_tabs();
+                let msg = gone.unwrap_or_else(|| format!("Reopened on {}", self.m.tabs[i].started_with.as_deref().unwrap_or("?")));
+                self.v.toast(msg, ctx);
+                true
+            }
+            Err(e) => {
+                self.v.toast(format!("couldn't reopen the terminal: {e}"), ctx);
+                false
+            }
+        }
+    }
+
+    /// Reopen a tab on another account, asking first when Claude is working in it (that stops it mid-turn)
+    fn request_reopen(&mut self, ctx: &egui::Context, i: usize, account: Account) {
+        let Some(t) = self.m.tabs.get(i) else { return };
+        if t.session.is_some() && t.at_stake().is_some() && !self.m.demo {
+            self.v.reopen_ask = Some((t.id, account));
+        } else {
+            self.reopen(ctx, i, account);
+        }
+    }
+
+    /// The tabs on the machine's token that started before it changed, reopened on it: not those Claude is working in
+    /// (an idle one may hold a typed draft too, so this runs only on a click), which are named in the toast.
+    fn reopen_stale(&mut self, ctx: &egui::Context) {
+        if self.m.demo {
+            self.v.toast("Demo: nothing reopened".into(), ctx);
+            return;
+        }
+        let (mut done, mut skipped) = (0, vec![]);
+        for i in self.m.stale_tabs() {
+            let t = &self.m.tabs[i];
+            let why = t.at_stake().or_else(|| t.session.is_none().then(|| "no session yet".to_string()));
+            match why {
+                Some(why) => skipped.push(format!("“{}” ({why})", short(&self.m.tab_title(t)))),
+                None if self.reopen(ctx, i, Account::Machine) => done += 1,
+                None => {}
+            }
+        }
+        let mut msg = format!("Reopened {done} tab{}", if done == 1 { "" } else { "s" });
+        if !skipped.is_empty() {
+            msg += &format!(" · skipped {}", skipped.join(", "));
+        }
+        self.v.toast(msg, ctx);
+    }
+
+    /// `claude-switch` on the machine: a saved token (Some(name)) or the /login account (None). One call at a time.
+    fn start_switch(&mut self, ctx: &egui::Context, name: Option<String>) {
+        if self.m.switch_job.get().is_some() {
+            self.v.toast("claude-switch is still running".into(), ctx);
+        } else if !self.m.tokens.switch_ok {
+            self.v.toast("claude-switch isn't on PATH".into(), ctx);
+        } else if name.as_deref().is_some_and(|n| !tokens::valid_name(n)) {
+            self.v.toast("Not a token name".into(), ctx);
+        } else {
+            let rx = match &name {
+                Some(n) => self.m.out.switch_run(&["-token", n], None, ctx),
+                None => self.m.out.switch_run(&["-default"], None, ctx),
+            };
+            self.m.switching = Some(name.unwrap_or_else(|| "login".into()));
+            *self.m.switch_job.get() = Some(SwitchJob { rx, add: None });
+        }
+    }
+
+    /// `claude-switch -add NAME` with the token on its stdin (never on a command line).
+    fn add_token(&mut self, ctx: &egui::Context, name: String, token: String) {
+        if self.m.switch_job.get().is_some() {
+            self.v.toast("claude-switch is still running".into(), ctx);
+        } else if !self.m.tokens.switch_ok {
+            self.v.toast("claude-switch isn't on PATH".into(), ctx);
+        } else if !tokens::valid_name(&name) || token.trim().is_empty() {
+            self.v.toast("Needs a name (letters, digits, . _ -) and a token".into(), ctx);
+        } else {
+            let rx = self.m.out.switch_run(&["-add", &name], Some(token), ctx);
+            self.m.switching = Some(format!("adding {name}"));
+            *self.m.switch_job.get() = Some(SwitchJob { rx, add: Some(name) });
+        }
+    }
+
+    /// The reply of the `claude-switch` call in flight, once it is in (tick): the tokens read again, the result toasted.
+    fn poll_switch(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError::{Disconnected, Empty};
+        let reply = self.m.switch_job.get().as_ref().and_then(|j| match j.rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(Disconnected) => Some(Err("claude-switch ended without an answer".to_string())),
+            Err(Empty) => None,
+        });
+        let (Some(reply), Some(job)) = (reply, self.m.switch_job.get().take()) else { return };
+        self.m.switching = None;
+        self.m.reload_tokens(true);
+        let msg = match (job.add, reply) {
+            (None, Ok(())) => {
+                let stale = self.m.stale_tabs().len();
+                let old = if stale == 0 { String::new() } else { format!(" · {stale} tab{} still on the old token: Token chip → Reopen", if stale == 1 { "" } else { "s" }) };
+                format!("Whole machine now on {}{old}", self.m.tokens.label())
+            }
+            (None, Err(e)) => format!("Couldn't switch: {e}"),
+            (Some(n), Ok(())) => format!("Saved token “{n}”"),
+            (Some(n), Err(e)) => format!("Couldn't add “{n}”: {e}"),
+        };
+        self.v.toast(msg, ctx);
     }
 
     /// Close a tab, asking first when Claude is working in it (closing stops it mid-turn)
@@ -3050,6 +3538,7 @@ impl App {
             }
         };
         let cwd = saved.as_ref().map(|s| s.cwd.clone()).filter(|c| !c.is_empty()).unwrap_or(kept.cwd);
+        let (account, started_with) = saved.as_ref().map(|s| (s.account.clone(), s.started_with.clone())).unwrap_or_default();
         let session = saved.and_then(|s| s.session).or(kept.session);
         let (state, attention) = if snap.is_some() { (kept.state, kept.attention) } else { (State::Idle, false) };
         eprintln!("claude-sessions: took session {} (tab {}) back, {}", a.sid, a.tab, if snap.is_some() { "screen restored" } else { "no snapshot: redrawn by its program" });
@@ -3072,6 +3561,8 @@ impl App {
             bg: crate::hooks::work(&kept.bg),
             crons: kept.crons,
             stopped_ms: kept.stopped_ms,
+            account,
+            started_with,
         });
     }
 
@@ -3357,6 +3848,16 @@ impl App {
                 }
                 Act::Restart => self.restart(ctx),
                 Act::Rescan => self.m.last_scan = -100.0,
+                Act::TokensRefresh => self.m.reload_tokens(true),
+                Act::Reopen(i, account) => self.request_reopen(ctx, i, account),
+                Act::ReopenNow(id, account) => {
+                    if let Some(i) = self.m.tabs.iter().position(|t| t.id == id) {
+                        self.reopen(ctx, i, account);
+                    }
+                }
+                Act::SwitchMachine(name) => self.start_switch(ctx, name),
+                Act::ReopenStale => self.reopen_stale(ctx),
+                Act::AddToken(name, token) => self.add_token(ctx, name, token),
                 Act::Scroll(s, dir) => {
                     if let Some(t) = self.m.tabs.get_mut(s) {
                         t.term.scroll(dir);
@@ -3410,7 +3911,15 @@ impl App {
                 if let Some(path) = self.m.info(&sid).map(|s| s.path.clone()).filter(|_| !self.m.real_tasks) {
                     self.m.watch.lists.insert(path, crate::subtasks::demo_list(k));
                 }
-                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, stopped_ms: 0 });
+                // the tokens (CSA_TOKENS_DIR, CSA_SETTINGS): the second tab on the login account, the third on the first
+                // saved token, the fourth started before the machine's changed
+                let (account, started_with) = match k {
+                    1 => (Account::Login, Some("login".to_string())),
+                    2 => self.m.tokens.list.first().map_or((Account::Machine, None), |t| (Account::Token(t.name.clone()), Some(t.name.clone()))),
+                    3 => (Account::Machine, Some("older token".to_string())),
+                    _ => (Account::Machine, Some(self.m.tokens.label())),
+                };
+                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, stopped_ms: 0, account, started_with });
             }
         }
         // screenshots of another tab's details: CSA_SEL=N (from 0)
@@ -4175,6 +4684,14 @@ impl eframe::App for App {
     /// composing, so it's dropped before egui sees it; one that ends a composition still goes through.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         drop_idle_preedits(&mut raw_input.events, self.m.tabs.iter().any(|t| t.term.composing()));
+        // screenshots of the tab menu (CSA_TOKEN_UI, CSA_SEL=3): a right click on the selected tab's row
+        if matches!(self.v.demo_ui.as_deref(), Some("menu" | "submenu")) && self.shot.as_ref().is_some_and(|s| s.frame == 8) {
+            let pos = pos2(150.0, 776.0);
+            raw_input.events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                raw_input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            }
+        }
     }
 
     /// Runs before every ui() and also while the window is hidden (covered, minimized, another Space on macOS),
@@ -4251,6 +4768,7 @@ impl App {
         // icons.toml and terminal.toml, read again when they change
         if now - self.m.last_icon_check > 2.0 {
             self.m.last_icon_check = now;
+            self.m.reload_tokens(false);
             match self.m.icons.reload_if_changed() {
                 Some(Ok(())) => self.v.toast("Reloaded the icon rules (icons.toml)".into(), ctx),
                 Some(Err(e)) => self.v.toast(e, ctx),
@@ -4262,6 +4780,7 @@ impl App {
                 None => {}
             }
         }
+        self.poll_switch(ctx);
         // the tray's "Show" (the window is there: to the front) and "Quit"
         while let Some(a) = if self.m.hiding { None } else { crate::tray::take() } {
             match a {
@@ -4417,7 +4936,7 @@ impl App {
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(pal.bg_title).stroke(Stroke::new(1.0, pal.border)))
             .show(ui, |ui| {
-                if self.d().status_bar(ui) {
+                if self.d().status_bar(ui, &mut acts) {
                     acts.push(Act::Restart);
                 }
             });
@@ -4482,6 +5001,7 @@ impl App {
         self.d().icon_picker(&ctx, &mut acts);
         self.d().cleanup_dialog(&ctx, &mut acts);
         self.d().confirm_dialogs(&ctx, &mut acts);
+        self.d().add_dialog(&ctx, &mut acts);
         // the Undo of the last delete, with the toast above it when both show
         let undo_shown = self.v.undo.as_ref().is_some_and(|(_, t)| now - t < UNDO_SECS);
         if let Some((entries, _)) = self.v.undo.as_ref().filter(|_| undo_shown) {
@@ -4612,7 +5132,7 @@ mod rule_tests {
             "Draw holds the model shared (m: &'a Model), so the compiler stops drawing that changes it"
         );
         let draw = blocks(&src, "impl Draw<'_> {");
-        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "processes"] {
+        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "processes", "token_chip", "token_menu", "add_dialog"] {
             assert!(draw.iter().any(|(_, l)| l.starts_with(&format!("    fn {f}("))), "{f} isn't drawn in impl Draw any more");
         }
         // App's methods: from "    fn name" to the next "    }" (impl blocks are indented 4)
@@ -5385,6 +5905,190 @@ mod act_tests {
         assert_eq!((t.app.v.sub_more.get(&7), t.app.v.sub_open.get(&7)), (Some(&20), Some(&true)));
         t.apply(vec![Act::SubMore(7, 0)]);
         assert!(!t.app.v.sub_more.contains_key(&7));
+    }
+
+    impl T {
+        /// A saved token's file, as claude-switch writes it; the tokens read again.
+        fn token(&mut self, name: &str, value: &str) {
+            let dir = self.app.m.out.tokens_dir.clone();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.json")), format!("{{\"env\":{{\"CLAUDE_CODE_OAUTH_TOKEN\":\"{value}\"}}}}")).unwrap();
+            self.app.m.reload_tokens(true);
+        }
+
+        /// settings.json as claude-switch leaves it: the machine on `value` (None: the login account).
+        fn machine(&mut self, value: Option<&str>) {
+            let file = self.app.m.out.settings_file.clone();
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let env = value.map(|v| format!("{{\"CLAUDE_CODE_OAUTH_TOKEN\":\"{v}\"}}")).unwrap_or_else(|| "{}".into());
+            std::fs::write(file, format!("{{\"env\":{env}}}")).unwrap();
+            self.app.m.reload_tokens(true);
+        }
+
+        fn token_arg(&self, name: &str) -> String {
+            format!("--settings '{}/{name}.json'", self.app.m.out.tokens_dir.display())
+        }
+    }
+
+    const LOGIN_ARG: &str = "--settings '{\"env\":{\"CLAUDE_CODE_OAUTH_TOKEN\":\"\"}}'";
+
+    #[test]
+    fn act_tokens_refresh() {
+        let mut t = t("tokens-refresh");
+        assert_eq!(t.app.m.tokens.label(), "login");
+        let dir = t.app.m.out.tokens_dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b.json"), "{\"env\":{\"CLAUDE_CODE_OAUTH_TOKEN\":\"fake-oat-bbbbbb123456\"}}").unwrap();
+        std::fs::create_dir_all(t.app.m.out.settings_file.parent().unwrap()).unwrap();
+        std::fs::write(&t.app.m.out.settings_file, "{\"env\":{\"CLAUDE_CODE_OAUTH_TOKEN\":\"fake-oat-bbbbbb123456\"}}").unwrap();
+        t.apply(vec![Act::TokensRefresh]);
+        assert_eq!(t.app.m.tokens.label(), "b");
+        assert_eq!(t.app.m.tokens.get("b").unwrap().last6, "123456");
+        // what the model keeps is a name, six characters and a path: never the value
+        assert!(!format!("{:?}", t.app.m.tokens.list).contains("bbbbbb12"));
+    }
+
+    #[test]
+    fn act_reopen() {
+        let mut t = t("reopen");
+        t.token("b", "fake-oat-bbbbbb123456");
+        let (a, b) = (t.tab(Some("s-alpha")), t.tab(Some("s-beta")));
+        t.apply(vec![Act::Select(a)]);
+        let old = t.app.m.tabs[a].id;
+        t.apply(vec![Act::Reopen(a, Account::Token("b".into()))]);
+        assert_eq!(t.started().last().unwrap(), &format!("tab: claude --resume s-alpha {}", t.token_arg("b")));
+        let tab = &t.app.m.tabs[a];
+        assert_eq!((tab.account.clone(), tab.started_with.as_deref(), tab.session.as_deref()), (Account::Token("b".into()), Some("b"), Some("s-alpha")));
+        assert_ne!(tab.id, old, "a new tab id: the old claude's hooks aren't the new one's");
+        assert_eq!((t.app.m.tabs.len(), t.app.v.sel, t.app.m.tabs[b].session.as_deref()), (2, Some(a), Some("s-beta")), "same place, selection kept");
+        t.apply(vec![Act::Reopen(a, Account::Login)]);
+        assert_eq!(t.started().last().unwrap(), &format!("tab: claude --resume s-alpha {LOGIN_ARG}"));
+        assert_eq!(t.app.m.tabs[a].started_with.as_deref(), Some("login"));
+        t.apply(vec![Act::Reopen(a, Account::Machine)]);
+        assert_eq!(t.started().last().unwrap(), "tab: claude --resume s-alpha");
+        // a token whose file is gone: the machine's, and said so
+        t.apply(vec![Act::Reopen(a, Account::Token("gone".into()))]);
+        assert_eq!(t.started().last().unwrap(), "tab: claude --resume s-alpha");
+        assert_eq!(t.app.m.tabs[a].account, Account::Machine);
+        assert!(t.toast().contains("“gone” is gone"), "{}", t.toast());
+        // a name that isn't one never reaches a path
+        t.apply(vec![Act::Reopen(a, Account::Token("../x".into()))]);
+        assert_eq!(t.app.m.tabs[a].account, Account::Machine);
+        // Claude working in it: asked first, nothing started
+        let n = t.started().len();
+        t.app.m.tabs[a].state = State::Running;
+        t.apply(vec![Act::Reopen(a, Account::Login)]);
+        assert_eq!((t.started().len(), t.app.v.reopen_ask.clone().map(|(_, a)| a)), (n, Some(Account::Login)));
+        // no session yet: nothing to resume
+        let new = t.tab(None);
+        t.apply(vec![Act::Reopen(new, Account::Login)]);
+        assert_eq!(t.started().len(), n + 1, "only the new tab started");
+        assert!(t.toast().contains("no session yet"), "{}", t.toast());
+    }
+
+    #[test]
+    fn act_reopen_now() {
+        let mut t = t("reopen-now");
+        t.token("b", "fake-oat-bbbbbb123456");
+        let a = t.tab(Some("s-alpha"));
+        t.app.m.tabs[a].state = State::Running;
+        let id = t.app.m.tabs[a].id;
+        t.apply(vec![Act::ReopenNow(id, Account::Token("b".into()))]);
+        assert_eq!(t.started().last().unwrap(), &format!("tab: claude --resume s-alpha {}", t.token_arg("b")));
+        assert!(t.app.m.tabs[a].state == State::Idle && t.app.m.tabs[a].account == Account::Token("b".into()));
+        assert_eq!(t.toast(), "Reopened on b");
+        let n = t.started().len();
+        t.apply(vec![Act::ReopenNow(id, Account::Login)]);
+        assert_eq!(t.started().len(), n, "the tab is gone under that id");
+    }
+
+    #[test]
+    fn act_switch_machine() {
+        let mut t = t("switch");
+        t.token("b", "fake-oat-bbbbbb123456");
+        t.apply(vec![Act::SwitchMachine(Some("b".into()))]);
+        assert_eq!(t.started(), ["claude-switch -token b"]);
+        assert_eq!(t.app.m.switching.as_deref(), Some("b"));
+        // one at a time
+        t.apply(vec![Act::SwitchMachine(None)]);
+        assert_eq!(t.started().len(), 1);
+        // claude-switch has written settings.json: read again, said
+        t.machine(Some("fake-oat-bbbbbb123456"));
+        t.app.poll_switch(&t.ctx);
+        assert_eq!(t.app.m.switching, None);
+        assert_eq!(t.toast(), "Whole machine now on b");
+        t.apply(vec![Act::SwitchMachine(None)]);
+        assert_eq!(t.started().last().unwrap(), "claude-switch -default");
+        // a name that isn't one never reaches claude-switch
+        t.app.poll_switch(&t.ctx);
+        t.apply(vec![Act::SwitchMachine(Some("--x".into()))]);
+        assert_eq!(t.started().len(), 2);
+        // claude-switch missing: nothing started
+        t.app.poll_switch(&t.ctx);
+        t.app.m.tokens.switch_ok = false;
+        t.apply(vec![Act::SwitchMachine(None)]);
+        assert_eq!(t.started().len(), 2);
+        assert!(t.toast().contains("isn't on PATH"));
+    }
+
+    #[test]
+    fn a_failed_switch_says_why_and_the_demo_never_runs_it() {
+        let mut t = t("switch-fail");
+        t.token("b", "fake-oat-bbbbbb123456");
+        t.app.m.out.switch = SwitchBy::Never;
+        t.apply(vec![Act::SwitchMachine(Some("b".into()))]);
+        t.app.poll_switch(&t.ctx);
+        assert!(t.toast().starts_with("Couldn't switch: demo"), "{}", t.toast());
+        assert!(t.started().is_empty(), "{:?}", t.started());
+    }
+
+    #[test]
+    fn act_reopen_stale() {
+        let mut t = t("stale");
+        t.token("b", "fake-oat-bbbbbb123456");
+        let (a, b, c) = (t.tab(Some("s-alpha")), t.tab(Some("s-beta")), t.tab(None));
+        let _ = c;
+        t.app.m.tabs[b].state = State::Running;
+        assert!(t.app.m.stale_tabs().is_empty());
+        // the machine moves to b: the tabs started on login are stale (the new one has no session)
+        t.machine(Some("fake-oat-bbbbbb123456"));
+        assert_eq!(t.app.m.stale_tabs(), vec![0, 1, 2]);
+        t.app.m.tabs[a].account = Account::Login;
+        assert_eq!(t.app.m.stale_tabs(), vec![1, 2], "a tab on its own account is never stale");
+        t.app.m.tabs[a].account = Account::Machine;
+        let n = t.started().len();
+        t.apply(vec![Act::ReopenStale]);
+        assert_eq!(t.started().len(), n + 1, "only the idle one");
+        assert_eq!(t.started().last().unwrap(), "tab: claude --resume s-alpha");
+        assert_eq!(t.app.m.tabs[a].started_with.as_deref(), Some("b"));
+        let toast = t.toast();
+        assert!(toast.starts_with("Reopened 1 tab ·") && toast.contains("“beta” (Claude is working)") && toast.contains("no session yet"), "{toast}");
+        assert_eq!(t.app.m.stale_tabs(), vec![1, 2]);
+    }
+
+    #[test]
+    fn act_add_token() {
+        let mut t = t("add");
+        t.apply(vec![Act::AddToken("b".into(), "fake-oat-SECRETSECRET".into())]);
+        assert_eq!(t.started(), ["claude-switch -add b"], "the token goes to its stdin, not a command line");
+        assert!(!t.started().iter().any(|l| l.contains("SECRET")));
+        t.token("b", "fake-oat-SECRETSECRET");
+        t.app.poll_switch(&t.ctx);
+        assert_eq!(t.toast(), "Saved token “b”");
+        assert!(t.app.m.tokens.get("b").is_some());
+        // not a name, no token
+        t.apply(vec![Act::AddToken("a b".into(), "x".into()), Act::AddToken("c".into(), "  ".into())]);
+        assert_eq!(t.started().len(), 1);
+    }
+
+    #[test]
+    fn tabs_json_from_before_tokens_loads() {
+        let old = r#"[{"cwd":"/x","session":"s","tab":3,"sid":9,"seen":true},{"cwd":"/y","session":null}]"#;
+        let saved: Vec<Saved> = serde_json::from_str(old).unwrap();
+        assert_eq!((saved[0].account.clone(), saved[0].started_with.clone()), (Account::Machine, None));
+        let now = Saved { cwd: "/x".into(), session: None, tab: 1, sid: None, seen: false, account: Account::Token("b".into()), started_with: Some("b".into()) };
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&now).unwrap()).unwrap();
+        assert_eq!((back.account, back.started_with.as_deref()), (Account::Token("b".into()), Some("b")));
     }
 
     /// Each Act has its test here, `act_` and its name in snake case.

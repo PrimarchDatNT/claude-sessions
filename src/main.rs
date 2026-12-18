@@ -25,6 +25,7 @@ mod subtasks;
 mod sysmon;
 mod term;
 mod theme;
+mod tokens;
 mod tray;
 
 use eframe::egui;
