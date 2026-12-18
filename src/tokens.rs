@@ -61,13 +61,23 @@ impl Machine {
 pub struct Tokens {
     pub list: Vec<Token>,
     pub machine: Machine,
+    /// the name `claude-switch -login-name` gave the /login account (`login-name`, next to the tokens folder); None: none or invalid
+    pub login_name: Option<String>,
     /// `claude-switch` is on PATH (else the whole-machine part and "Add token" are off)
     pub switch_ok: bool,
 }
 
 impl Tokens {
     pub fn label(&self) -> String {
-        self.machine.label()
+        match (&self.machine, &self.login_name) {
+            (Machine::Login, Some(n)) => n.clone(),
+            _ => self.machine.label(),
+        }
+    }
+
+    /// The /login account as a menu entry: "datnt (login)" when named, else "Login".
+    pub fn login_entry(&self) -> String {
+        self.login_name.as_ref().map_or_else(|| "Login".into(), |n| format!("{n} (login)"))
     }
 
     pub fn get(&self, name: &str) -> Option<&Token> {
@@ -98,9 +108,20 @@ impl Tokens {
 pub fn label_of(account: &Account, machine: &Tokens) -> String {
     match account {
         Account::Machine => machine.label(),
-        Account::Login => "login".into(),
+        Account::Login => machine.login_name.clone().unwrap_or_else(|| "login".into()),
         Account::Token(n) => n.clone(),
     }
+}
+
+/// The file `claude-switch -login-name` writes, next to the tokens folder. The app never writes it.
+fn login_name_file(dir: &Path) -> PathBuf {
+    dir.with_file_name("login-name")
+}
+
+fn read_login_name(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(login_name_file(dir)).ok()?;
+    let n = text.lines().next()?.trim();
+    valid_name(n).then(|| n.to_string())
 }
 
 fn last6(s: &str) -> String {
@@ -118,11 +139,11 @@ pub type Stamp = Vec<(String, Option<SystemTime>)>;
 
 pub fn stamp(dir: &Path, settings: &Path) -> Stamp {
     let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let mut v = vec![("".to_string(), mtime(dir)), ("settings".to_string(), mtime(settings))];
+    let mut v = vec![("".to_string(), mtime(dir)), ("settings".to_string(), mtime(settings)), ("login-name".to_string(), mtime(&login_name_file(dir)))];
     if let Ok(rd) = std::fs::read_dir(dir) {
         v.extend(rd.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().and_then(|m| m.modified()).ok())));
     }
-    v[2..].sort();
+    v[3..].sort();
     v
 }
 
@@ -145,7 +166,7 @@ pub fn read(dir: &Path, settings: &Path) -> Tokens {
         None => Machine::Login,
         Some(c) => found.iter().find(|(_, v)| v == c).map_or_else(|| Machine::Other(last6(c)), |(t, _)| Machine::Token(t.name.clone())),
     };
-    Tokens { list: found.into_iter().map(|(t, _)| t).collect(), machine, switch_ok: false }
+    Tokens { list: found.into_iter().map(|(t, _)| t).collect(), machine, login_name: read_login_name(dir), switch_ok: false }
 }
 
 /// `s` as one shell word (fish, bash and zsh all take `'…'` with a `'` written as `'\''`).
@@ -306,6 +327,32 @@ mod tests {
         assert_eq!(s0, stamp(&d.join("tokens"), &settings));
         token(&d, "a", "fake-oat-aaaaaaaaaa222222");
         assert_ne!(s0, stamp(&d.join("tokens"), &settings));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_login_account_shows_its_name_when_it_has_one() {
+        let d = dir("login-name");
+        let (tokens, settings, file) = (d.join("tokens"), d.join("settings.json"), d.join("login-name"));
+        let s0 = stamp(&tokens, &settings);
+        let t = read(&tokens, &settings);
+        assert_eq!((t.label(), t.login_entry(), label_of(&Account::Login, &t)), ("login".into(), "Login".into(), "login".into()));
+        std::fs::write(&file, "datnt\n").unwrap();
+        let s1 = stamp(&tokens, &settings);
+        assert_ne!(s0, s1, "the stamp moves with the file");
+        let t = read(&tokens, &settings);
+        assert_eq!((t.label(), t.login_entry(), label_of(&Account::Login, &t)), ("datnt".into(), "datnt (login)".into(), "datnt".into()));
+        assert_eq!((t.key_of(&Account::Login).as_deref(), t.machine_key().as_str()), (Some("login"), "login"), "stale keys ignore the name");
+        // a token in settings.json: the machine is the token, the name stays the login's
+        token(&d, "b", "fake-oat-bbbbbbbbbb111111");
+        std::fs::write(&settings, format!("{{\"env\":{{\"{KEY}\":\"fake-oat-bbbbbbbbbb111111\"}}}}")).unwrap();
+        assert_eq!(read(&tokens, &settings).label(), "b");
+        for bad in ["", "-x", "a b", "a/b"] {
+            std::fs::write(&file, format!("{bad}\n")).unwrap();
+            assert_eq!(read(&tokens, &settings).login_name, None, "{bad:?}");
+        }
+        std::fs::write(&file, "datnt").unwrap();
+        assert_eq!(read(&tokens, &settings).login_name.as_deref(), Some("datnt"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

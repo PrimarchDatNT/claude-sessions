@@ -1562,7 +1562,7 @@ impl Draw<'_> {
             if ui.radio(t.account == Account::Machine, format!("Whole machine ({machine})")).clicked() && t.account != Account::Machine {
                 acts.push(Act::Reopen(i, Account::Machine));
             }
-            if ui.radio(t.account == Account::Login, "Login").clicked() && t.account != Account::Login {
+            if ui.radio(t.account == Account::Login, self.m.tokens.login_entry()).clicked() && t.account != Account::Login {
                 acts.push(Act::Reopen(i, Account::Login));
             }
             for k in &self.m.tokens.list {
@@ -1591,7 +1591,7 @@ impl Draw<'_> {
     fn tab_token(&self, t: &Tab) -> String {
         let named = |n: &str| self.m.tokens.get(n).map_or_else(|| n.to_string(), |k| format!("{n} …{}", k.last6));
         match &t.account {
-            Account::Login => "login".into(),
+            Account::Login => tokens::label_of(&Account::Login, &self.m.tokens),
             Account::Token(n) => named(n),
             Account::Machine => format!("{} (machine)", t.started_with.clone().unwrap_or_else(|| self.m.tokens.label())),
         }
@@ -2585,7 +2585,7 @@ impl Draw<'_> {
             ui.label(egui::RichText::new("WHOLE MACHINE").size(10.5).color(pal.header));
             let idle = self.m.switching.is_none() && tk.switch_ok;
             let now = &tk.machine;
-            let mut rows: Vec<(Option<String>, String, bool)> = vec![(None, "Login".into(), *now == tokens::Machine::Login)];
+            let mut rows: Vec<(Option<String>, String, bool)> = vec![(None, tk.login_entry(), *now == tokens::Machine::Login)];
             rows.extend(tk.list.iter().map(|k| (Some(k.name.clone()), format!("{} …{}", k.name, k.last6), *now == tokens::Machine::Token(k.name.clone()))));
             for (name, text, on) in rows {
                 if ui.add_enabled(idle, egui::RadioButton::new(on, text)).clicked() && !on {
@@ -6029,6 +6029,11 @@ mod act_tests {
         assert_eq!(t.app.m.tokens.get("b").unwrap().last6, "123456");
         // what the model keeps is a name, six characters and a path: never the value
         assert!(!format!("{:?}", t.app.m.tokens.list).contains("bbbbbb12"));
+        // a name for the /login account (written by claude-switch, read from next to the tokens folder) reaches the menus
+        std::fs::write(dir.with_file_name("login-name"), "datnt\n").unwrap();
+        t.apply(vec![Act::TokensRefresh]);
+        assert_eq!(t.app.m.tokens.login_entry(), "datnt (login)");
+        assert_eq!(t.app.m.tokens.label(), "b", "the machine is on a token: its name stays");
     }
 
     #[test]
