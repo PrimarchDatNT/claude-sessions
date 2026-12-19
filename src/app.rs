@@ -1892,10 +1892,10 @@ impl Draw<'_> {
                     None => "Automatic".into(),
                 };
                 let tip = auto.as_ref().map_or_else(String::new, |c| format!("{}\nDrop the custom icon, back to the icons.toml rules", c.why));
-                if ui.add_enabled(pinned.is_some(), egui::Button::new(label)).on_hover_text(tip).on_disabled_hover_text(auto.as_ref().map_or("", |c| c.why.as_str())).clicked() {
+                if ui.add_enabled(pinned.is_some(), plain(&pal, label)).on_hover_text(tip).on_disabled_hover_text(auto.as_ref().map_or("", |c| c.why.as_str())).clicked() {
                     chosen = Some(None);
                 }
-                if ui.button("Edit icons.toml rules").clicked() {
+                if ui.add(plain(&pal, "Edit icons.toml rules")).clicked() {
                     acts.push(Act::EditIconRules);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
