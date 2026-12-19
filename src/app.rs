@@ -1370,7 +1370,7 @@ impl Draw<'_> {
                         let sub = format!("{} · deleted {} ago · {}", cs::tilde(&e.cwd), cs::ago_secs(now - e.deleted as i64), mb(e.size));
                         let r = pick_row(ui, &pal, None, &e.title, &sub, "");
                         let b = Rect::from_min_size(pos2(r.rect.right() - 84.0, r.rect.center().y - 13.0), vec2(76.0, 26.0));
-                        if ui.put(b, egui::Button::new("Restore")).clicked() {
+                        if ui.put(b, plain(&pal, "Restore")).clicked() {
                             restore = Some(e.clone());
                         }
                     }
