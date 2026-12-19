@@ -2618,14 +2618,26 @@ impl Draw<'_> {
             let now = &tk.machine;
             let mut rows: Vec<(Option<String>, String, bool)> = vec![(None, tk.login_entry(), *now == tokens::Machine::Login)];
             rows.extend(tk.list.iter().map(|k| (Some(k.name.clone()), format!("{} …{}", k.name, k.last6), *now == tokens::Machine::Token(k.name.clone()))));
+            let mut in_use = None;
             for (name, text, on) in rows {
-                if ui.add_enabled(idle, egui::RadioButton::new(on, text)).clicked() && !on {
+                let r = ui.add_enabled(idle, egui::RadioButton::new(on, text));
+                if on {
+                    in_use = Some(r.rect);
+                }
+                if r.clicked() && !on {
                     acts.push(Act::SwitchMachine(name));
                 }
             }
             if let tokens::Machine::Other(_) = now {
-                ui.label(egui::RichText::new(tk.label()).size(12.0).color(pal.fg_dim));
+                in_use = Some(ui.label(egui::RichText::new(tk.label()).size(12.0).color(pal.fg_dim)).rect);
             }
+            // the account in use: a green border the menu's width (painted after the rows below set that width)
+            let mark = |ui: &egui::Ui| {
+                if let Some(row) = in_use {
+                    let r = Rect::from_x_y_ranges(ui.min_rect().x_range(), row.y_range()).expand2(vec2(4.0, 3.0)).round_to_pixels(ui.pixels_per_point());
+                    ui.painter().rect_stroke(r, 5.0, Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
+                }
+            };
             if stale > 0 {
                 ui.separator();
                 let n = format!("Reopen {stale} tab{} on {}", if stale == 1 { "" } else { "s" }, tk.label());
@@ -2637,6 +2649,7 @@ impl Draw<'_> {
             if ui.add_enabled(idle, egui::Button::new("Add token…")).on_disabled_hover_text("A token is still being tried").clicked() {
                 self.v.add_dlg = Some(AddDlg::default());
             }
+            mark(ui);
         });
     }
 
