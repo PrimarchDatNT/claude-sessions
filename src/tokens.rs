@@ -1,6 +1,8 @@
 //! Accounts: the whole machine's (`env.CLAUDE_CODE_OAUTH_TOKEN` in Claude's settings.json) and the named tokens
-//! `claude-switch` keeps (`<config>/claude-switch/tokens/NAME.json`), which a tab can run on its own
-//! (`claude --settings FILE`). The app only reads that folder; `claude-switch` writes it. A full token value is
+//! kept in `claude-switch`'s folder (`<config>/claude-switch/tokens/NAME.json`), which a tab can run on its own
+//! (`claude --settings FILE`). The app reads and writes those files itself, the way the `claude-switch` script does
+//! (same files, names, modes and `settings.json.bak`), so the two agree and the app needs no script: `store` saves
+//! a token, `set_machine` moves the machine, `check` tries a token with one `claude -p` call. A full token value is
 //! compared while reading and never kept: the model holds a token's name, its last 6 characters and its file.
 
 use serde::{Deserialize, Serialize};
@@ -63,8 +65,6 @@ pub struct Tokens {
     pub machine: Machine,
     /// the name `claude-switch -login-name` gave the /login account (`login-name`, next to the tokens folder); None: none or invalid
     pub login_name: Option<String>,
-    /// `claude-switch` is on PATH (else the whole-machine part and "Add token" are off)
-    pub switch_ok: bool,
 }
 
 impl Tokens {
@@ -113,7 +113,7 @@ pub fn label_of(account: &Account, machine: &Tokens) -> String {
     }
 }
 
-/// The file `claude-switch -login-name` writes, next to the tokens folder. The app never writes it.
+/// The file `claude-switch -login-name` writes, next to the tokens folder. The app only reads it.
 fn login_name_file(dir: &Path) -> PathBuf {
     dir.with_file_name("login-name")
 }
@@ -166,7 +166,7 @@ pub fn read(dir: &Path, settings: &Path) -> Tokens {
         None => Machine::Login,
         Some(c) => found.iter().find(|(_, v)| v == c).map_or_else(|| Machine::Other(last6(c)), |(t, _)| Machine::Token(t.name.clone())),
     };
-    Tokens { list: found.into_iter().map(|(t, _)| t).collect(), machine, login_name: read_login_name(dir), switch_ok: false }
+    Tokens { list: found.into_iter().map(|(t, _)| t).collect(), machine, login_name: read_login_name(dir) }
 }
 
 /// `s` as one shell word (fish, bash and zsh all take `'…'` with a `'` written as `'\''`).
@@ -183,72 +183,251 @@ pub fn settings_arg(account: &Account, dir: &Path) -> Option<String> {
     }
 }
 
-/// `claude-switch` as an app started from the Dock finds it: on PATH, else in `~/.local/bin` (a Finder or Dock app's PATH
-/// lacks it).
-pub fn find_switch(path: Option<&std::ffi::OsStr>, home: &Path) -> Option<PathBuf> {
-    let local = home.join(".local/bin");
-    path.into_iter().flat_map(std::env::split_paths).chain(std::iter::once(local)).map(|d| d.join("claude-switch")).find(|p| p.is_file())
+/// claude-switch's folder, the tokens folder's parent: `login-name`, `settings.json.bak`, the old `token.env`.
+fn conf_dir(dir: &Path) -> PathBuf {
+    dir.parent().map_or_else(|| dir.to_path_buf(), Path::to_path_buf)
 }
 
-/// `claude-switch` on this machine, for the app's own PATH and `~/.local/bin`.
-pub fn switch_path() -> Option<PathBuf> {
-    find_switch(std::env::var_os("PATH").as_deref(), Path::new(&std::env::var_os("HOME").unwrap_or_default()))
+/// A pasted token as claude-switch takes it: the first line with something on it, without `export `, white space,
+/// quotes or a `CLAUDE_CODE_OAUTH_TOKEN=` before it.
+pub fn clean_token(text: &str) -> String {
+    for line in text.lines() {
+        let l = line.trim_start();
+        let l = l.strip_prefix("export").filter(|r| r.starts_with(char::is_whitespace)).unwrap_or(l);
+        let t: String = l.chars().filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'').collect();
+        let t = t.strip_prefix(&format!("{KEY}=")).map_or_else(|| t.clone(), String::from);
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    String::new()
 }
 
-/// The PATH a tab's shell (and claude-switch) gets on macOS: the app's with `~/.local/bin` first, None when it has it.
+/// A token from `claude setup-token`: claude-switch takes nothing else.
+pub fn looks_like_token(t: &str) -> bool {
+    t.starts_with("sk-ant-oat")
+}
+
+/// The value saved as token `name`.
+pub fn value_named(dir: &Path, name: &str) -> Option<String> {
+    if !valid_name(name) {
+        return None;
+    }
+    std::fs::read_to_string(dir.join(format!("{name}.json"))).ok().and_then(|t| value_of(&t))
+}
+
+/// The token settings.json puts the whole machine on (None: the /login account), read now and not kept.
+pub fn machine_value(settings: &Path) -> Option<String> {
+    std::fs::read_to_string(settings).ok().and_then(|t| value_of(&t))
+}
+
+/// A saved token has this value.
+fn is_saved(dir: &Path, value: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| rd.flatten().any(|e| std::fs::read_to_string(e.path()).ok().and_then(|t| value_of(&t)).as_deref() == Some(value)))
+}
+
+/// A folder (and its parents) only its owner can open: 700, as claude-switch makes its own.
+fn private_dir(d: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(d)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// `path` written whole or not at all: a file of its own next to it, readable by its owner only (600), renamed over it.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let written = open.open(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    let r = written.and_then(|()| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Saves `value` as token `name`: `tokens/NAME.json`, `{"env":{"CLAUDE_CODE_OAUTH_TOKEN":…}}`, as claude-switch does.
+pub fn store(dir: &Path, name: &str, value: &str) -> Result<(), String> {
+    if !valid_name(name) {
+        return Err(format!("“{name}” isn't a token name"));
+    }
+    private_dir(&conf_dir(dir)).and_then(|()| private_dir(dir)).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+    let text = format!("{{\"env\":{{\"{KEY}\":{}}}}}\n", serde_json::Value::from(value));
+    write_private(&dir.join(format!("{name}.json")), &text).map_err(|e| format!("can't save token {name}: {e}"))
+}
+
+/// The whole machine onto token `value` (Some) or the /login account (None): `env.CLAUDE_CODE_OAUTH_TOKEN` set or
+/// removed in Claude's settings.json (an `env` left empty goes too), as claude-switch does it. The other settings and
+/// their order are kept, the old file is copied to `settings.json.bak` next to the tokens folder, and the new one
+/// replaces it whole (a symlinked settings.json: its target). Back to /login from a token no saved token has: that
+/// token is saved first as `manual-<last 6>`, so it can be picked again; Ok tells its name.
+pub fn set_machine(dir: &Path, settings: &Path, value: Option<&str>) -> Result<Option<String>, String> {
+    let file = std::fs::canonicalize(settings).unwrap_or_else(|_| settings.to_path_buf());
+    let old = match std::fs::read_to_string(&file) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("can't read {}: {e}", file.display())),
+    };
+    let mut root = match &old {
+        Some(t) => serde_json::from_str::<serde_json::Value>(t).ok().filter(serde_json::Value::is_object).ok_or_else(|| format!("{} isn't a JSON object: nothing changed", file.display()))?,
+        None => serde_json::Value::Object(Default::default()),
+    };
+    let obj = root.as_object_mut().expect("an object");
+    let current = obj.get("env").and_then(|e| e.get(KEY)).and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(String::from);
+    let mut saved = None;
+    match value {
+        Some(v) => {
+            let env = obj.entry("env").or_insert_with(|| serde_json::Value::Object(Default::default()));
+            let Some(env) = env.as_object_mut() else { return Err(format!("env in {} isn't an object: nothing changed", file.display())) };
+            env.insert(KEY.into(), v.into());
+        }
+        None => {
+            let Some(cur) = current else { return Ok(None) };
+            if cur.starts_with("sk-ant-") && !is_saved(dir, &cur) {
+                let base = format!("manual-{}", last6(&cur));
+                let (mut name, mut i) = (base.clone(), 2);
+                while dir.join(format!("{name}.json")).exists() {
+                    name = format!("{base}-{i}");
+                    i += 1;
+                }
+                store(dir, &name, &cur)?;
+                saved = Some(name);
+            }
+            if let Some(env) = obj.get_mut("env").and_then(|e| e.as_object_mut()) {
+                env.remove(KEY);
+                if env.is_empty() {
+                    obj.remove("env");
+                }
+            }
+        }
+    }
+    let conf = conf_dir(dir);
+    private_dir(&conf).map_err(|e| format!("can't make {}: {e}", conf.display()))?;
+    if let Some(t) = &old {
+        write_private(&conf.join("settings.json.bak"), t).map_err(|e| format!("can't keep a copy of settings.json: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(&root).expect("JSON") + "\n";
+    write_private(&file, &text).map_err(|e| format!("can't write {}: {e}", file.display()))?;
+    Ok(saved)
+}
+
+/// The old claude-switch's one token (`token.env`) moved to `tokens/main.json` (`main-<last 6>` when main is another
+/// token) and the old file removed, as claude-switch does on each run. Some: the name it got.
+pub fn migrate(dir: &Path) -> Option<String> {
+    let old = conf_dir(dir).join("token.env");
+    let text = std::fs::read_to_string(&old).ok()?;
+    let t = text.lines().map(clean_token).rfind(|t| t.starts_with("sk-ant-"))?;
+    let name = match value_named(dir, "main") {
+        Some(v) if v != t => format!("main-{}", last6(&t)),
+        _ => "main".to_string(),
+    };
+    store(dir, &name, &t).ok()?;
+    let _ = std::fs::remove_file(&old);
+    Some(name)
+}
+
+/// `claude` as an app started from the Dock finds it: on PATH, else `~/.local/bin` (a Dock app's PATH lacks it),
+/// else `~/.claude/local` (an older install).
+pub fn find_claude(path: Option<&std::ffi::OsStr>, home: &Path) -> Option<PathBuf> {
+    let more = [home.join(".local/bin"), home.join(".claude/local")];
+    path.into_iter().flat_map(std::env::split_paths).chain(more).map(|d| d.join("claude")).find(|p| p.is_file())
+}
+
+/// The PATH a tab's shell (and the token check's claude) gets on macOS: the app's with `~/.local/bin` first, None when it has it.
 pub fn path_with_local_bin(home: &str) -> Option<String> {
     let local_bin = format!("{home}/.local/bin");
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
     (!path.split(':').any(|p| p == local_bin)).then(|| format!("{local_bin}:{path}"))
 }
 
-/// How long `claude-switch` may take (it tests the token with a claude call: 5–15 s)
+/// How long the token check may take (one short `claude -p` call: 5–15 s)
 const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Runs `claude-switch ARGS` on a thread of its own, `stdin` (a token, never an argument) written to it. The reply:
-/// Ok, or the last line of its stderr.
-pub fn run_switch(args: Vec<String>, stdin: Option<String>, ctx: eframe::egui::Context) -> Receiver<Result<(), String>> {
+/// `check` on a thread of its own, the reply through the receiver.
+pub fn check_on_thread(value: String, dir: PathBuf, ctx: eframe::egui::Context) -> Receiver<Result<(), String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let reply = match switch_path() {
-            Some(program) => run(program.as_os_str(), &args, stdin.as_deref(), LIMIT, mac_path().as_deref()),
-            None => Err("claude-switch isn't on PATH or in ~/.local/bin".to_string()),
-        };
-        let _ = tx.send(reply);
+        let _ = tx.send(check(&value, &dir));
         ctx.request_repaint();
     });
     rx
 }
 
-/// On macOS the PATH tabs get (the app's lacks `~/.local/bin`); None elsewhere.
-fn mac_path() -> Option<String> {
-    if cfg!(target_os = "macos") { path_with_local_bin(&std::env::var("HOME").unwrap_or_default()) } else { None }
-}
-
-/// `program ARGS` with `stdin` written to it, at most `limit`; `path` replaces its PATH. stderr is read on a thread of
-/// its own from the start (a child writing more than a pipe holds would block), and taken for a second after the child
-/// ends (a grandchild that keeps the pipe open must not hold this up).
-fn run(program: &std::ffi::OsStr, args: &[String], stdin: Option<&str>, limit: std::time::Duration, path: Option<&str>) -> Result<(), String> {
-    use std::io::{Read, Write};
-    use std::process::Stdio;
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args).stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::null()).stderr(Stdio::piped());
-    if let Some(p) = path {
+/// Tries token `value` with one `claude -p` call that saves no session, as claude-switch does before it saves or
+/// uses a token. The token goes in the environment (never on a command line), the user's settings are left out (a
+/// token in them would win over this one), and it runs in claude-switch's folder. Err: why, the token masked.
+pub fn check(value: &str, dir: &Path) -> Result<(), String> {
+    if !looks_like_token(value) {
+        return Err("not a token from `claude setup-token` (sk-ant-oat…)".into());
+    }
+    let conf = conf_dir(dir);
+    private_dir(&conf).map_err(|e| format!("can't make {}: {e}", conf.display()))?;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let claude = find_claude(std::env::var_os("PATH").as_deref(), Path::new(&home)).ok_or("claude isn't on PATH or in ~/.local/bin")?;
+    let mut cmd = std::process::Command::new(claude);
+    cmd.args(["-p", "Reply with exactly: ok", "--model", "haiku", "--setting-sources", "project", "--strict-mcp-config", "--no-session-persistence"]);
+    cmd.current_dir(&conf).env(KEY, value).env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN");
+    if let Some(p) = path_with_local_bin(&home) {
         cmd.env("PATH", p);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("can't run claude-switch: {e}"))?;
-    let (etx, erx) = std::sync::mpsc::channel();
-    if let Some(mut e) = child.stderr.take() {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = e.read_to_end(&mut buf);
-            let _ = etx.send(buf);
-        });
+    run(cmd, LIMIT, Some(value)).map_err(|e| format!("the token didn't work: {e}"))
+}
+
+/// `text` with every `sk-ant-…` token, and `secret`, written as `sk-ant-…` / `…`.
+fn mask(text: &str, secret: Option<&str>) -> String {
+    let mut text = text.to_string();
+    if let Some(s) = secret.map(str::trim).filter(|s| !s.is_empty()) {
+        text = text.replace(s, "…");
     }
-    if let (Some(text), Some(mut w)) = (stdin, child.stdin.take()) {
-        let _ = w.write_all(text.as_bytes());
-        let _ = w.write_all(b"\n");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find("sk-ant-") {
+        out.push_str(&rest[..i + 7]);
+        rest = &rest[i + 7..];
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(rest.len());
+        if end > 0 {
+            out.push('…');
+        }
+        rest = &rest[end..];
     }
+    out.push_str(rest);
+    out
+}
+
+/// `cmd` with nothing on its stdin, at most `limit`. Its stdout and stderr are one pipe, read on a thread of its own
+/// from the start (a child writing more than a pipe holds would block) and taken for a second after the child ends
+/// (a grandchild that keeps the pipe open must not hold this up). Err: the last line it wrote, `secret` masked.
+fn run(mut cmd: std::process::Command, limit: std::time::Duration, secret: Option<&str>) -> Result<(), String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let (mut reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+    cmd.stdin(Stdio::null()).stdout(writer.try_clone().map_err(|e| e.to_string())?).stderr(writer);
+    let spawned = cmd.spawn();
+    // the pipe's write ends the command holds: closed, so the reader ends with the child
+    drop(cmd);
+    let mut child = spawned.map_err(|e| format!("can't run claude: {e}"))?;
+    let (otx, orx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        let _ = otx.send(buf);
+    });
     let end = std::time::Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
@@ -257,7 +436,7 @@ fn run(program: &std::ffi::OsStr, args: &[String], stdin: Option<&str>, limit: s
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("claude-switch took over {}", if limit.as_secs() >= 120 { "2 minutes".to_string() } else { format!("{} ms", limit.as_millis()) }));
+                return Err(format!("no answer within {}", if limit.as_secs() >= 60 { format!("{} minutes", limit.as_secs() / 60) } else { format!("{} ms", limit.as_millis()) }));
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -265,13 +444,9 @@ fn run(program: &std::ffi::OsStr, args: &[String], stdin: Option<&str>, limit: s
     if status.success() {
         return Ok(());
     }
-    let err = erx.recv_timeout(std::time::Duration::from_secs(1)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    let mut line = err.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("failed").to_string();
-    // a token echoed back in a message is not shown
-    if let Some(t) = stdin.map(str::trim).filter(|t| !t.is_empty()) {
-        line = line.replace(t, "…");
-    }
-    Err(line)
+    let out = orx.recv_timeout(std::time::Duration::from_secs(1)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let line = out.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("failed");
+    Err(mask(line, secret))
 }
 
 #[cfg(test)]
@@ -364,53 +539,182 @@ mod tests {
         assert_eq!(settings_arg(&Account::Token("b".into()), dir).unwrap(), "--settings '/home/u/it'\\''s/tokens/b.json'");
     }
 
-    fn sh(script: &str, stdin: Option<&str>, limit_ms: u64) -> (Result<(), String>, std::time::Duration) {
+    fn sh(script: &str, secret: Option<&str>, limit_ms: u64) -> (Result<(), String>, std::time::Duration) {
         let t = std::time::Instant::now();
-        let r = run("sh".as_ref(), &["-c".to_string(), script.to_string()], stdin, std::time::Duration::from_millis(limit_ms), None);
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", script]);
+        let r = run(cmd, std::time::Duration::from_millis(limit_ms), secret);
         (r, t.elapsed())
     }
 
     #[test]
-    fn the_runner_replies_with_the_last_stderr_line_and_never_the_token() {
+    fn the_runner_replies_with_the_last_line_and_never_the_token() {
         assert_eq!(sh("echo bad SECRET >&2; exit 1", Some("SECRET"), 5000).0, Err("bad …".into()));
-        assert_eq!(sh("echo first >&2; echo last >&2; echo >&2; exit 2", None, 5000).0, Err("last".into()));
+        assert_eq!(sh("echo first >&2; echo last; echo >&2; exit 2", None, 5000).0, Err("last".into()), "stdout too: claude -p says why there");
+        assert_eq!(sh("echo 'Invalid token sk-ant-oat01-Ab_c-9 (401)'; exit 1", None, 5000).0, Err("Invalid token sk-ant-… (401)".into()));
         assert_eq!(sh("exit 3", None, 5000).0, Err("failed".into()));
         assert_eq!(sh("exit 0", None, 5000).0, Ok(()));
+        assert!(sh("read x; exit 0", None, 5000).1 < std::time::Duration::from_secs(2), "nothing on its stdin");
     }
 
     #[test]
     fn the_runner_stops_a_child_at_its_limit() {
         let (r, took) = sh("sleep 5", None, 200);
-        assert!(r.unwrap_err().starts_with("claude-switch took over"), "timeout message");
+        assert!(r.unwrap_err().starts_with("no answer within"), "timeout message");
         assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 
     #[test]
-    fn a_grandchild_holding_stderr_open_does_not_hold_the_runner() {
+    fn a_grandchild_holding_the_output_open_does_not_hold_the_runner() {
         let (r, took) = sh("echo oops >&2; sleep 5 >&2 & exit 1", None, 30_000);
         assert!(r.is_err());
         assert!(took < std::time::Duration::from_secs(3), "{took:?}");
     }
 
     #[test]
-    fn a_child_writing_much_stderr_is_not_blocked() {
-        let (r, took) = sh("head -c 300000 /dev/zero | tr '\\0' x >&2; echo >&2; echo done >&2; exit 1", None, 30_000);
+    fn a_child_writing_much_output_is_not_blocked() {
+        let (r, took) = sh("head -c 300000 /dev/zero | tr '\\0' x >&2; echo >&2; echo done; exit 1", None, 30_000);
         assert_eq!(r, Err("done".into()));
         assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     #[test]
-    fn claude_switch_is_found_on_path_then_in_local_bin() {
+    fn claude_is_found_on_path_then_in_local_bin() {
         let d = dir("find");
         let (home, other) = (d.join("home"), d.join("other"));
         std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".claude/local")).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        assert_eq!(find_switch(Some(other.as_os_str()), &home), None);
-        std::fs::write(home.join(".local/bin/claude-switch"), "").unwrap();
-        assert_eq!(find_switch(Some(other.as_os_str()), &home), Some(home.join(".local/bin/claude-switch")));
-        assert_eq!(find_switch(None, &home), Some(home.join(".local/bin/claude-switch")));
-        std::fs::write(other.join("claude-switch"), "").unwrap();
-        assert_eq!(find_switch(Some(other.as_os_str()), &home), Some(other.join("claude-switch")), "PATH first");
+        assert_eq!(find_claude(Some(other.as_os_str()), &home), None);
+        std::fs::write(home.join(".claude/local/claude"), "").unwrap();
+        assert_eq!(find_claude(Some(other.as_os_str()), &home), Some(home.join(".claude/local/claude")));
+        std::fs::write(home.join(".local/bin/claude"), "").unwrap();
+        assert_eq!(find_claude(Some(other.as_os_str()), &home), Some(home.join(".local/bin/claude")));
+        assert_eq!(find_claude(None, &home), Some(home.join(".local/bin/claude")));
+        std::fs::write(other.join("claude"), "").unwrap();
+        assert_eq!(find_claude(Some(other.as_os_str()), &home), Some(other.join("claude")), "PATH first");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_pasted_token_is_cleaned_as_claude_switch_does() {
+        for pasted in ["sk-ant-oat01-abc", "  sk-ant-oat01-abc \n", "\n\nexport CLAUDE_CODE_OAUTH_TOKEN='sk-ant-oat01-abc'\nnext", "CLAUDE_CODE_OAUTH_TOKEN=\"sk-ant-oat01-abc\"", "sk-ant-oat01-a bc"] {
+            assert_eq!(clean_token(pasted), "sk-ant-oat01-abc", "{pasted:?}");
+        }
+        assert_eq!(clean_token(" \n\t\n"), "");
+        assert_eq!(clean_token("exporter"), "exporter", "only `export ` is dropped");
+        assert!(looks_like_token("sk-ant-oat01-abc") && !looks_like_token("sk-ant-api03-abc") && !looks_like_token(""));
+    }
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_token_is_stored_as_claude_switch_stores_it() {
+        let d = dir("store");
+        let tokens = d.join("conf/tokens");
+        store(&tokens, "work", "sk-ant-oat01-a\"b").unwrap();
+        let f = tokens.join("work.json");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), format!("{{\"env\":{{\"{KEY}\":\"sk-ant-oat01-a\\\"b\"}}}}\n"));
+        assert_eq!(value_named(&tokens, "work").as_deref(), Some("sk-ant-oat01-a\"b"));
+        #[cfg(unix)]
+        assert_eq!((mode(&f), mode(&tokens), mode(&d.join("conf"))), (0o600, 0o700, 0o700));
+        // replaced whole, no temp file left
+        store(&tokens, "work", "sk-ant-oat01-new").unwrap();
+        assert_eq!(value_named(&tokens, "work").as_deref(), Some("sk-ant-oat01-new"));
+        assert_eq!(std::fs::read_dir(&tokens).unwrap().count(), 1);
+        assert!(store(&tokens, "../x", "sk-ant-oat01-z").is_err());
+        assert_eq!(value_named(&tokens, "../work"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_machine_moves_in_settings_json_keeping_the_rest() {
+        let d = dir("set-machine");
+        let (tokens, settings) = (d.join("tokens"), d.join("settings.json"));
+        let before = "{\n  \"permissions\": {\"allow\": [\"Bash\"]},\n  \"env\": {\"ZED\": \"1\"},\n  \"alpha\": \"é\"\n}\n";
+        std::fs::write(&settings, before).unwrap();
+        assert_eq!(set_machine(&tokens, &settings, Some("sk-ant-oat01-aaaaaa111111")), Ok(None));
+        let after = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(after, format!("{{\n  \"permissions\": {{\n    \"allow\": [\n      \"Bash\"\n    ]\n  }},\n  \"env\": {{\n    \"ZED\": \"1\",\n    \"{KEY}\": \"sk-ant-oat01-aaaaaa111111\"\n  }},\n  \"alpha\": \"é\"\n}}\n"), "the keys keep their order");
+        assert_eq!(std::fs::read_to_string(d.join("settings.json.bak")).unwrap(), before);
+        #[cfg(unix)]
+        assert_eq!((mode(&settings), mode(&d.join("settings.json.bak"))), (0o600, 0o600));
+        assert_eq!(read(&tokens, &settings).machine, Machine::Other("111111".into()));
+        // back to /login: the token no saved one has is kept as manual-<last 6>; env keeps ZED
+        assert_eq!(set_machine(&tokens, &settings, None), Ok(Some("manual-111111".into())));
+        assert_eq!(value_named(&tokens, "manual-111111").as_deref(), Some("sk-ant-oat01-aaaaaa111111"));
+        let t = read(&tokens, &settings);
+        assert_eq!(t.machine, Machine::Login);
+        assert!(std::fs::read_to_string(&settings).unwrap().contains("\"ZED\": \"1\""));
+        // already on /login: nothing written
+        let stamp = std::fs::metadata(&settings).unwrap().modified().unwrap();
+        assert_eq!(set_machine(&tokens, &settings, None), Ok(None));
+        assert_eq!(std::fs::metadata(&settings).unwrap().modified().unwrap(), stamp);
+        // a saved token, then /login: nothing more saved; an env left empty goes
+        std::fs::write(&settings, "{}").unwrap();
+        set_machine(&tokens, &settings, Some("sk-ant-oat01-aaaaaa111111")).unwrap();
+        assert_eq!(read(&tokens, &settings).machine, Machine::Token("manual-111111".into()));
+        assert_eq!(set_machine(&tokens, &settings, None), Ok(None));
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{}\n");
+        // the same last 6 characters, another token: a name of its own
+        std::fs::write(&settings, format!("{{\"env\":{{\"{KEY}\":\"sk-ant-oat01-bbbbbb111111\"}}}}")).unwrap();
+        assert_eq!(set_machine(&tokens, &settings, None), Ok(Some("manual-111111-2".into())));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn settings_json_that_isnt_an_object_is_left_alone() {
+        let d = dir("bad-settings");
+        let (tokens, settings) = (d.join("tokens"), d.join("settings.json"));
+        for bad in ["[1]", "{\"a\":1} {}", "{oops", "{\"env\": \"x\"}"] {
+            std::fs::write(&settings, bad).unwrap();
+            assert!(set_machine(&tokens, &settings, Some("sk-ant-oat01-x")).is_err(), "{bad}");
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), bad);
+        }
+        // none yet: made
+        std::fs::remove_file(&settings).unwrap();
+        set_machine(&tokens, &settings, Some("sk-ant-oat01-x")).unwrap();
+        assert_eq!(read(&tokens, &settings).machine, Machine::Other("at01-x".into()));
+        assert!(!d.join("settings.json.bak").exists(), "nothing to copy");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_settings_json_has_its_target_written() {
+        let d = dir("symlink");
+        let (tokens, link, target) = (d.join("tokens"), d.join("settings.json"), d.join("dotfiles-settings.json"));
+        std::fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        set_machine(&tokens, &link, Some("sk-ant-oat01-zzzzzz999999")).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "still a link");
+        assert_eq!(read(&tokens, &link).machine, Machine::Other("999999".into()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_old_single_token_moves_to_main() {
+        let d = dir("migrate");
+        let tokens = d.join("tokens");
+        assert_eq!(migrate(&tokens), None);
+        std::fs::write(d.join("token.env"), "# Long-term token của claude-switch\nexport CLAUDE_CODE_OAUTH_TOKEN=\"sk-ant-oat01-old111\"\n").unwrap();
+        assert_eq!(migrate(&tokens).as_deref(), Some("main"));
+        assert_eq!(value_named(&tokens, "main").as_deref(), Some("sk-ant-oat01-old111"));
+        assert!(!d.join("token.env").exists());
+        // main is another token: main-<last 6>
+        std::fs::write(d.join("token.env"), "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-new222\n").unwrap();
+        assert_eq!(migrate(&tokens).as_deref(), Some("main-new222"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_token_is_checked_only_when_it_looks_like_one() {
+        let d = dir("check");
+        assert!(check("sk-ant-api03-x", &d.join("tokens")).unwrap_err().contains("claude setup-token"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

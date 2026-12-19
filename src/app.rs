@@ -561,11 +561,11 @@ enum Act {
     Reopen(usize, Account),
     /// the same, the confirmation answered (the tab's id)
     ReopenNow(u64, Account),
-    /// the whole machine on a saved token (Some(name)) or the /login account (None), by `claude-switch`
+    /// the whole machine on a saved token (Some(name), tried first with a `claude -p` call) or the /login account (None)
     SwitchMachine(Option<String>),
     /// the tabs running on the machine's token, started before it changed, started again (those Claude isn't working in)
     ReopenStale,
-    /// a token added (its name, its value) through `claude-switch -add`
+    /// a token added (its name, its value as pasted): tried with a `claude -p` call, then saved
     AddToken(String, String),
 }
 
@@ -593,24 +593,25 @@ struct Outside {
     /// the terminal's own colors and font size (terminal.toml), read at start and again when it changes; None: the
     /// look alone
     own_look_file: Option<PathBuf>,
-    /// the saved tokens (claude-switch's folder, only read) and Claude's settings.json (what the machine runs on)
+    /// the saved tokens (claude-switch's folder, read and written as the script does) and Claude's settings.json
+    /// (what the machine runs on)
     tokens_dir: PathBuf,
     settings_file: PathBuf,
-    /// what happens to a `claude-switch` call
+    /// what a token check and the writes after it do
     switch: SwitchBy,
     /// tests: a tab's program that can't start
     #[cfg(test)]
     broken_shell: bool,
 }
 
-/// What a `claude-switch` call does.
+/// What a token check (`claude -p`) and the writes after it do.
 #[derive(Clone, Copy, PartialEq)]
 enum SwitchBy {
-    /// it runs (on a thread)
+    /// the check runs (on a thread); the files are written
     Run,
-    /// listed in `Outside::started`, and reported done (tests)
+    /// the check is listed in `Outside::started` and passes; the files (a test's) are written
     List,
-    /// not run: a demo or screenshot must never change the machine
+    /// nothing runs or is written: a demo or screenshot must never change the machine
     Never,
 }
 
@@ -649,29 +650,52 @@ impl Outside {
             return None;
         }
         *stamp = Some(now);
-        let mut t = tokens::read(&self.tokens_dir, &self.settings_file);
-        t.switch_ok = self.switch != SwitchBy::Run || tokens::switch_path().is_some();
-        Some(t)
+        Some(tokens::read(&self.tokens_dir, &self.settings_file))
     }
 
     fn token_file(&self, name: &str) -> PathBuf {
         self.tokens_dir.join(format!("{name}.json"))
     }
 
-    /// `claude-switch ARGS` (a token on `stdin`, never in the arguments): on a thread, the reply through the receiver.
-    fn switch_run(&mut self, args: &[&str], stdin: Option<String>, ctx: &egui::Context) -> std::sync::mpsc::Receiver<Result<(), String>> {
-        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    /// Token `value` tried with one `claude -p` call (`tokens::check`) on a thread: the reply through the receiver.
+    fn check_token(&mut self, value: &str, ctx: &egui::Context) -> std::sync::mpsc::Receiver<Result<(), String>> {
         match self.switch {
-            SwitchBy::Run => tokens::run_switch(args, stdin, ctx.clone()),
+            SwitchBy::Run => tokens::check_on_thread(value.to_string(), self.tokens_dir.clone(), ctx.clone()),
             by => {
                 if let Some(list) = self.started.as_mut().filter(|_| by == SwitchBy::List) {
-                    list.push(format!("claude-switch {}", args.join(" ")));
+                    let last6: String = value.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+                    list.push(format!("claude -p (token …{last6})"));
                 }
                 let (tx, rx) = std::sync::mpsc::channel();
-                let _ = tx.send(if by == SwitchBy::List { Ok(()) } else { Err("demo: claude-switch isn't run".into()) });
+                let _ = tx.send(if by == SwitchBy::List { Ok(()) } else { Err("demo: no token is tried".into()) });
                 rx
             }
         }
+    }
+
+    /// The whole machine onto token `value` or /login (None) in settings.json (`tokens::set_machine`). Ok: the name a
+    /// token no saved one had got on its way out.
+    fn write_machine(&self, value: Option<&str>) -> Result<Option<String>, String> {
+        if self.switch == SwitchBy::Never {
+            return Err("demo: the machine's account isn't changed".into());
+        }
+        tokens::set_machine(&self.tokens_dir, &self.settings_file, value)
+    }
+
+    /// Token `value` saved as `name` (`tokens::store`).
+    fn store_token(&self, name: &str, value: &str) -> Result<(), String> {
+        if self.switch == SwitchBy::Never {
+            return Err("demo: no token is saved".into());
+        }
+        tokens::store(&self.tokens_dir, name, value)
+    }
+
+    /// The old claude-switch's one token moved into the tokens folder (`tokens::migrate`), as the script does.
+    fn migrate_tokens(&self) -> Option<String> {
+        if self.switch == SwitchBy::Never {
+            return None;
+        }
+        tokens::migrate(&self.tokens_dir)
     }
 
     /// Opens what the person asked for (a folder, icons.toml) in its program.
@@ -802,16 +826,23 @@ struct Model {
     /// the saved tokens and what the machine runs on, and the files' times when last read
     tokens: tokens::Tokens,
     tokens_stamp: Option<tokens::Stamp>,
-    /// a `claude-switch` call running (one at a time): what it is, for the status bar; its reply
+    /// a token being tried (one at a time): what it is for, for the status bar; the check and what follows it
     switching: Option<String>,
     switch_job: Owned<Option<SwitchJob>>,
 }
 
-/// A `claude-switch` call in flight.
+/// A token being tried with a `claude -p` call, and what is done with it once it works.
 struct SwitchJob {
     rx: std::sync::mpsc::Receiver<Result<(), String>>,
-    /// Some(name): a token being added; None: the machine switched
-    add: Option<String>,
+    then: Then,
+}
+
+/// What a token that works is for. The value is held only while it is tried.
+enum Then {
+    /// the whole machine onto a saved token
+    Machine { value: String },
+    /// saved as `name`
+    Add { name: String, value: String },
 }
 
 /// What is on screen (see App::v).
@@ -1493,7 +1524,7 @@ impl Draw<'_> {
         }
     }
 
-    /// The Add token dialog: a name and the token (masked). Add hands both to `claude-switch -add` (an Act); the dialog
+    /// The Add token dialog: a name and the token (masked). Add hands both to `add_token` (an Act); the dialog
     /// clears its own copy, and the text field's state (egui keeps typed text and its undo history under the widget's id)
     /// is removed when the dialog closes.
     fn add_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
@@ -1508,7 +1539,7 @@ impl Draw<'_> {
             ui.set_width(420.0);
             ui.label(egui::RichText::new("Add token").size(15.0).color(pal.fg_strong));
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("From `claude setup-token`. claude-switch stores it in its own folder; this app never keeps it.").size(12.0).color(pal.fg_muted));
+            ui.label(egui::RichText::new("From `claude setup-token`. Tried with one claude call, then saved where claude-switch keeps its tokens.").size(12.0).color(pal.fg_muted));
             ui.add_space(8.0);
             let n = ui.add(egui::TextEdit::singleline(&mut d.name).hint_text("Name (work, personal…)").desired_width(f32::INFINITY));
             if d.name.is_empty() && d.token.is_empty() && ui.memory(|m| m.focused().is_none()) {
@@ -2554,8 +2585,8 @@ impl Draw<'_> {
         restart
     }
 
-    /// The whole machine's account in the status bar: its label with a key (Papirus), amber while a `claude-switch`
-    /// runs or tabs are on an old token. Click: the accounts to switch the machine to, reopening the tabs on the old
+    /// The whole machine's account in the status bar: its label with a key (Papirus), amber while a token is being
+    /// tried or tabs are on an old token. Click: the accounts to switch the machine to, reopening the tabs on the old
     /// token, Add token…
     fn token_chip(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let pal = self.m.pal;
@@ -2583,7 +2614,7 @@ impl Draw<'_> {
         egui::Popup::menu(&resp).align(egui::RectAlign::TOP_END).show(|ui| {
             ui.set_min_width(230.0);
             ui.label(egui::RichText::new("WHOLE MACHINE").size(10.5).color(pal.header));
-            let idle = self.m.switching.is_none() && tk.switch_ok;
+            let idle = self.m.switching.is_none();
             let now = &tk.machine;
             let mut rows: Vec<(Option<String>, String, bool)> = vec![(None, tk.login_entry(), *now == tokens::Machine::Login)];
             rows.extend(tk.list.iter().map(|k| (Some(k.name.clone()), format!("{} …{}", k.name, k.last6), *now == tokens::Machine::Token(k.name.clone()))));
@@ -2595,9 +2626,6 @@ impl Draw<'_> {
             if let tokens::Machine::Other(_) = now {
                 ui.label(egui::RichText::new(tk.label()).size(12.0).color(pal.fg_dim));
             }
-            if !tk.switch_ok {
-                ui.label(egui::RichText::new("claude-switch isn't on PATH: tabs can still pick a token").size(12.0).color(pal.fg_dim));
-            }
             if stale > 0 {
                 ui.separator();
                 let n = format!("Reopen {stale} tab{} on {}", if stale == 1 { "" } else { "s" }, tk.label());
@@ -2606,7 +2634,7 @@ impl Draw<'_> {
                 }
             }
             ui.separator();
-            if ui.add_enabled(idle, egui::Button::new("Add token…")).on_disabled_hover_text("Needs claude-switch, and no switch running").clicked() {
+            if ui.add_enabled(idle, egui::Button::new("Add token…")).on_disabled_hover_text("A token is still being tried").clicked() {
                 self.v.add_dlg = Some(AddDlg::default());
             }
         });
@@ -3502,59 +3530,100 @@ impl App {
         self.v.toast(msg, ctx);
     }
 
-    /// `claude-switch` on the machine: a saved token (Some(name)) or the /login account (None). One call at a time.
+    /// The whole machine onto a saved token (Some(name)), once a `claude -p` call has tried it, or at once onto the
+    /// /login account (None). One token check at a time.
     fn start_switch(&mut self, ctx: &egui::Context, name: Option<String>) {
         if self.m.switch_job.get().is_some() {
-            self.v.toast("claude-switch is still running".into(), ctx);
-        } else if !self.m.tokens.switch_ok {
-            self.v.toast("claude-switch isn't on PATH".into(), ctx);
-        } else if name.as_deref().is_some_and(|n| !tokens::valid_name(n)) {
-            self.v.toast("Not a token name".into(), ctx);
-        } else {
-            let rx = match &name {
-                Some(n) => self.m.out.switch_run(&["-token", n], None, ctx),
-                None => self.m.out.switch_run(&["-default"], None, ctx),
+            self.v.toast("A token is still being tried".into(), ctx);
+            return;
+        }
+        let Some(name) = name else {
+            let msg = match self.m.out.write_machine(None) {
+                Ok(saved) => {
+                    self.m.reload_tokens(true);
+                    let kept = saved.map_or(String::new(), |n| format!(" · the token it was on is saved as “{n}”"));
+                    format!("Whole machine now on {}{kept}{}", self.m.tokens.label(), self.stale_note())
+                }
+                Err(e) => format!("Couldn't switch: {e}"),
             };
-            self.m.switching = Some(name.unwrap_or_else(|| "login".into()));
-            *self.m.switch_job.get() = Some(SwitchJob { rx, add: None });
+            self.v.toast(msg, ctx);
+            return;
+        };
+        match tokens::value_named(&self.m.out.tokens_dir, &name) {
+            None => self.v.toast(format!("No saved token “{name}”"), ctx),
+            Some(value) if !tokens::looks_like_token(&value) => self.v.toast(format!("“{name}” isn't a token from `claude setup-token`"), ctx),
+            Some(value) => {
+                let rx = self.m.out.check_token(&value, ctx);
+                self.m.switching = Some(name);
+                *self.m.switch_job.get() = Some(SwitchJob { rx, then: Then::Machine { value } });
+            }
         }
     }
 
-    /// `claude-switch -add NAME` with the token on its stdin (never on a command line).
+    /// " · N tabs still on the old token…", for a toast after the machine's account changed.
+    fn stale_note(&self) -> String {
+        let stale = self.m.stale_tabs().len();
+        if stale == 0 { String::new() } else { format!(" · {stale} tab{} still on the old token: Token chip → Reopen", if stale == 1 { "" } else { "s" }) }
+    }
+
+    /// Token `token` (as pasted: cleaned as claude-switch cleans it) saved as `name`, once a `claude -p` call has tried it.
     fn add_token(&mut self, ctx: &egui::Context, name: String, token: String) {
+        let value = tokens::clean_token(&token);
         if self.m.switch_job.get().is_some() {
-            self.v.toast("claude-switch is still running".into(), ctx);
-        } else if !self.m.tokens.switch_ok {
-            self.v.toast("claude-switch isn't on PATH".into(), ctx);
-        } else if !tokens::valid_name(&name) || token.trim().is_empty() {
+            self.v.toast("A token is still being tried".into(), ctx);
+        } else if !tokens::valid_name(&name) || value.is_empty() {
             self.v.toast("Needs a name (letters, digits, . _ -) and a token".into(), ctx);
+        } else if self.m.tokens.login_name.as_deref() == Some(name.as_str()) {
+            self.v.toast(format!("“{name}” is the /login account's name: pick another"), ctx);
+        } else if !tokens::looks_like_token(&value) {
+            self.v.toast("Not a token from `claude setup-token` (sk-ant-oat…)".into(), ctx);
         } else {
-            let rx = self.m.out.switch_run(&["-add", &name], Some(token), ctx);
-            self.m.switching = Some(format!("adding {name}"));
-            *self.m.switch_job.get() = Some(SwitchJob { rx, add: Some(name) });
+            let rx = self.m.out.check_token(&value, ctx);
+            self.m.switching = Some(format!("trying {name}"));
+            *self.m.switch_job.get() = Some(SwitchJob { rx, then: Then::Add { name, value } });
         }
     }
 
-    /// The reply of the `claude-switch` call in flight, once it is in (tick): the tokens read again, the result toasted.
+    /// The token check in flight, once its reply is in (tick): what the token was for done, the tokens read again,
+    /// the result toasted.
     fn poll_switch(&mut self, ctx: &egui::Context) {
         use std::sync::mpsc::TryRecvError::{Disconnected, Empty};
         let reply = self.m.switch_job.get().as_ref().and_then(|j| match j.rx.try_recv() {
             Ok(r) => Some(r),
-            Err(Disconnected) => Some(Err("claude-switch ended without an answer".to_string())),
+            Err(Disconnected) => Some(Err("the check ended without an answer".to_string())),
             Err(Empty) => None,
         });
-        let (Some(reply), Some(job)) = (reply, self.m.switch_job.get().take()) else { return };
+        // the job is taken only once its reply is in: taken on an empty tick, the reply would have no receiver
+        let Some(reply) = reply else { return };
+        let Some(job) = self.m.switch_job.get().take() else { return };
         self.m.switching = None;
-        self.m.reload_tokens(true);
-        let msg = match (job.add, reply) {
-            (None, Ok(())) => {
-                let stale = self.m.stale_tabs().len();
-                let old = if stale == 0 { String::new() } else { format!(" · {stale} tab{} still on the old token: Token chip → Reopen", if stale == 1 { "" } else { "s" }) };
-                format!("Whole machine now on {}{old}", self.m.tokens.label())
+        let msg = match (job.then, reply) {
+            (Then::Machine { value }, Ok(())) => match self.m.out.write_machine(Some(&value)) {
+                Ok(_) => {
+                    self.m.reload_tokens(true);
+                    format!("Whole machine now on {}{}", self.m.tokens.label(), self.stale_note())
+                }
+                Err(e) => format!("Couldn't switch: {e}"),
+            },
+            (Then::Add { name, value }, Ok(())) => {
+                let old = tokens::value_named(&self.m.out.tokens_dir, &name);
+                // the machine was on the token this one replaces: it moves along
+                let machine_on_old = old.as_ref().is_some_and(|o| *o != value && tokens::machine_value(&self.m.out.settings_file).as_ref() == Some(o));
+                match self.m.out.store_token(&name, &value) {
+                    Err(e) => format!("Couldn't add “{name}”: {e}"),
+                    Ok(()) => {
+                        let moved = match machine_on_old.then(|| self.m.out.write_machine(Some(&value))) {
+                            Some(Ok(_)) => " · the whole machine was on it: now on the new one",
+                            Some(Err(_)) => " · the whole machine is still on the old one",
+                            None => "",
+                        };
+                        self.m.reload_tokens(true);
+                        format!("{} token “{name}”{moved}", if old.is_some() { "Replaced" } else { "Saved" })
+                    }
+                }
             }
-            (None, Err(e)) => format!("Couldn't switch: {e}"),
-            (Some(n), Ok(())) => format!("Saved token “{n}”"),
-            (Some(n), Err(e)) => format!("Couldn't add “{n}”: {e}"),
+            (Then::Machine { .. }, Err(e)) => format!("Couldn't switch: {e}"),
+            (Then::Add { name, .. }, Err(e)) => format!("Couldn't add “{name}”: {e}"),
         };
         self.v.toast(msg, ctx);
     }
@@ -3915,7 +3984,12 @@ impl App {
                 }
                 Act::Restart => self.restart(ctx),
                 Act::Rescan => self.m.last_scan = -100.0,
-                Act::TokensRefresh => self.m.reload_tokens(true),
+                Act::TokensRefresh => {
+                    if let Some(n) = self.m.out.migrate_tokens() {
+                        self.v.toast(format!("The old claude-switch token is now saved as “{n}”"), ctx);
+                    }
+                    self.m.reload_tokens(true);
+                }
                 Act::Reopen(i, account) => self.request_reopen(ctx, i, account),
                 Act::ReopenNow(id, account) => {
                     if let Some(i) = self.m.tabs.iter().position(|t| t.id == id) {
@@ -6034,6 +6108,11 @@ mod act_tests {
         t.apply(vec![Act::TokensRefresh]);
         assert_eq!(t.app.m.tokens.login_entry(), "datnt (login)");
         assert_eq!(t.app.m.tokens.label(), "b", "the machine is on a token: its name stays");
+        // the old claude-switch's one token (token.env) is moved into the folder, as the script does
+        std::fs::write(dir.with_file_name("token.env"), "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-old111\n").unwrap();
+        t.apply(vec![Act::TokensRefresh]);
+        assert_eq!(t.app.m.tokens.get("main").map(|k| k.last6.as_str()), Some("old111"));
+        assert!(t.toast().contains("saved as “main”"), "{}", t.toast());
     }
 
     #[test]
@@ -6099,41 +6178,62 @@ mod act_tests {
     #[test]
     fn act_switch_machine() {
         let mut t = t("switch");
-        t.token("b", "fake-oat-bbbbbb123456");
+        t.token("b", "sk-ant-oat01-bbbbbb123456");
+        let settings = t.app.m.out.settings_file.clone();
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{\"model\": \"opus\"}").unwrap();
         t.apply(vec![Act::SwitchMachine(Some("b".into()))]);
-        assert_eq!(t.started(), ["claude-switch -token b"]);
+        assert_eq!(t.started(), ["claude -p (token …123456)"], "tried first, never the token whole");
         assert_eq!(t.app.m.switching.as_deref(), Some("b"));
+        assert_eq!(t.app.m.tokens.label(), "login", "nothing written before the token is tried");
         // one at a time
         t.apply(vec![Act::SwitchMachine(None)]);
         assert_eq!(t.started().len(), 1);
-        // claude-switch has written settings.json: read again, said
-        t.machine(Some("fake-oat-bbbbbb123456"));
-        t.app.poll_switch(&t.ctx);
+        assert!(t.toast().contains("still being tried"), "{}", t.toast());
+        // it works: settings.json written (its other settings kept), read again, said
+        t.tick();
         assert_eq!(t.app.m.switching, None);
         assert_eq!(t.toast(), "Whole machine now on b");
+        assert_eq!(tokens::machine_value(&settings).as_deref(), Some("sk-ant-oat01-bbbbbb123456"));
+        assert!(std::fs::read_to_string(&settings).unwrap().contains("\"model\": \"opus\""));
+        // back to /login: at once, nothing to try
         t.apply(vec![Act::SwitchMachine(None)]);
-        assert_eq!(t.started().last().unwrap(), "claude-switch -default");
-        // a name that isn't one never reaches claude-switch
-        t.app.poll_switch(&t.ctx);
-        t.apply(vec![Act::SwitchMachine(Some("--x".into()))]);
-        assert_eq!(t.started().len(), 2);
-        // claude-switch missing: nothing started
-        t.app.poll_switch(&t.ctx);
-        t.app.m.tokens.switch_ok = false;
+        assert_eq!(t.started().len(), 1);
+        assert_eq!(t.toast(), "Whole machine now on login");
+        assert_eq!(t.app.m.tokens.machine, tokens::Machine::Login);
+        assert!(std::fs::read_to_string(&settings).unwrap().contains("\"model\": \"opus\""));
+        // from a token no saved one has: it is kept as manual-<last 6>
+        t.machine(Some("sk-ant-oat01-mmmmmm777777"));
         t.apply(vec![Act::SwitchMachine(None)]);
-        assert_eq!(t.started().len(), 2);
-        assert!(t.toast().contains("isn't on PATH"));
+        assert_eq!(t.toast(), "Whole machine now on login · the token it was on is saved as “manual-777777”");
+        assert!(t.app.m.tokens.get("manual-777777").is_some());
+        // a name that isn't one, a token that isn't saved, a file that isn't a setup-token token: nothing tried
+        t.token("odd", "fake-oat-x");
+        t.apply(vec![Act::SwitchMachine(Some("--x".into())), Act::SwitchMachine(Some("gone".into()))]);
+        assert_eq!(t.toast(), "No saved token “gone”");
+        t.apply(vec![Act::SwitchMachine(Some("odd".into()))]);
+        assert!(t.toast().contains("isn't a token"), "{}", t.toast());
+        assert_eq!(t.started().len(), 1);
     }
 
     #[test]
     fn a_failed_switch_says_why_and_the_demo_never_runs_it() {
         let mut t = t("switch-fail");
-        t.token("b", "fake-oat-bbbbbb123456");
+        t.token("b", "sk-ant-oat01-bbbbbb123456");
+        t.machine(Some("sk-ant-oat01-mmmmmm777777"));
+        let settings = std::fs::read_to_string(&t.app.m.out.settings_file).unwrap();
         t.app.m.out.switch = SwitchBy::Never;
         t.apply(vec![Act::SwitchMachine(Some("b".into()))]);
-        t.app.poll_switch(&t.ctx);
+        t.tick();
         assert!(t.toast().starts_with("Couldn't switch: demo"), "{}", t.toast());
+        t.apply(vec![Act::SwitchMachine(None)]);
+        assert!(t.toast().starts_with("Couldn't switch: demo"), "{}", t.toast());
+        t.apply(vec![Act::AddToken("c".into(), "sk-ant-oat01-cccccc".into())]);
+        t.tick();
+        assert!(t.toast().starts_with("Couldn't add “c”: demo"), "{}", t.toast());
         assert!(t.started().is_empty(), "{:?}", t.started());
+        assert_eq!(std::fs::read_to_string(&t.app.m.out.settings_file).unwrap(), settings, "the machine untouched");
+        assert!(t.app.m.tokens.get("c").is_none() && t.app.m.tokens.get("manual-777777").is_none(), "no token saved");
     }
 
     #[test]
@@ -6237,18 +6337,52 @@ mod act_tests {
     }
 
     #[test]
+    fn a_switch_still_running_is_waited_for() {
+        let mut t = t("switch-later");
+        let (tx, rx) = std::sync::mpsc::channel();
+        *t.app.m.switch_job.get() = Some(SwitchJob { rx, then: Then::Add { name: "b".into(), value: "sk-ant-oat01-bbbbbb".into() } });
+        t.app.m.switching = Some("trying b".into());
+        // ticks before the check answers keep the job and its label
+        t.tick();
+        t.tick();
+        assert_eq!(t.app.m.switching.as_deref(), Some("trying b"));
+        assert!(t.app.m.switch_job.get().is_some());
+        assert!(tx.send(Err("bad token".into())).is_ok(), "the reply has someone to go to");
+        t.tick();
+        assert_eq!(t.app.m.switching, None);
+        assert_eq!(t.toast(), "Couldn't add “b”: bad token");
+        assert!(t.app.m.tokens.get("b").is_none(), "a token that failed isn't saved");
+    }
+
+    #[test]
     fn act_add_token() {
         let mut t = t("add");
-        t.apply(vec![Act::AddToken("b".into(), "fake-oat-SECRETSECRET".into())]);
-        assert_eq!(t.started(), ["claude-switch -add b"], "the token goes to its stdin, not a command line");
-        assert!(!t.started().iter().any(|l| l.contains("SECRET")));
-        t.token("b", "fake-oat-SECRETSECRET");
-        t.app.poll_switch(&t.ctx);
+        t.apply(vec![Act::AddToken("b".into(), "export CLAUDE_CODE_OAUTH_TOKEN='sk-ant-oat01-SECRETSECRET'\n".into())]);
+        assert_eq!(t.started(), ["claude -p (token …SECRET)"], "tried first, as pasted but cleaned");
+        assert!(!t.started().iter().any(|l| l.contains("SECRETSECRET")), "never the token whole");
+        assert!(t.app.m.tokens.get("b").is_none(), "saved once it works");
+        t.tick();
         assert_eq!(t.toast(), "Saved token “b”");
-        assert!(t.app.m.tokens.get("b").is_some());
-        // not a name, no token
-        t.apply(vec![Act::AddToken("a b".into(), "x".into()), Act::AddToken("c".into(), "  ".into())]);
-        assert_eq!(t.started().len(), 1);
+        assert_eq!(t.app.m.tokens.get("b").unwrap().last6, "SECRET");
+        assert_eq!(tokens::value_named(&t.app.m.out.tokens_dir, "b").as_deref(), Some("sk-ant-oat01-SECRETSECRET"));
+        // replaced while the whole machine is on it: the machine moves to the new one
+        t.machine(Some("sk-ant-oat01-SECRETSECRET"));
+        t.apply(vec![Act::AddToken("b".into(), "sk-ant-oat01-NEWNEW654321".into())]);
+        t.tick();
+        assert_eq!(t.toast(), "Replaced token “b” · the whole machine was on it: now on the new one");
+        assert_eq!(tokens::machine_value(&t.app.m.out.settings_file).as_deref(), Some("sk-ant-oat01-NEWNEW654321"));
+        assert_eq!(t.app.m.tokens.label(), "b");
+        // not a name, no token, not a setup-token token, the /login account's name: nothing tried
+        std::fs::write(t.app.m.out.tokens_dir.with_file_name("login-name"), "me\n").unwrap();
+        t.app.m.reload_tokens(true);
+        let n = t.started().len();
+        t.apply(vec![Act::AddToken("a b".into(), "sk-ant-oat01-x".into()), Act::AddToken("c".into(), "  ".into())]);
+        assert_eq!(t.toast(), "Needs a name (letters, digits, . _ -) and a token");
+        t.apply(vec![Act::AddToken("c".into(), "sk-ant-api03-x".into())]);
+        assert!(t.toast().starts_with("Not a token from"), "{}", t.toast());
+        t.apply(vec![Act::AddToken("me".into(), "sk-ant-oat01-x".into())]);
+        assert!(t.toast().contains("/login account's name"), "{}", t.toast());
+        assert_eq!(t.started().len(), n);
     }
 
     #[test]
