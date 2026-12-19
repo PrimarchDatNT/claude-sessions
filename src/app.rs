@@ -1899,7 +1899,7 @@ impl Draw<'_> {
                     acts.push(Act::EditIconRules);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
+                    if ui.add(plain(&pal, "Close")).clicked() {
                         done = true;
                     }
                     if let (true, Some(tab)) = (pick.all_tab, &pick.all) {
@@ -4232,7 +4232,7 @@ fn log_list(ui: &mut egui::Ui, v: &mut LogView, title: &str, state: Option<State
             ui.add_space(4.0);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close |= ui.button("Close").on_hover_text("Back to the terminal (Esc)").clicked();
+            close |= ui.add(plain(pal, "Close")).on_hover_text("Back to the terminal (Esc)").clicked();
         });
     });
     if let Some(i) = clicked {
@@ -4299,7 +4299,7 @@ fn log_detail(ctx: &egui::Context, v: &mut LogView, title: &str, pal: &Palette) 
         });
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close = ui.button("Close").clicked();
+            close = ui.add(plain(pal, "Close")).clicked();
         });
     });
     if close || resp.should_close() {
@@ -4391,8 +4391,9 @@ fn cta(pal: &Palette, text: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text).color(pal.accent)).fill(alpha(pal.accent, 0.14)).stroke(Stroke::new(1.0, pal.accent))
 }
 
-/// A dialog's other buttons beside cta() (Cancel, Close, Browse…): the usual look with a grey border.
-fn plain(pal: &Palette, text: impl Into<String>) -> egui::Button<'static> {
+/// A dialog's other buttons beside cta() (Cancel, Close, Browse…), and the Close of the icon picker, the log and a sub
+/// task's view: the usual look with a grey border.
+pub(crate) fn plain(pal: &Palette, text: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(text.into()).stroke(Stroke::new(1.0, pal.guide))
 }
 

@@ -419,7 +419,7 @@ pub fn pane(ui: &mut egui::Ui, v: &mut TaskView, task: Option<&Task>, status: St
     let mut close = crate::app::esc_release(ui, &mut v.esc_armed, free);
     let Some(t) = task else {
         ui.label(egui::RichText::new("This task is no longer in the session's list").color(pal.fg_muted));
-        close |= ui.button("Close").clicked();
+        close |= ui.add(crate::app::plain(pal, "Close")).clicked();
         return close;
     };
     // what it is
@@ -541,7 +541,7 @@ pub fn pane(ui: &mut egui::Ui, v: &mut TaskView, task: Option<&Task>, status: St
             ui.add(egui::Label::new(egui::RichText::new(cs::tilde(f)).size(11.5).color(pal.fg_dim)).truncate());
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close |= ui.button("Close").on_hover_text("Back to the terminal (Esc)").clicked();
+            close |= ui.add(crate::app::plain(pal, "Close")).on_hover_text("Back to the terminal (Esc)").clicked();
         });
     });
     if let Some(i) = clicked {
@@ -589,7 +589,7 @@ pub fn popup(ctx: &egui::Context, v: &mut TaskView, pal: &Palette) {
         });
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close = ui.button("Close").clicked();
+            close = ui.add(crate::app::plain(pal, "Close")).clicked();
         });
     });
     if close || resp.should_close() {
