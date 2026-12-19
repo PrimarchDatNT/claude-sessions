@@ -8,6 +8,8 @@ Every Claude Code session on this machine, in one place. Two programs share one 
 
 ```sh
 ./scripts/install.sh   # cargo build --release, ~/.local/bin symlinks, icon, launcher entry, Claude Code hook
+./scripts/install.sh --no-build   # the same with the binaries already in target/release
+./scripts/deploy.sh mac desktop hp   # from the Mac: this clone's master (pushed) on each machine named, see its --help
 ```
 
 Linux/Wayland (written for the TRE session, works on any compositor); needs Rust 1.85+, `rsvg-convert` for the icon,
