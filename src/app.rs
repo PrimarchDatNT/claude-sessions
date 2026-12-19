@@ -1353,7 +1353,7 @@ impl Draw<'_> {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let go = cta(&pal, format!("Delete {}", picked.len())).min_size(vec2(84.0, 26.0));
                         delete = ui.add_enabled(!picked.is_empty(), go).on_hover_text(format!("To the trash: Undo, or restore them within {} days", cs::trash::KEEP_DAYS)).clicked();
-                        close = ui.add(egui::Button::new("Close").min_size(vec2(72.0, 26.0))).clicked();
+                        close = ui.add(plain(&pal, "Close").min_size(vec2(72.0, 26.0))).clicked();
                     });
                 });
             } else {
@@ -1387,14 +1387,14 @@ impl Draw<'_> {
                         let go = |t: &str| cta(&pal, t).min_size(vec2(84.0, 26.0));
                         if c.empty_ask {
                             empty = ui.add(go("Empty trash")).clicked();
-                            if ui.add(egui::Button::new("Cancel").min_size(vec2(72.0, 26.0))).clicked() {
+                            if ui.add(plain(&pal, "Cancel").min_size(vec2(72.0, 26.0))).clicked() {
                                 c.empty_ask = false;
                             }
                         } else {
                             if ui.add_enabled(!c.trash.is_empty(), go("Empty trash…")).clicked() {
                                 c.empty_ask = true;
                             }
-                            close = ui.add(egui::Button::new("Close").min_size(vec2(72.0, 26.0))).clicked();
+                            close = ui.add(plain(&pal, "Close").min_size(vec2(72.0, 26.0))).clicked();
                         }
                     });
                 });
@@ -1575,7 +1575,7 @@ impl Draw<'_> {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let go = cta(&pal, "Add").min_size(vec2(72.0, 26.0));
                 add |= ui.add_enabled(ready, go).clicked();
-                cancel = ui.add(egui::Button::new("Cancel").min_size(vec2(72.0, 26.0))).clicked();
+                cancel = ui.add(plain(&pal, "Cancel").min_size(vec2(72.0, 26.0))).clicked();
             });
         });
         if add {
@@ -2113,11 +2113,11 @@ impl Draw<'_> {
                 if ui.add(cta(&self.m.pal, "Open")).clicked() && !dlg.path.trim().is_empty() {
                     pick = Some(dlg.path.trim().to_string());
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.add(plain(&self.m.pal, "Cancel")).clicked() {
                     close = true;
                 }
                 // the system's folder picker, from the typed folder (or its parent, or home)
-                if ui.add_enabled(dlg.browse.is_none(), egui::Button::new("Browse…")).clicked() {
+                if ui.add_enabled(dlg.browse.is_none(), plain(&self.m.pal, "Browse…")).clicked() {
                     let home = cs::home();
                     let typed = PathBuf::from(cs::folders::expand(dlg.path.trim(), &home));
                     let start = [typed.clone(), typed.parent().map(Path::to_path_buf).unwrap_or_default()]
@@ -4391,6 +4391,11 @@ fn cta(pal: &Palette, text: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text).color(pal.accent)).fill(alpha(pal.accent, 0.14)).stroke(Stroke::new(1.0, pal.accent))
 }
 
+/// A dialog's other buttons beside cta() (Cancel, Close, Browse…): the usual look with a grey border.
+fn plain(pal: &Palette, text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(text.into()).stroke(Stroke::new(1.0, pal.guide))
+}
+
 /// A confirmation: title, body, a muted hint, then Cancel and the action (focused, so Enter confirms; `safe`: Cancel
 /// is, so Enter keeps things as they are). Some(true) = confirmed, Some(false) = cancelled (Cancel, Esc, a click
 /// outside), None = still open.
@@ -4406,7 +4411,7 @@ fn confirm(ctx: &egui::Context, pal: &Palette, id: &str, title: &str, body: &str
         ui.add_space(10.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let go = ui.add(cta(pal, action).min_size(vec2(72.0, 26.0)));
-            let cancel = ui.add(egui::Button::new("Cancel").min_size(vec2(72.0, 26.0)));
+            let cancel = ui.add(plain(pal, "Cancel").min_size(vec2(72.0, 26.0)));
             // a button holds the keyboard focus: Enter presses it, and the terminal under the dialog gets no keys
             if safe { cancel.request_focus() } else { go.request_focus() }
             if go.clicked() {
