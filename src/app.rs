@@ -100,6 +100,15 @@ fn token_field() -> egui::Id {
     egui::Id::unique(TOKEN_FIELD)
 }
 
+/// The account in use in a token menu (the key menu's, a tab's): a green border across the menu's width. Called
+/// after the menu's last item, so the width is the one those items give it.
+fn mark_in_use(ui: &egui::Ui, row: Option<Rect>, col: Color32) {
+    if let Some(row) = row {
+        let r = Rect::from_x_y_ranges(ui.min_rect().x_range(), row.y_range()).expand2(vec2(4.0, 3.0)).round_to_pixels(ui.pixels_per_point());
+        ui.painter().rect_stroke(r, 5.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+    }
+}
+
 /// How long a reopening tab waits for its claude to end before saying so
 const REOPEN_WAIT: f64 = 10.0;
 
@@ -897,6 +906,8 @@ struct View {
     /// screenshots (CSA_TOKEN_UI): chip = the status bar's popup open, menu = the selected tab's menu (right-clicked), submenu = its Token
     /// submenu shown in it, add = the Add token dialog
     demo_ui: Option<String>,
+    /// where the selected tab's row was last drawn: the menu and submenu screenshots right-click it
+    demo_row: Option<egui::Pos2>,
 }
 
 /// The Add token dialog: the name and the token being typed (the token is cleared when it is submitted).
@@ -1134,6 +1145,7 @@ impl View {
         reopen_ask: None,
         add_dlg: None,
         demo_ui: None,
+        demo_row: None,
         ui,
         ui_file,
         }
@@ -1590,15 +1602,16 @@ impl Draw<'_> {
         let machine = self.m.tokens.label();
         let stale = t.stale(&self.m.tokens.machine_key());
         let items = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
-            if ui.radio(t.account == Account::Machine, format!("Whole machine ({machine})")).clicked() && t.account != Account::Machine {
-                acts.push(Act::Reopen(i, Account::Machine));
-            }
-            if ui.radio(t.account == Account::Login, self.m.tokens.login_entry()).clicked() && t.account != Account::Login {
-                acts.push(Act::Reopen(i, Account::Login));
-            }
-            for k in &self.m.tokens.list {
-                let a = Account::Token(k.name.clone());
-                if ui.radio(t.account == a, format!("{} …{}", k.name, k.last6)).clicked() && t.account != a {
+            let mut rows = vec![(Account::Machine, format!("Whole machine ({machine})")), (Account::Login, self.m.tokens.login_entry())];
+            rows.extend(self.m.tokens.list.iter().map(|k| (Account::Token(k.name.clone()), format!("{} …{}", k.name, k.last6))));
+            let mut in_use = None;
+            for (a, text) in rows {
+                let on = t.account == a;
+                let r = ui.radio(on, text);
+                if on {
+                    in_use = Some(r.rect);
+                }
+                if r.clicked() && !on {
                     acts.push(Act::Reopen(i, a));
                 }
             }
@@ -1608,6 +1621,7 @@ impl Draw<'_> {
                     acts.push(Act::Reopen(i, Account::Machine));
                 }
             }
+            mark_in_use(ui, in_use, self.m.pal.accent);
         };
         if self.v.demo_ui.as_deref() == Some("submenu") {
             // a screenshot can't hover: the submenu's items in the menu itself
@@ -2631,13 +2645,6 @@ impl Draw<'_> {
             if let tokens::Machine::Other(_) = now {
                 in_use = Some(ui.label(egui::RichText::new(tk.label()).size(12.0).color(pal.fg_dim)).rect);
             }
-            // the account in use: a green border the menu's width (painted after the rows below set that width)
-            let mark = |ui: &egui::Ui| {
-                if let Some(row) = in_use {
-                    let r = Rect::from_x_y_ranges(ui.min_rect().x_range(), row.y_range()).expand2(vec2(4.0, 3.0)).round_to_pixels(ui.pixels_per_point());
-                    ui.painter().rect_stroke(r, 5.0, Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
-                }
-            };
             if stale > 0 {
                 ui.separator();
                 let n = format!("Reopen {stale} tab{} on {}", if stale == 1 { "" } else { "s" }, tk.label());
@@ -2649,7 +2656,7 @@ impl Draw<'_> {
             if ui.add_enabled(idle, egui::Button::new("Add token…")).on_disabled_hover_text("A token is still being tried").clicked() {
                 self.v.add_dlg = Some(AddDlg::default());
             }
-            mark(ui);
+            mark_in_use(ui, in_use, pal.accent);
         });
     }
 
@@ -2890,6 +2897,9 @@ impl Draw<'_> {
                 let card = ui.painter().add(egui::Shape::Noop);
                 let (resp, mid, _) = self.row(ui, &d);
                 let row_rect = resp.rect;
+                if selected {
+                    self.v.demo_row = Some(row_rect.center());
+                }
                 let blink = self.m.tabs[i].attention && (term::clock() * 2.0) as i64 % 2 == 0;
                 let stub = if selected { pal.accent } else if self.m.tabs[i].state == State::Waiting && (blink || !self.m.tabs[i].attention) { pal.wait } else { pal.guide };
                 mids.push((mid, stub));
@@ -4849,9 +4859,11 @@ impl eframe::App for App {
     /// composing, so it's dropped before egui sees it; one that ends a composition still goes through.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         drop_idle_preedits(&mut raw_input.events, self.m.tabs.iter().any(|t| t.term.composing()));
-        // screenshots of the tab menu (CSA_TOKEN_UI, CSA_SEL=3): a right click on the selected tab's row
-        if matches!(self.v.demo_ui.as_deref(), Some("menu" | "submenu")) && self.shot.as_ref().is_some_and(|s| s.frame == 8) {
-            let pos = pos2(150.0, 776.0);
+        // screenshots of the tab menu (CSA_TOKEN_UI, CSA_SEL=N): a right click on the selected tab's row, where it was
+        // drawn (its sub tasks, listed as they load, move it down)
+        if matches!(self.v.demo_ui.as_deref(), Some("menu" | "submenu")) && self.shot.as_ref().is_some_and(|s| s.frame == 8)
+            && let Some(pos) = self.v.demo_row
+        {
             raw_input.events.push(egui::Event::PointerMoved(pos));
             for pressed in [true, false] {
                 raw_input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
