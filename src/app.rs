@@ -3599,9 +3599,10 @@ impl App {
         self.m.switching = None;
         let msg = match (job.then, reply) {
             (Then::Machine { value }, Ok(())) => match self.m.out.write_machine(Some(&value)) {
-                Ok(_) => {
+                Ok(saved) => {
                     self.m.reload_tokens(true);
-                    format!("Whole machine now on {}{}", self.m.tokens.label(), self.stale_note())
+                    let kept = saved.map_or(String::new(), |n| format!(" · the token it was on is saved as “{n}”"));
+                    format!("Whole machine now on {}{kept}{}", self.m.tokens.label(), self.stale_note())
                 }
                 Err(e) => format!("Couldn't switch: {e}"),
             },
@@ -3609,18 +3610,22 @@ impl App {
                 let old = tokens::value_named(&self.m.out.tokens_dir, &name);
                 // the machine was on the token this one replaces: it moves along
                 let machine_on_old = old.as_ref().is_some_and(|o| *o != value && tokens::machine_value(&self.m.out.settings_file).as_ref() == Some(o));
-                match self.m.out.store_token(&name, &value) {
+                // the machine first, while the name still holds the old token: replaced on purpose, it isn't kept as
+                // manual-<last 6>
+                let moved = machine_on_old.then(|| self.m.out.write_machine(Some(&value)));
+                let msg = match self.m.out.store_token(&name, &value) {
                     Err(e) => format!("Couldn't add “{name}”: {e}"),
                     Ok(()) => {
-                        let moved = match machine_on_old.then(|| self.m.out.write_machine(Some(&value))) {
+                        let moved = match moved {
                             Some(Ok(_)) => " · the whole machine was on it: now on the new one",
                             Some(Err(_)) => " · the whole machine is still on the old one",
                             None => "",
                         };
-                        self.m.reload_tokens(true);
                         format!("{} token “{name}”{moved}", if old.is_some() { "Replaced" } else { "Saved" })
                     }
-                }
+                };
+                self.m.reload_tokens(true);
+                msg
             }
             (Then::Machine { .. }, Err(e)) => format!("Couldn't switch: {e}"),
             (Then::Add { name, .. }, Err(e)) => format!("Couldn't add “{name}”: {e}"),
@@ -5647,7 +5652,7 @@ mod act_tests {
         fn tick(&mut self) {
             self.ctx.begin_pass(egui::RawInput::default());
             self.app.tick(&self.ctx);
-            let _ = self.ctx.end_pass();
+            self.ctx.end_pass().textures_delta.clear(); // as in apply: a first pass's font textures, unapplied
         }
 
         fn work(&self) -> String {
@@ -6207,13 +6212,20 @@ mod act_tests {
         t.apply(vec![Act::SwitchMachine(None)]);
         assert_eq!(t.toast(), "Whole machine now on login · the token it was on is saved as “manual-777777”");
         assert!(t.app.m.tokens.get("manual-777777").is_some());
+        // onto a saved token from one set by hand: that one is kept too (12-19: it was lost)
+        t.machine(Some("sk-ant-oat01-hhhhhh555555"));
+        t.apply(vec![Act::SwitchMachine(Some("b".into()))]);
+        t.tick();
+        assert_eq!(t.toast(), "Whole machine now on b · the token it was on is saved as “manual-555555”");
+        assert_eq!(tokens::value_named(&t.app.m.out.tokens_dir, "manual-555555").as_deref(), Some("sk-ant-oat01-hhhhhh555555"));
         // a name that isn't one, a token that isn't saved, a file that isn't a setup-token token: nothing tried
+        let n = t.started().len();
         t.token("odd", "fake-oat-x");
         t.apply(vec![Act::SwitchMachine(Some("--x".into())), Act::SwitchMachine(Some("gone".into()))]);
         assert_eq!(t.toast(), "No saved token “gone”");
         t.apply(vec![Act::SwitchMachine(Some("odd".into()))]);
         assert!(t.toast().contains("isn't a token"), "{}", t.toast());
-        assert_eq!(t.started().len(), 1);
+        assert_eq!(t.started().len(), n);
     }
 
     #[test]
@@ -6372,6 +6384,7 @@ mod act_tests {
         assert_eq!(t.toast(), "Replaced token “b” · the whole machine was on it: now on the new one");
         assert_eq!(tokens::machine_value(&t.app.m.out.settings_file).as_deref(), Some("sk-ant-oat01-NEWNEW654321"));
         assert_eq!(t.app.m.tokens.label(), "b");
+        assert_eq!(t.app.m.tokens.get("manual-SECRET"), None, "replaced on purpose: no copy of the old one");
         // not a name, no token, not a setup-token token, the /login account's name: nothing tried
         std::fs::write(t.app.m.out.tokens_dir.with_file_name("login-name"), "me\n").unwrap();
         t.app.m.reload_tokens(true);

@@ -275,8 +275,9 @@ pub fn store(dir: &Path, name: &str, value: &str) -> Result<(), String> {
 /// The whole machine onto token `value` (Some) or the /login account (None): `env.CLAUDE_CODE_OAUTH_TOKEN` set or
 /// removed in Claude's settings.json (an `env` left empty goes too), as claude-switch does it. The other settings and
 /// their order are kept, the old file is copied to `settings.json.bak` next to the tokens folder, and the new one
-/// replaces it whole (a symlinked settings.json: its target). Back to /login from a token no saved token has: that
-/// token is saved first as `manual-<last 6>`, so it can be picked again; Ok tells its name.
+/// replaces it whole (a symlinked settings.json: its target). The token the machine is on, when no saved token has
+/// it (set by hand in settings.json), is saved first as `manual-<last 6>` before another token or /login replaces it,
+/// so it can be picked again and is never lost; Ok tells its name.
 pub fn set_machine(dir: &Path, settings: &Path, value: Option<&str>) -> Result<Option<String>, String> {
     let file = std::fs::canonicalize(settings).unwrap_or_else(|_| settings.to_path_buf());
     let old = match std::fs::read_to_string(&file) {
@@ -290,7 +291,20 @@ pub fn set_machine(dir: &Path, settings: &Path, value: Option<&str>) -> Result<O
     };
     let obj = root.as_object_mut().expect("an object");
     let current = obj.get("env").and_then(|e| e.get(KEY)).and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(String::from);
+    if value.is_none() && current.is_none() {
+        return Ok(None); // on /login already: nothing written
+    }
     let mut saved = None;
+    if let Some(cur) = current.as_deref().filter(|c| c.starts_with("sk-ant-") && Some(*c) != value && !is_saved(dir, c)) {
+        let base = format!("manual-{}", last6(cur));
+        let (mut name, mut i) = (base.clone(), 2);
+        while dir.join(format!("{name}.json")).exists() {
+            name = format!("{base}-{i}");
+            i += 1;
+        }
+        store(dir, &name, cur)?;
+        saved = Some(name);
+    }
     match value {
         Some(v) => {
             let env = obj.entry("env").or_insert_with(|| serde_json::Value::Object(Default::default()));
@@ -298,17 +312,6 @@ pub fn set_machine(dir: &Path, settings: &Path, value: Option<&str>) -> Result<O
             env.insert(KEY.into(), v.into());
         }
         None => {
-            let Some(cur) = current else { return Ok(None) };
-            if cur.starts_with("sk-ant-") && !is_saved(dir, &cur) {
-                let base = format!("manual-{}", last6(&cur));
-                let (mut name, mut i) = (base.clone(), 2);
-                while dir.join(format!("{name}.json")).exists() {
-                    name = format!("{base}-{i}");
-                    i += 1;
-                }
-                store(dir, &name, &cur)?;
-                saved = Some(name);
-            }
             if let Some(env) = obj.get_mut("env").and_then(|e| e.as_object_mut()) {
                 env.remove(KEY);
                 if env.is_empty() {
@@ -663,6 +666,16 @@ mod tests {
         // the same last 6 characters, another token: a name of its own
         std::fs::write(&settings, format!("{{\"env\":{{\"{KEY}\":\"sk-ant-oat01-bbbbbb111111\"}}}}")).unwrap();
         assert_eq!(set_machine(&tokens, &settings, None), Ok(Some("manual-111111-2".into())));
+        // onto another token from one set by hand: kept too, before it is replaced (12-19: it was lost)
+        std::fs::write(&settings, format!("{{\"env\":{{\"{KEY}\":\"sk-ant-oat01-cccccc333333\"}}}}")).unwrap();
+        assert_eq!(set_machine(&tokens, &settings, Some("sk-ant-oat01-aaaaaa111111")), Ok(Some("manual-333333".into())));
+        assert_eq!(value_named(&tokens, "manual-333333").as_deref(), Some("sk-ant-oat01-cccccc333333"));
+        assert_eq!(read(&tokens, &settings).machine, Machine::Token("manual-111111".into()));
+        // from a saved one, or onto the token it is on already: nothing more saved
+        let n = std::fs::read_dir(&tokens).unwrap().count();
+        assert_eq!(set_machine(&tokens, &settings, Some("sk-ant-oat01-cccccc333333")), Ok(None));
+        assert_eq!(set_machine(&tokens, &settings, Some("sk-ant-oat01-cccccc333333")), Ok(None));
+        assert_eq!(std::fs::read_dir(&tokens).unwrap().count(), n);
         let _ = std::fs::remove_dir_all(&d);
     }
 
