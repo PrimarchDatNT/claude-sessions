@@ -3633,14 +3633,19 @@ impl App {
                 let old = tokens::value_named(&self.m.out.tokens_dir, &name);
                 // the machine was on the token this one replaces: it moves along
                 let machine_on_old = old.as_ref().is_some_and(|o| *o != value && tokens::machine_value(&self.m.out.settings_file).as_ref() == Some(o));
-                // the machine first, while the name still holds the old token: replaced on purpose, it isn't kept as
-                // manual-<last 6>
-                let moved = machine_on_old.then(|| self.m.out.write_machine(Some(&value)));
+                // saved first: a store that fails leaves the machine where it was, not on a token kept nowhere
                 let msg = match self.m.out.store_token(&name, &value) {
                     Err(e) => format!("Couldn't add “{name}”: {e}"),
                     Ok(()) => {
+                        let moved = machine_on_old.then(|| self.m.out.write_machine(Some(&value)));
                         let moved = match moved {
-                            Some(Ok(_)) => " · the whole machine was on it: now on the new one",
+                            Some(Ok(copy)) => {
+                                // the old token is gone from its name by now, so it was kept as manual-<last 6>: replaced on purpose, no copy
+                                if let Some(n) = copy {
+                                    let _ = std::fs::remove_file(self.m.out.token_file(&n));
+                                }
+                                " · the whole machine was on it: now on the new one"
+                            }
                             Some(Err(_)) => " · the whole machine is still on the old one",
                             None => "",
                         };
@@ -6421,6 +6426,14 @@ mod act_tests {
         assert_eq!(tokens::machine_value(&t.app.m.out.settings_file).as_deref(), Some("sk-ant-oat01-NEWNEW654321"));
         assert_eq!(t.app.m.tokens.label(), "b");
         assert_eq!(t.app.m.tokens.get("manual-SECRET"), None, "replaced on purpose: no copy of the old one");
+        // a store that fails: the machine stays on the token it was on
+        t.machine(Some("sk-ant-oat01-NEWNEW654321"));
+        std::fs::create_dir(t.app.m.out.tokens_dir.join(format!(".b.json.{}.tmp", std::process::id()))).unwrap();
+        t.apply(vec![Act::AddToken("b".into(), "sk-ant-oat01-THIRDTHIRD99".into())]);
+        t.tick();
+        assert!(t.toast().starts_with("Couldn't add “b”: can't save token b"), "{}", t.toast());
+        assert_eq!(tokens::machine_value(&t.app.m.out.settings_file).as_deref(), Some("sk-ant-oat01-NEWNEW654321"), "settings.json not moved to a token kept nowhere");
+        assert_eq!(tokens::value_named(&t.app.m.out.tokens_dir, "b").as_deref(), Some("sk-ant-oat01-NEWNEW654321"));
         // not a name, no token, not a setup-token token, the /login account's name: nothing tried
         std::fs::write(t.app.m.out.tokens_dir.with_file_name("login-name"), "me\n").unwrap();
         t.app.m.reload_tokens(true);

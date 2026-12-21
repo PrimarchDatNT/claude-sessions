@@ -223,7 +223,9 @@ pub fn machine_value(settings: &Path) -> Option<String> {
 
 /// A saved token has this value.
 fn is_saved(dir: &Path, value: &str) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|rd| rd.flatten().any(|e| std::fs::read_to_string(e.path()).ok().and_then(|t| value_of(&t)).as_deref() == Some(value)))
+    // the files `read` lists: NAME.json with a valid name, nothing else
+    let named = |e: &std::fs::DirEntry| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).is_some_and(valid_name);
+    std::fs::read_dir(dir).is_ok_and(|rd| rd.flatten().filter(named).any(|e| std::fs::read_to_string(e.path()).ok().and_then(|t| value_of(&t)).as_deref() == Some(value)))
 }
 
 /// A folder (and its parents) only its owner can open: 700, as claude-switch makes its own.
@@ -272,6 +274,16 @@ pub fn store(dir: &Path, name: &str, value: &str) -> Result<(), String> {
     write_private(&dir.join(format!("{name}.json")), &text).map_err(|e| format!("can't save token {name}: {e}"))
 }
 
+/// `base`, or `base-2`, `base-3`… the first no file in `dir` has.
+fn free_name(dir: &Path, base: &str) -> String {
+    let (mut name, mut i) = (base.to_string(), 2);
+    while dir.join(format!("{name}.json")).exists() {
+        name = format!("{base}-{i}");
+        i += 1;
+    }
+    name
+}
+
 /// The whole machine onto token `value` (Some) or the /login account (None): `env.CLAUDE_CODE_OAUTH_TOKEN` set or
 /// removed in Claude's settings.json (an `env` left empty goes too), as claude-switch does it. The other settings and
 /// their order are kept, the old file is copied to `settings.json.bak` next to the tokens folder, and the new one
@@ -279,7 +291,12 @@ pub fn store(dir: &Path, name: &str, value: &str) -> Result<(), String> {
 /// it (set by hand in settings.json), is saved first as `manual-<last 6>` before another token or /login replaces it,
 /// so it can be picked again and is never lost; Ok tells its name.
 pub fn set_machine(dir: &Path, settings: &Path, value: Option<&str>) -> Result<Option<String>, String> {
-    let file = std::fs::canonicalize(settings).unwrap_or_else(|_| settings.to_path_buf());
+    let file = match std::fs::canonicalize(settings) {
+        Ok(f) => f,
+        // a link that leads nowhere: writing would replace the link itself
+        Err(_) if std::fs::symlink_metadata(settings).is_ok_and(|m| m.is_symlink()) => return Err(format!("{} is a link that leads nowhere: nothing changed", settings.display())),
+        Err(_) => settings.to_path_buf(),
+    };
     let old = match std::fs::read_to_string(&file) {
         Ok(t) => Some(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -296,12 +313,7 @@ pub fn set_machine(dir: &Path, settings: &Path, value: Option<&str>) -> Result<O
     }
     let mut saved = None;
     if let Some(cur) = current.as_deref().filter(|c| c.starts_with("sk-ant-") && Some(*c) != value && !is_saved(dir, c)) {
-        let base = format!("manual-{}", last6(cur));
-        let (mut name, mut i) = (base.clone(), 2);
-        while dir.join(format!("{name}.json")).exists() {
-            name = format!("{base}-{i}");
-            i += 1;
-        }
+        let name = free_name(dir, &format!("manual-{}", last6(cur)));
         store(dir, &name, cur)?;
         saved = Some(name);
     }
@@ -313,9 +325,9 @@ pub fn set_machine(dir: &Path, settings: &Path, value: Option<&str>) -> Result<O
         }
         None => {
             if let Some(env) = obj.get_mut("env").and_then(|e| e.as_object_mut()) {
-                env.remove(KEY);
+                env.shift_remove(KEY); // not remove: that moves the last key into the gap
                 if env.is_empty() {
-                    obj.remove("env");
+                    obj.shift_remove("env");
                 }
             }
         }
@@ -337,7 +349,9 @@ pub fn migrate(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(&old).ok()?;
     let t = text.lines().map(clean_token).rfind(|t| t.starts_with("sk-ant-"))?;
     let name = match value_named(dir, "main") {
-        Some(v) if v != t => format!("main-{}", last6(&t)),
+        Some(v) if v != t => free_name(dir, &format!("main-{}", last6(&t))),
+        // main.json there but unreadable as a token: not overwritten either
+        None if dir.join("main.json").exists() => free_name(dir, &format!("main-{}", last6(&t))),
         _ => "main".to_string(),
     };
     store(dir, &name, &t).ok()?;
@@ -676,6 +690,68 @@ mod tests {
         assert_eq!(set_machine(&tokens, &settings, Some("sk-ant-oat01-cccccc333333")), Ok(None));
         assert_eq!(set_machine(&tokens, &settings, Some("sk-ant-oat01-cccccc333333")), Ok(None));
         assert_eq!(std::fs::read_dir(&tokens).unwrap().count(), n);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn leaving_the_machine_keeps_the_order_of_the_other_keys() {
+        let d = dir("order");
+        let (tokens, settings) = (d.join("tokens"), d.join("settings.json"));
+        let on = format!("{{\"a\":1,\"env\":{{\"x\":1,\"{KEY}\":\"sk-ant-oat01-aaaaaa111111\",\"y\":2,\"z\":3}},\"b\":2,\"c\":3}}");
+        std::fs::write(&settings, &on).unwrap();
+        store(&tokens, "t", "sk-ant-oat01-aaaaaa111111").unwrap();
+        set_machine(&tokens, &settings, None).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let keys = |v: &serde_json::Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&v["env"]), ["x", "y", "z"]);
+        assert_eq!(keys(&v), ["a", "env", "b", "c"]);
+        std::fs::write(&settings, format!("{{\"a\":1,\"env\":{{\"{KEY}\":\"sk-ant-oat01-aaaaaa111111\"}},\"b\":2,\"c\":3}}")).unwrap();
+        set_machine(&tokens, &settings, None).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(keys(&v), ["a", "b", "c"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_old_token_env_never_replaces_a_saved_file() {
+        let d = dir("migrate-free");
+        let tokens = d.join("tokens");
+        let env = |t: &str| std::fs::write(d.join("token.env"), format!("{KEY}={t}\n")).unwrap();
+        store(&tokens, "main", "sk-ant-oat01-aaaaaa111111").unwrap();
+        store(&tokens, "main-222222", "sk-ant-oat01-keepme222222").unwrap();
+        env("sk-ant-oat01-bbbbbb222222");
+        assert_eq!(migrate(&tokens), Some("main-222222-2".into()));
+        assert_eq!(value_named(&tokens, "main-222222").as_deref(), Some("sk-ant-oat01-keepme222222"));
+        // a main.json that isn't a token is kept too
+        std::fs::write(tokens.join("main.json"), "not json").unwrap();
+        env("sk-ant-oat01-cccccc333333");
+        assert_eq!(migrate(&tokens), Some("main-333333".into()));
+        assert_eq!(std::fs::read_to_string(tokens.join("main.json")).unwrap(), "not json");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_the_files_read_lists_count_as_saved() {
+        let d = dir("is-saved");
+        let (tokens, settings) = (d.join("tokens"), d.join("settings.json"));
+        let body = format!("{{\"env\":{{\"{KEY}\":\"sk-ant-oat01-aaaaaa111111\"}}}}");
+        std::fs::write(tokens.join("my token.json"), &body).unwrap();
+        std::fs::write(tokens.join("b.json.bak"), &body).unwrap();
+        assert!(!is_saved(&tokens, "sk-ant-oat01-aaaaaa111111"));
+        std::fs::write(&settings, &body).unwrap();
+        assert_eq!(set_machine(&tokens, &settings, None), Ok(Some("manual-111111".into())));
+        assert!(read(&tokens, &settings).get("manual-111111").is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_settings_link_is_not_replaced() {
+        let d = dir("dangling");
+        let (tokens, settings) = (d.join("tokens"), d.join("settings.json"));
+        std::os::unix::fs::symlink(d.join("gone/settings.json"), &settings).unwrap();
+        assert!(set_machine(&tokens, &settings, Some("sk-ant-oat01-aaaaaa111111")).is_err());
+        assert!(std::fs::symlink_metadata(&settings).unwrap().is_symlink(), "the link is still there");
         let _ = std::fs::remove_dir_all(&d);
     }
 

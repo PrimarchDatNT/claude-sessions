@@ -4,8 +4,10 @@
 # build + tests + install.sh over ssh, and the HP's bundle + copied binaries.
 #   mac      ./scripts/install-macos.sh in this clone
 #   desktop  over ssh ($CS_DESKTOP, default desktop-lan; ~/Desktop/claude-sessions there): git pull --ff-only, cargo build
-#            and cargo test under systemd-run caps (3G, low CPU, -j2; that box thrashes on a full-parallel build), then
-#            ./scripts/install.sh. A failing build or test: nothing installed there.
+#            and cargo test under systemd-run caps (3G, low CPU, -j2; that box thrashes on a full-parallel build) in
+#            target/deploy (target/release is what the installed links and Claude Code's hook run: it changes only at
+#            the install), then the binaries are copied to target/release and ./scripts/install.sh --no-build runs.
+#            A failing build or test: nothing installed there, target/release untouched.
 #   hp       ($CS_HP, default hp): it can't pull (no GitHub credentials) nor build in a reasonable time, so its source
 #            comes from here as a git bundle and its binaries from the desktop's build of the same commit (built first,
 #            installed on the desktop only when desktop is named too), copied through this Mac and checked by sha256,
@@ -95,24 +97,29 @@ capped() {
   fi
 }
 t0=$(date +%s)
-if ! capped cargo build --release -j2 >"$log/build.log" 2>&1; then
+tdir=$PWD/target/deploy # built and tested apart: target/release (what runs) changes only when installing
+if ! capped cargo build --release -j2 --target-dir "$tdir" >"$log/build.log" 2>&1; then
   tail -n 20 "$log/build.log"; echo "build failed (~/.cache/cs-deploy/build.log): nothing installed"; exit 6
 fi
-if ! capped cargo test --release -j2 >"$log/test.log" 2>&1; then
+if ! capped cargo test --release -j2 --target-dir "$tdir" >"$log/test.log" 2>&1; then
   grep -E "^test result|FAILED|panicked" "$log/test.log" | head -n 20
   echo "tests failed (~/.cache/cs-deploy/test.log): nothing installed"; exit 7
 fi
 passed=$(grep -E "^test result" "$log/test.log" | awk "{s += \$4} END {print s + 0}")
 echo "built + $passed tests passed in $(( $(date +%s) - t0 ))s"
 if [ "$install" = yes ]; then
-  ./scripts/install.sh >"$log/install.log" 2>&1 || { tail -n 10 "$log/install.log"; echo "install.sh failed"; exit 8; }
+  mkdir -p target/release
+  for b in claude-sessions cs; do  # a new file moved over the old one: a running app keeps its own
+    cp "$tdir/release/$b" "target/release/$b.new" && mv -f "target/release/$b.new" "target/release/$b" || { echo "copying $b into target/release failed"; exit 8; }
+  done
+  ./scripts/install.sh --no-build >"$log/install.log" 2>&1 || { tail -n 10 "$log/install.log"; echo "install.sh failed"; exit 8; }
   tail -n 1 "$log/install.log"
   for pid in $(pgrep -x claude-sessions); do  # the app (one word: no ptyd, no hook) on the binary install.sh replaced
     [ "$(ps -o args= -p "$pid" | wc -w)" = 1 ] || continue
     case $(readlink "/proc/$pid/exe") in *"(deleted)") echo "RESTART: the app running since $(ps -o lstart= -p "$pid") has the old build" ;; esac
   done
 fi
-sha256sum target/release/claude-sessions target/release/cs | sed "s/^/SHA256 /"
+(cd "$tdir/release" && sha256sum claude-sessions cs) | sed "s/^/SHA256 /"
 '
 desktop_ok=0
 if [ $desktop = 1 ] || [ $hp = 1 ]; then
@@ -149,7 +156,7 @@ if [ $hp = 1 ]; then
   else
     # each command on bash's stdin: the hp's login shell may be fish
     hp_sh() { $SSH "$HP" bash -s -- "$@"; }
-    sha_of() { grep "^SHA256 [0-9a-f]* *target/release/$1\$" "$T/desktop.log" | awk '{print $2}'; }
+    sha_of() { grep "^SHA256 [0-9a-f]* *$1\$" "$T/desktop.log" | awk '{print $2}'; }
     hp_step() {
       hp_head=$(hp_sh "$DIR" <<<'git -C "$HOME/$1" rev-parse HEAD') || return 3
       if [ "$hp_head" != "$SHA" ]; then
@@ -167,7 +174,7 @@ if [ $hp = 1 ]; then
         echo "source: $(echo "$hp_head" | cut -c1-7) → $(echo "$SHA" | cut -c1-7)"
       fi
       for b in claude-sessions cs; do
-        scp -q -o BatchMode=yes "$DESKTOP:$DIR/target/release/$b" "$T/$b" || return 6
+        scp -q -o BatchMode=yes "$DESKTOP:$DIR/target/deploy/release/$b" "$T/$b" || return 6
         [ "$(shasum -a 256 "$T/$b" | awk '{print $1}')" = "$(sha_of $b)" ] || { echo "$b changed on its way from the desktop"; return 6; }
         scp -q -o BatchMode=yes "$T/$b" "$HP:$DIR/target/release/$b.new" || return 6
       done
