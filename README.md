@@ -181,7 +181,8 @@ Font for the terminal, alacritty_terminal (the emulator Zed's terminal uses) for
   scrollback here: its conversation scrolls inside Claude. There the left button goes to Claude (press, drag,
   release; past the top or bottom reported as the first or last row), which selects, keeps scrolling the
   conversation while the drag stays at the top or bottom, and copies on release by itself (its "Copy on select"
-  setting). Shift+drag still selects here; Ctrl+click still opens links.
+  setting). Shift+drag still selects here; Ctrl+click still opens links. The right-click menu's Copy copies the
+  selection here, else what Claude copied of its own (OSC 52), until the next click or key on the terminal.
   A plain click (no drag, no Shift) also goes to a program that asked for mouse reports, so Claude's "Jump to bottom"
   pill and its other clickable parts work. Check against the real Claude Code (resumes a session, sends nothing):
   `CSA_CLICK_SESSION=<id> CSA_CLICK_CWD=<its dir> cargo test --release claude_click -- --ignored --nocapture`.

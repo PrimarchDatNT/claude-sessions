@@ -90,6 +90,9 @@ pub struct Terminal {
     drag_scrolled: f64,
     /// a left-button drag handed to the program (`drags_to_program`): the last cell reported (1-based col, row)
     app_drag: Option<(usize, usize)>,
+    /// what the program last put on the clipboard itself (OSC 52), until the next press or key: Claude's
+    /// full-screen view selects and copies on its own, so with nothing selected here the menu's Copy copies this
+    program_copy: Option<String>,
     notice: Option<(String, f64)>,
     /// cells of the link under the pointer while ⌘ (Ctrl elsewhere) is held: drawn underlined
     hover_link: Vec<Point>,
@@ -1016,6 +1019,7 @@ impl Terminal {
             scroll_acc: 0.0,
             drag_scrolled: 0.0,
             app_drag: None,
+            program_copy: None,
             notice: None,
             hover_link: Vec::new(),
             focus_next: true,
@@ -1093,7 +1097,10 @@ impl Terminal {
                 TermEvent::ResetTitle => self.title.clear(),
                 TermEvent::Bell => self.bell = true,
                 TermEvent::ChildExit(_) | TermEvent::Exit => self.exited = true,
-                TermEvent::ClipboardStore(_, s) => ctx.copy_text(s),
+                TermEvent::ClipboardStore(_, s) => {
+                    ctx.copy_text(s.clone());
+                    self.program_copy = Some(s);
+                }
                 TermEvent::ColorRequest(i, f) => {
                     let c = match i {
                         256 => pal.fg,
@@ -1235,6 +1242,10 @@ impl Terminal {
         let now = ui.input(|i| i.time);
         let mode = *self.term.lock().mode();
         let mods = ui.input(|i| i.modifiers);
+        // a press here ends the program's selection too (Claude clears its highlight on a click)
+        if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+            self.program_copy = None;
+        }
         if self.app_drag.is_some() || (drags_to_program(mode) && !mods.shift && !mods.command) {
             self.forward_left_button(ui, &resp, rect, mode, mods.alt);
         } else if resp.triple_clicked() || resp.double_clicked() {
@@ -1307,9 +1318,15 @@ impl Terminal {
             }
         }
         resp.context_menu(|ui| {
-            let has_sel = self.term.lock().selection_to_string().is_some_and(|s| !s.is_empty());
-            if ui.add_enabled(has_sel, egui::Button::new("Copy")).clicked() {
-                self.copy_selection(&ctx, now);
+            // the selection here, else what the program copied of its own (Claude's full-screen view)
+            let local = self.term.lock().selection_to_string().is_some_and(|s| !s.is_empty());
+            if ui.add_enabled(local || self.program_copy.is_some(), egui::Button::new("Copy")).clicked() {
+                if local {
+                    self.copy_selection(&ctx, now);
+                } else if let Some(t) = self.program_copy.clone() {
+                    self.notice = Some((format!("Copied {} characters", t.chars().count()), now));
+                    ctx.copy_text(t);
+                }
                 ui.close();
             }
             if ui.button("Paste").clicked() {
@@ -1445,6 +1462,7 @@ impl Terminal {
             }
         }
         if !out.is_empty() {
+            self.program_copy = None;
             let mut t = self.term.lock();
             if t.grid().display_offset() != 0 {
                 t.scroll_display(Scroll::Bottom);
@@ -2625,6 +2643,69 @@ mod paint_tests {
         assert!(term.term.lock().selection.is_some(), "Shift+drag selects here");
         assert_eq!(read(), want, "and sends nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Claude's full-screen view selects and copies by itself (OSC 52), so nothing is selected here: the right-click
+    /// menu's Copy copies what it copied, until a press on the terminal ends that selection.
+    #[test]
+    fn the_menu_copies_what_the_program_copied() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, None);
+        let mut term = Terminal::spawn(&ctx, "/bin/sh", &["-c".into(), "sleep 10".into()], "/", HashMap::new()).unwrap();
+        let (font, bold) = (crate::theme::mono(13.5), crate::theme::mono_bold(13.5));
+        let pal = Palette::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0));
+        let mut time = 0.0;
+        // the frame's clipboard writes, and where it drew the menu's Copy
+        let mut frame = |term: &mut Terminal, events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                    term.ui(ui, &font, &bold, &pal, false);
+                });
+            });
+            out.textures_delta.clear();
+            let copied: Vec<String> = out.platform_output.commands.iter().filter_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            }).collect();
+            let copy = out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Copy" => Some(t.pos + t.galley.size() / 2.0),
+                _ => None,
+            });
+            (copied, copy)
+        };
+        fn press(pos: Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+            egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
+        }
+        let left = egui::PointerButton::Primary;
+        let at = pos2(200.0, 100.0);
+        /// right click at `at`, then a click on the menu's Copy: what that click copied
+        fn copy_from_menu(term: &mut Terminal, at: Pos2, frame: &mut impl FnMut(&mut Terminal, Vec<egui::Event>) -> (Vec<String>, Option<Pos2>)) -> Vec<String> {
+            let (left, right) = (egui::PointerButton::Primary, egui::PointerButton::Secondary);
+            frame(term, vec![egui::Event::PointerMoved(at), press(at, right, true)]);
+            frame(term, vec![press(at, right, false)]);
+            let (_, item) = frame(term, vec![]);
+            let item = item.expect("the menu is open");
+            frame(term, vec![egui::Event::PointerMoved(item), press(item, left, true)]);
+            let (copied, _) = frame(term, vec![press(item, left, false)]);
+            frame(term, vec![egui::Event::PointerMoved(at)]);
+            copied
+        }
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *term.term.lock(), b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006hClaude's conversation\r\n");
+        frame(&mut term, vec![]);
+        assert_eq!(copy_from_menu(&mut term, at, &mut frame), Vec::<String>::new(), "nothing copied yet: Copy is greyed out");
+        // the program copies its selection: on the clipboard at once, and the menu's Copy has it
+        parser.advance(&mut *term.term.lock(), b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07");
+        let (copied, _) = frame(&mut term, vec![]);
+        assert_eq!(copied, ["hello world"]);
+        assert_eq!(copy_from_menu(&mut term, at, &mut frame), ["hello world"]);
+        // a click on the terminal ends that selection
+        frame(&mut term, vec![press(at, left, true)]);
+        frame(&mut term, vec![press(at, left, false)]);
+        assert_eq!(copy_from_menu(&mut term, at, &mut frame), Vec::<String>::new(), "after a click, nothing to copy");
     }
 
     #[test]
