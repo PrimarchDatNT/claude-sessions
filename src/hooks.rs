@@ -1,5 +1,5 @@
 //! Claude Code hooks → tab state. `claude-sessions hook` is registered for UserPromptSubmit, Stop,
-//! Notification, SessionStart and SessionEnd. It only acts inside a tab of this app (env
+//! StopFailure, Notification, SessionStart and SessionEnd. It only acts inside a tab of this app (env
 //! CLAUDE_SESSIONS_TAB, set when the app spawns the terminal), appends one JSON line to
 //! $XDG_RUNTIME_DIR/claude-sessions/events.jsonl and exits 0 without output, so it can never
 //! block or alter Claude. The app tails that file.
@@ -7,10 +7,10 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const ENV_TAB: &str = cs::ENV_TAB;
-const EVENTS: [&str; 5] = ["UserPromptSubmit", "Stop", "Notification", "SessionStart", "SessionEnd"];
+const EVENTS: [&str; 6] = ["UserPromptSubmit", "Stop", "StopFailure", "Notification", "SessionStart", "SessionEnd"];
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct HookEvent {
@@ -18,6 +18,7 @@ pub struct HookEvent {
     pub event: String,
     #[serde(default)]
     pub session: String,
+    /// Notification: its text; StopFailure: the API error, as Claude shows it
     #[serde(default)]
     pub msg: String,
     #[serde(default)]
@@ -95,23 +96,34 @@ pub fn run_hook() {
     let mut input = String::new();
     let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
     let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
-    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let ev = HookEvent {
-        tab,
-        event: s("hook_event_name"),
-        session: s("session_id"),
-        msg: s("message"),
-        ts: now.as_secs(),
-        ms: now.as_millis() as u64,
-        bg: bg_tasks(&v),
-        crons: v.get("session_crons").and_then(|c| c.as_array()).map_or(0, |c| c.len()),
-    };
+    let Some(ev) = event(tab, now.as_millis() as u64, &v) else { return };
     let path = events_path();
     let _ = fs::create_dir_all(path.parent().unwrap());
     if let (Ok(mut f), Ok(line)) = (OpenOptions::new().create(true).append(true).open(&path), serde_json::to_string(&ev)) {
         let _ = writeln!(f, "{line}");
     }
+}
+
+/// The event of a hook's input, at `ms`. None: not about the tab's own turn. A subagent that hits an API error runs
+/// StopFailure too (with its `agent_id`), and the turn that started it goes on.
+pub fn event(tab: u64, ms: u64, v: &serde_json::Value) -> Option<HookEvent> {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let event = s("hook_event_name");
+    let failed = event == "StopFailure";
+    if failed && v.get("agent_id").is_some() {
+        return None;
+    }
+    Some(HookEvent {
+        tab,
+        event,
+        session: s("session_id"),
+        msg: if failed { s("last_assistant_message").chars().take(200).collect() } else { s("message") },
+        ts: ms / 1000,
+        ms,
+        bg: bg_tasks(v),
+        crons: v.get("session_crons").and_then(|c| c.as_array()).map_or(0, |c| c.len()),
+    })
 }
 
 /// Whether the claude running this hook was started by another claude: a `claude -p` that Claude runs
@@ -241,8 +253,12 @@ impl Tail {
 /// `claude-sessions install-hooks`: adds our command to ~/.claude/settings.json for each event
 /// (keeps every existing hook; backup next to it). Prints what changed.
 pub fn install() -> Result<String, String> {
-    let command = format!("{} hook", dirs_home().join(".local/bin/claude-sessions").display());
-    let path = dirs_home().join(".claude/settings.json");
+    install_in(&dirs_home())
+}
+
+fn install_in(home: &Path) -> Result<String, String> {
+    let command = format!("{} hook", home.join(".local/bin/claude-sessions").display());
+    let path = home.join(".claude/settings.json");
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let hooks = v.as_object_mut().ok_or("settings.json is not an object")?.entry("hooks").or_insert_with(|| serde_json::json!({}));
@@ -267,9 +283,8 @@ pub fn install() -> Result<String, String> {
         fs::copy(&path, &backup).map_err(|e| e.to_string())?;
     }
     let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())? + "\n";
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, out).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    // readable by its owner only, as after an account switch (tokens::set_machine): it can hold tokens
+    crate::tokens::write_private(&path, &out).map_err(|e| e.to_string())?;
     Ok(format!("added `{command}` for {} (backup: {})", added.join(", "), backup.display()))
 }
 
@@ -307,6 +322,37 @@ mod bg_tests {
         let bg = bg_tasks(&v);
         assert_eq!(bg.iter().map(BgTask::is_artifact_watch).collect::<Vec<_>>(), [true, true, false, false]);
         assert_eq!(work(&bg).iter().map(|t| t.what.as_str()).collect::<Vec<_>>(), ["errors in deploy.log", "echo live updates for artifact x"]);
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+
+    /// Settings from a version with fewer events get the missing one and the rest stays, also in a read-only file. It is
+    /// readable by its owner only after that.
+    #[test]
+    fn a_new_event_is_added_to_the_hooks_already_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("csa-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let path = home.join(".claude/settings.json");
+        let read = || serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap();
+        fs::write(&path, r#"{"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other"}]}]}}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        install_in(&home).unwrap();
+        let all = read();
+        assert_eq!((all["model"].as_str(), all["hooks"]["Stop"].as_array().unwrap().len()), (Some("opus"), 2), "{all}");
+        let mut before = all.clone();
+        before["hooks"].as_object_mut().unwrap().remove("StopFailure").expect("not registered");
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, before.to_string()).unwrap();
+        assert!(install_in(&home).unwrap().contains(" for StopFailure ("));
+        assert_eq!(read(), all);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(install_in(&home).unwrap().starts_with("hooks already present"));
+        let _ = fs::remove_dir_all(&home);
     }
 }
 

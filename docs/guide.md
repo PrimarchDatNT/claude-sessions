@@ -22,7 +22,8 @@ Background work after a turn, from the Stop hook's `background_tasks`:
   run nothing here and only wait for comments on the page.
 
 Claude Code's own status (~/.claude/sessions/<pid>.json, read every 3 s) tells what no hook does: a turn no prompt started
-(a task finished, a wakeup fired) shows as Running, and one that ends with Esc or an API error goes from Running to Waiting. Hover a tab for its background list; the selected tab's details show it too.
+(a task finished, a wakeup fired) shows as Running, and one you stop with Esc goes from Running to Waiting. Hover a tab for
+its background list; the selected tab's details show it too.
 
 The app asks before stopping Claude mid-turn or background work: closing the window for good (Quit, ⌘Q, the Dock's Quit,
 logout on macOS) while a tab is Running or has background work left, or closing such a tab. The dialog lists what would
@@ -182,13 +183,14 @@ Ctrl+PgUp/PgDn prev/next · Ctrl+Shift+B tree · Shift+PgUp/PgDn scrollback · C
 ## Notifications and the hook
 
 `claude-sessions install-hooks` (the install scripts run it) registers `claude-sessions hook` in ~/.claude/settings.json for
-UserPromptSubmit, Stop, Notification, SessionStart and SessionEnd, and keeps the hooks already there. The hook only acts in
-this app's tabs (env CLAUDE_SESSIONS_TAB), writes a line to $XDG_RUNTIME_DIR/claude-sessions/events.jsonl and prints nothing.
+UserPromptSubmit, Stop, StopFailure, Notification, SessionStart and SessionEnd, and keeps the hooks already there. The hook
+only acts in this app's tabs (env CLAUDE_SESSIONS_TAB), writes a line to $XDG_RUNTIME_DIR/claude-sessions/events.jsonl and
+prints nothing.
 
-One notification per turn when a tab you can't see finishes or needs permission; the tab's stub blinks. Clicking it brings you
-to that tab. The taskbar entry asks for attention and shows how many tabs wait for you (the Unity launcher count, which KDE's
-task manager and Dash to Dock read). On Linux they go through `notify-send`, which waits for the click for an hour: a click on
-an older one does nothing.
+One notification per turn when a tab you can't see finishes or needs permission, and one with the error when an API error ends
+the turn (a rate limit, an overload); the tab's stub blinks. Clicking it brings you to that tab. The taskbar
+entry asks for attention and shows how many tabs wait for you (the Unity launcher count, which KDE's task manager and Dash to
+Dock read). On Linux they go through `notify-send`, which waits for the click for an hour: a click on an older one does nothing.
 
 ## macOS
 

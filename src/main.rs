@@ -1,7 +1,7 @@
 //! Claude Sessions: Claude Code sessions as vertical tabs, each one a terminal (alacritty_terminal + egui).
 //!
 //!   claude-sessions                 the app (restores the tabs that were open; a second start shows the first)
-//!   claude-sessions hook            Claude Code hook (UserPromptSubmit/Stop/Notification/SessionStart/SessionEnd)
+//!   claude-sessions hook            Claude Code hook (UserPromptSubmit/Stop/StopFailure/Notification/SessionStart/SessionEnd)
 //!   claude-sessions install-hooks   registers that hook in ~/.claude/settings.json (idempotent, keeps others)
 //! Screenshots: CSA_SCREENSHOT=out.png [CSA_SIZE=1440x900] claude-sessions (demo tabs, closes itself).
 //!   CSA_NEW="~/Pro" [CSA_NEW_SEL=1]: with the New session dialog open, that typed in its field (and that row picked).

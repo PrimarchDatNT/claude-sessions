@@ -59,6 +59,8 @@ struct Tab {
     state: State,
     attention: bool,
     notified: bool,
+    /// its last turn died on an API error, and nothing has come from a later one
+    failed: bool,
     demo_title: Option<String>,
     /// Claude has started its session here (SessionStart hook). Until then the app watches for claude
     /// exiting because the folder isn't trusted, to close the tab.
@@ -123,6 +125,10 @@ impl Tab {
     fn jobs(&self) -> usize {
         self.bg.iter().filter(|t| !t.wakes_claude()).count()
     }
+    /// counted on the app's icon. Not while Claude works: it went on by itself after an API error (a queued prompt)
+    fn waits(&self) -> bool {
+        self.attention && self.state != State::Running
+    }
     /// what closing this tab would stop, for the confirmations; None when nothing
     fn at_stake(&self) -> Option<String> {
         let work = self.bg.iter().map(|t| t.what.clone()).collect::<Vec<_>>().join(", ");
@@ -165,6 +171,7 @@ struct Kept {
     session: Option<String>,
     state: State,
     attention: bool,
+    failed: bool,
     started: bool,
     claude_seen: bool,
     bg: Vec<crate::hooks::BgTask>,
@@ -718,6 +725,13 @@ impl Outside {
                 let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
                 list.push(format!("{} {}", cmd.get_program().to_string_lossy(), args.join(" ")));
             }
+        }
+    }
+
+    fn notify(&mut self, tab: u64, title: &str, body: &str) {
+        match &mut self.started {
+            None => crate::notify::send(tab, title, body),
+            Some(list) => list.push(format!("notify: {body}")),
         }
     }
 
@@ -3420,7 +3434,7 @@ impl App {
         match self.spawn_tab(ctx, id, &cwd, &cmd) {
             Ok((term, sid)) => {
                 let opened = term::clock();
-                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, changed_ms: 0, started_key: self.m.tokens.key_of(&shown), account: shown, started_with: Some(label), reopening: None });
+                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, failed: false, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, changed_ms: 0, started_key: self.m.tokens.key_of(&shown), account: shown, started_with: Some(label), reopening: None });
                 if select || self.v.sel.is_none() {
                     self.v.sel = Some(self.m.tabs.len() - 1);
                 }
@@ -3505,7 +3519,7 @@ impl App {
                     self.v.sub_open.remove(&old);
                     self.v.sub_more.remove(&old);
                     let started_key = self.m.tokens.key_of(&shown);
-                    let mut tab = Tab { id, sid, cwd, session, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened: term::clock(), loaded: false, bg: vec![], crons: 0, changed_ms: 0, account: shown, started_with: Some(label), started_key, reopening: None };
+                    let mut tab = Tab { id, sid, cwd, session, term, state: State::Idle, attention: false, notified: false, demo_title: None, failed: false, started: false, claude_seen: false, opened: term::clock(), loaded: false, bg: vec![], crons: 0, changed_ms: 0, account: shown, started_with: Some(label), started_key, reopening: None };
                     tab.term.focus_next = self.v.sel == Some(i);
                     self.m.tabs[i] = tab;
                     self.save_tabs();
@@ -3721,6 +3735,7 @@ impl App {
             state,
             attention,
             notified: attention,
+            failed: kept.failed,
             demo_title: None,
             // it ran before this app: no need to watch it start
             started: true,
@@ -3751,6 +3766,7 @@ impl App {
                 session: t.session.clone(),
                 state: t.state,
                 attention: t.attention,
+                failed: t.failed,
                 started: t.started,
                 claude_seen: t.claude_seen,
                 bg: t.bg.clone(),
@@ -3817,6 +3833,12 @@ impl App {
                     t.session = Some(ev.session.clone());
                     self.m.last_scan = -100.0;
                 }
+                // after a turn that died, all but Claude's reminder a minute later is another turn's, with a
+                // notification of its own (a queued prompt or a finished subagent starts one with no new prompt)
+                if t.failed && !ev.msg.contains("waiting for your input") {
+                    t.failed = false;
+                    t.notified = false;
+                }
                 match ev.event.as_str() {
                     "UserPromptSubmit" => {
                         t.state = State::Running;
@@ -3842,6 +3864,19 @@ impl App {
                                     n => format!("Claude stopped · {n} background jobs still running"),
                                 });
                             }
+                        }
+                    }
+                    // the turn died on an API error (no Stop then). changed_ms stays: Claude goes on at once with a
+                    // prompt queued meanwhile (its UserPromptSubmit came when it was typed) and may have set its
+                    // busy status before this hook ran, so the next scan has the last word
+                    "StopFailure" => {
+                        t.state = State::Waiting;
+                        t.failed = true;
+                        if !visible {
+                            t.attention = true;
+                            // also when this turn had its one notification (a permission prompt): this is other news
+                            t.notified = false;
+                            alert = Some(if ev.msg.is_empty() { "Claude stopped on an API error".into() } else { format!("Claude stopped · {}", ev.msg) });
                         }
                     }
                     // Claude's "waiting for your input" a minute after a Stop means nothing while its agents work
@@ -3870,7 +3905,7 @@ impl App {
                 if !visible && !self.m.tabs[i].notified && !self.m.demo {
                     self.m.tabs[i].notified = true;
                     let title = self.m.tab_title(&self.m.tabs[i]);
-                    crate::notify::send(self.m.tabs[i].id, &title, &body);
+                    self.m.out.notify(self.m.tabs[i].id, &title, &body);
                     if !focused {
                         // the Dock icon bounces once (macOS); the taskbar entry asks for attention (Linux)
                         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
@@ -4099,7 +4134,7 @@ impl App {
                 };
                 // CSA_REOPENING=1: the first tab waiting for its claude to end, on the login account
                 let reopening = (k == 0 && std::env::var_os("CSA_REOPENING").is_some()).then(|| Reopening { account: Account::Login, since: term::clock(), told: false });
-                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, changed_ms: 0, account, started_with, started_key, reopening });
+                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, failed: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, changed_ms: 0, account, started_with, started_key, reopening });
             }
         }
         // screenshots of another tab's details: CSA_SEL=N (from 0)
@@ -5092,7 +5127,7 @@ impl App {
             self.v.sel = if self.m.tabs.is_empty() { None } else { Some(self.v.sel.unwrap_or(0).min(self.m.tabs.len() - 1)) };
             self.save_tabs();
         }
-        let badge = if self.m.demo { 0 } else { self.m.tabs.iter().filter(|t| t.attention).count() };
+        let badge = if self.m.demo { 0 } else { self.m.tabs.iter().filter(|t| t.waits()).count() };
         if badge != self.m.badge {
             self.m.badge = badge;
             crate::notify::set_badge(badge);
@@ -5700,6 +5735,19 @@ mod act_tests {
             self.ctx.end_pass().textures_delta.clear(); // as in apply: a first pass's font textures, unapplied
         }
 
+        /// Claude's hook with this input, run in tab `i` at `ms`, as the app reads it.
+        fn hook(&mut self, i: usize, ms: u64, input: serde_json::Value) {
+            let events = self.root.join("events.jsonl");
+            std::fs::write(&events, "").unwrap();
+            self.app.m.tail = crate::hooks::Tail::open(events.clone(), None, false);
+            if let Some(ev) = crate::hooks::event(self.app.m.tabs[i].id, ms, &input) {
+                std::fs::write(&events, serde_json::to_string(&ev).unwrap() + "\n").unwrap();
+            }
+            self.ctx.begin_pass(egui::RawInput::default());
+            self.app.hook_events(&self.ctx);
+            self.ctx.end_pass().textures_delta.clear();
+        }
+
         fn work(&self) -> String {
             self.root.join("work").to_string_lossy().into()
         }
@@ -5751,14 +5799,7 @@ mod act_tests {
         let mut t = t("esc");
         let i = t.tab(Some("s-alpha"));
         t.app.m.tabs[i].started = true;
-        let events = t.root.join("events.jsonl");
-        std::fs::write(&events, "").unwrap();
-        t.app.m.tail = crate::hooks::Tail::open(events.clone(), None, false);
-        let id = t.app.m.tabs[i].id;
-        std::fs::write(&events, format!("{{\"tab\":{id},\"event\":\"UserPromptSubmit\",\"session\":\"s-alpha\",\"ms\":1000}}\n")).unwrap();
-        t.ctx.begin_pass(egui::RawInput::default());
-        t.app.hook_events(&t.ctx);
-        t.ctx.end_pass().textures_delta.clear();
+        t.hook(i, 1000, serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": "s-alpha"}));
         assert!(t.app.m.tabs[i].state == State::Running);
         // Claude's own status, as the scan every 3 s reads it: (busy, when it was set)
         let mut status = |busy: bool, at: u64| {
@@ -5774,6 +5815,49 @@ mod act_tests {
         // a background task wakes it, and that turn too ends without a Stop
         assert!(status(true, 3000) == State::Running);
         assert!(status(false, 4000) == State::Waiting);
+    }
+
+    /// A turn that dies on an API error runs StopFailure, not Stop.
+    #[test]
+    fn an_api_error_notifies() {
+        use serde_json::json;
+        let mut t = t("api-error");
+        let i = t.tab(Some("s-alpha"));
+        t.app.m.tabs[i].started = true;
+        let prompt = || json!({"hook_event_name": "UserPromptSubmit", "session_id": "s-alpha"});
+        let error = || json!({"hook_event_name": "StopFailure", "session_id": "s-alpha", "error": "rate_limit", "last_assistant_message": "API Error: 429"});
+        let state = |t: &T| (t.app.m.tabs[i].state == State::Waiting, t.app.m.tabs[i].attention);
+        let notified = |t: &T| t.started().iter().filter(|s| s.starts_with("notify")).cloned().collect::<Vec<_>>();
+        // the tab on screen: you see the error
+        t.hook(i, 1000, prompt());
+        t.hook(i, 2000, error());
+        assert_eq!((state(&t), notified(&t)), ((true, false), vec![]));
+        // behind another tab, a subagent's error: the turn goes on
+        t.tab(None);
+        t.hook(i, 3000, prompt());
+        let mut agent = error();
+        agent["agent_id"] = "a40d0b0a".into();
+        t.hook(i, 4000, agent);
+        assert_eq!((state(&t), notified(&t)), ((false, false), vec![]));
+        // its own error, after the permission prompt that was the turn's one notification
+        t.hook(i, 5000, json!({"hook_event_name": "Notification", "session_id": "s-alpha", "message": "Claude needs your permission"}));
+        t.hook(i, 6000, error());
+        assert_eq!(state(&t), (true, true));
+        assert_eq!(notified(&t), ["notify: Claude needs your permission", "notify: Claude stopped · API Error: 429"]);
+        // Claude's own reminder a minute later: nothing new
+        t.hook(i, 66000, json!({"hook_event_name": "Notification", "session_id": "s-alpha", "message": "Claude is waiting for your input"}));
+        assert_eq!(notified(&t).len(), 2);
+        // a subagent of the dead turn finishes and wakes Claude, with no prompt: that turn's end is news again
+        t.hook(i, 70000, json!({"hook_event_name": "Stop", "session_id": "s-alpha"}));
+        assert_eq!(notified(&t)[2..], ["notify: Claude is done and waiting for you"]);
+        // a prompt queued before the error: Claude was busy with it (80010) before the error's hook ran (80020)
+        t.hook(i, 79000, prompt());
+        t.hook(i, 80020, error());
+        assert!(t.app.m.tabs[i].waits());
+        let sessions = t.app.m.sessions.clone();
+        let busy = HashMap::from([(sessions[0].path.clone(), (true, 80010))]);
+        t.app.apply_scan(Scan { sessions, running: HashMap::new(), busy, started: HashMap::new() });
+        assert!(t.app.m.tabs[i].state == State::Running && !t.app.m.tabs[i].waits());
     }
 
     #[test]

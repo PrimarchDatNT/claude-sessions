@@ -240,7 +240,7 @@ fn private_dir(d: &Path) -> std::io::Result<()> {
 }
 
 /// `path` written whole or not at all: a file of its own next to it, readable by its owner only (600), renamed over it.
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
