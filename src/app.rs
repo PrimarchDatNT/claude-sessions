@@ -72,8 +72,8 @@ struct Tab {
     bg: Vec<crate::hooks::BgTask>,
     /// wakeups the last Stop left scheduled
     crons: usize,
-    /// when Claude last stopped or asked for you (ms): a "busy" status from before is stale
-    stopped_ms: u64,
+    /// when Claude last took a prompt, stopped or asked for you (ms): a status of its own from before is stale
+    changed_ms: u64,
     /// the token its claude was started on (Machine: whatever the whole machine used then)
     account: Account,
     /// what that was called when it started ("login", a token's name…); None: not known (a tab from before)
@@ -169,7 +169,8 @@ struct Kept {
     claude_seen: bool,
     bg: Vec<crate::hooks::BgTask>,
     crons: usize,
-    stopped_ms: u64,
+    #[serde(alias = "stopped_ms")] // its name before 24-12-2026
+    changed_ms: u64,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -3356,13 +3357,15 @@ impl App {
         self.m.icons.learn_pin_dirs(self.m.sessions.iter().map(|s| (s.id.as_str(), s.cwd.as_deref().unwrap_or(""))));
         let open: Vec<&str> = self.m.tabs.iter().filter_map(|t| t.session.as_deref()).collect();
         self.m.elsewhere = running.into_iter().filter(|(path, _)| !open.iter().any(|id| path.contains(id))).collect();
-        // a turn no prompt started (a background task finished, a wakeup fired): Claude's own status says busy,
-        // set after it last stopped. Its Stop hook ends it as usual.
+        // what the hooks don't tell, from Claude's own status when it was set after the tab's last change: busy in a
+        // turn no prompt started (a background task finished, a wakeup fired), idle after one that ended without a
+        // Stop (Esc, an API error). A Stop hook still says the rest.
         if !self.m.demo {
-            for t in self.m.tabs.iter_mut().filter(|t| t.started && t.state != State::Running) {
+            for t in self.m.tabs.iter_mut().filter(|t| t.started) {
                 let Some(id) = t.session.as_deref() else { continue };
-                if busy.iter().any(|(path, &(b, at))| b && at > t.stopped_ms && path.contains(id)) {
-                    t.state = State::Running;
+                let Some(&(b, at)) = busy.iter().find(|(path, _)| path.contains(id)).map(|(_, status)| status) else { continue };
+                if at > t.changed_ms && b != (t.state == State::Running) {
+                    t.state = if b { State::Running } else { State::Waiting };
                 }
             }
         }
@@ -3417,7 +3420,7 @@ impl App {
         match self.spawn_tab(ctx, id, &cwd, &cmd) {
             Ok((term, sid)) => {
                 let opened = term::clock();
-                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, stopped_ms: 0, started_key: self.m.tokens.key_of(&shown), account: shown, started_with: Some(label), reopening: None });
+                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, changed_ms: 0, started_key: self.m.tokens.key_of(&shown), account: shown, started_with: Some(label), reopening: None });
                 if select || self.v.sel.is_none() {
                     self.v.sel = Some(self.m.tabs.len() - 1);
                 }
@@ -3502,7 +3505,7 @@ impl App {
                     self.v.sub_open.remove(&old);
                     self.v.sub_more.remove(&old);
                     let started_key = self.m.tokens.key_of(&shown);
-                    let mut tab = Tab { id, sid, cwd, session, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened: term::clock(), loaded: false, bg: vec![], crons: 0, stopped_ms: 0, account: shown, started_with: Some(label), started_key, reopening: None };
+                    let mut tab = Tab { id, sid, cwd, session, term, state: State::Idle, attention: false, notified: false, demo_title: None, started: false, claude_seen: false, opened: term::clock(), loaded: false, bg: vec![], crons: 0, changed_ms: 0, account: shown, started_with: Some(label), started_key, reopening: None };
                     tab.term.focus_next = self.v.sel == Some(i);
                     self.m.tabs[i] = tab;
                     self.save_tabs();
@@ -3727,7 +3730,7 @@ impl App {
             // kept by an app from before artifact watches were left out
             bg: crate::hooks::work(&kept.bg),
             crons: kept.crons,
-            stopped_ms: kept.stopped_ms,
+            changed_ms: kept.changed_ms,
             account,
             started_with,
             started_key,
@@ -3752,7 +3755,7 @@ impl App {
                 claude_seen: t.claude_seen,
                 bg: t.bg.clone(),
                 crons: t.crons,
-                stopped_ms: t.stopped_ms,
+                changed_ms: t.changed_ms,
             };
             let snap = crate::ptyd::Snapshot { cols, lines, title: t.term.title.clone(), tab: serde_json::to_value(kept).unwrap_or_default() };
             crate::ptyd::save_snapshot(sid, &snap, &screen);
@@ -3817,13 +3820,14 @@ impl App {
                 match ev.event.as_str() {
                     "UserPromptSubmit" => {
                         t.state = State::Running;
+                        t.changed_ms = ev.ms;
                         t.attention = false;
                         t.notified = false;
                     }
                     "Stop" => {
                         t.bg = crate::hooks::work(&ev.bg);
                         t.crons = ev.crons;
-                        t.stopped_ms = ev.ms;
+                        t.changed_ms = ev.ms;
                         let jobs = t.jobs();
                         if t.bg.iter().any(|b| b.wakes_claude()) || (t.bg.is_empty() && t.crons > 0) {
                             // its agents or a wakeup bring it back by itself: nothing for you yet
@@ -3845,7 +3849,7 @@ impl App {
                     "Notification" => {
                         // a permission prompt, or Claude's "waiting for your input" a minute after Stop
                         t.state = State::Waiting;
-                        t.stopped_ms = t.stopped_ms.max(ev.ms);
+                        t.changed_ms = t.changed_ms.max(ev.ms);
                         if !visible {
                             t.attention = true;
                         }
@@ -4095,7 +4099,7 @@ impl App {
                 };
                 // CSA_REOPENING=1: the first tab waiting for its claude to end, on the login account
                 let reopening = (k == 0 && std::env::var_os("CSA_REOPENING").is_some()).then(|| Reopening { account: Account::Login, since: term::clock(), told: false });
-                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, stopped_ms: 0, account, started_with, started_key, reopening });
+                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, changed_ms: 0, account, started_with, started_key, reopening });
             }
         }
         // screenshots of another tab's details: CSA_SEL=N (from 0)
@@ -5739,6 +5743,37 @@ mod act_tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         false
+    }
+
+    /// Claude Code runs no Stop hook for a turn ended with Esc (or by an API error): the tab stayed Running.
+    #[test]
+    fn a_turn_that_ends_without_a_stop_leaves_running() {
+        let mut t = t("esc");
+        let i = t.tab(Some("s-alpha"));
+        t.app.m.tabs[i].started = true;
+        let events = t.root.join("events.jsonl");
+        std::fs::write(&events, "").unwrap();
+        t.app.m.tail = crate::hooks::Tail::open(events.clone(), None, false);
+        let id = t.app.m.tabs[i].id;
+        std::fs::write(&events, format!("{{\"tab\":{id},\"event\":\"UserPromptSubmit\",\"session\":\"s-alpha\",\"ms\":1000}}\n")).unwrap();
+        t.ctx.begin_pass(egui::RawInput::default());
+        t.app.hook_events(&t.ctx);
+        t.ctx.end_pass().textures_delta.clear();
+        assert!(t.app.m.tabs[i].state == State::Running);
+        // Claude's own status, as the scan every 3 s reads it: (busy, when it was set)
+        let mut status = |busy: bool, at: u64| {
+            let sessions = t.app.m.sessions.clone();
+            let busy = HashMap::from([(sessions[0].path.clone(), (busy, at))]);
+            t.app.apply_scan(Scan { sessions, running: HashMap::new(), busy, started: HashMap::new() });
+            t.app.m.tabs[i].state
+        };
+        assert!(status(false, 900) == State::Running, "idle from before the prompt: read just before Claude took it");
+        assert!(status(true, 990) == State::Running);
+        assert!(status(false, 2000) == State::Waiting, "Esc: idle, and no Stop");
+        assert!(status(false, 2000) == State::Waiting);
+        // a background task wakes it, and that turn too ends without a Stop
+        assert!(status(true, 3000) == State::Running);
+        assert!(status(false, 4000) == State::Waiting);
     }
 
     #[test]

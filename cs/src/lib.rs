@@ -877,9 +877,14 @@ pub mod macos {
 /// (written by every interactive claude, kept current across /clear and /resume). Ignored when it is older than
 /// the process (a file left by an earlier process with the same pid).
 /// Whether a running claude is mid-turn, from its own registry (~/.claude/sessions/<pid>.json: status busy/idle),
-/// with the time that status was set (ms). Claude Code keeps it current even for turns no prompt started: a
-/// background task finishing or a scheduled wakeup.
+/// with the time that status was set (ms). Claude Code keeps it current even for turns no prompt started (a
+/// background task finishing, a scheduled wakeup) and for those that end without a Stop hook (Esc). None for
+/// "waiting": it asks for a permission, neither working nor done with the turn.
 pub fn claude_busy(pid: u32) -> Option<(bool, u64)> {
+    parse_busy(&fs::read(home().join(format!(".claude/sessions/{pid}.json"))).ok()?)
+}
+
+fn parse_busy(bytes: &[u8]) -> Option<(bool, u64)> {
     #[derive(Deserialize)]
     struct Entry {
         #[serde(default)]
@@ -887,8 +892,8 @@ pub fn claude_busy(pid: u32) -> Option<(bool, u64)> {
         #[serde(rename = "statusUpdatedAt", default)]
         status_updated_at: u64,
     }
-    let e: Entry = serde_json::from_slice(&fs::read(home().join(format!(".claude/sessions/{pid}.json"))).ok()?).ok()?;
-    (!e.status.is_empty()).then(|| (e.status == "busy", e.status_updated_at))
+    let e: Entry = serde_json::from_slice(bytes).ok()?;
+    matches!(e.status.as_str(), "busy" | "idle").then(|| (e.status == "busy", e.status_updated_at))
 }
 
 /// When a running claude started (ms), from its own registry (~/.claude/sessions/<pid>.json): a background task begun
@@ -1059,7 +1064,15 @@ pub fn kfmt(n: u64) -> String {
 
 #[cfg(test)]
 mod registry_tests {
-    use super::parse_registry;
+    use super::{parse_busy, parse_registry};
+
+    #[test]
+    fn a_question_is_neither_busy_nor_idle() {
+        let status = |s: &str| parse_busy(format!(r#"{{"pid":7,"status":"{s}","statusUpdatedAt":1798102217143}}"#).as_bytes());
+        assert_eq!((status("busy"), status("idle")), (Some((true, 1798102217143)), Some((false, 1798102217143))));
+        assert_eq!(status("waiting"), None, "a permission prompt: the turn isn't over");
+        assert_eq!(parse_busy(b"{}"), None);
+    }
 
     #[test]
     fn session_of_a_running_claude() {

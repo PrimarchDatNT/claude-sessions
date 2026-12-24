@@ -202,7 +202,7 @@ impl Tail {
         Self::open(path, Some(place), resume)
     }
 
-    fn open(path: PathBuf, place: Option<PathBuf>, resume: bool) -> Self {
+    pub fn open(path: PathBuf, place: Option<PathBuf>, resume: bool) -> Self {
         let end = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let kept = || fs::read_to_string(place.as_ref()?).ok()?.trim().parse::<u64>().ok();
         let pos = if resume { kept().filter(|&p| p <= end).unwrap_or(end) } else { end };

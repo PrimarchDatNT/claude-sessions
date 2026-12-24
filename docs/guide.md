@@ -21,8 +21,8 @@ Background work after a turn, from the Stop hook's `background_tasks`:
 - Claude Code's watches on the claude.ai artifacts a session published ("live updates for artifact …") don't count: they
   run nothing here and only wait for comments on the page.
 
-A turn no prompt started (a task finished, a wakeup fired) shows as Running from Claude Code's own busy status
-(~/.claude/sessions/<pid>.json). Hover a tab for its background list; the selected tab's details show it too.
+Claude Code's own status (~/.claude/sessions/<pid>.json, read every 3 s) tells what no hook does: a turn no prompt started
+(a task finished, a wakeup fired) shows as Running, and one that ends with Esc or an API error goes from Running to Waiting. Hover a tab for its background list; the selected tab's details show it too.
 
 The app asks before stopping Claude mid-turn or background work: closing the window for good (Quit, ⌘Q, the Dock's Quit,
 logout on macOS) while a tab is Running or has background work left, or closing such a tab. The dialog lists what would
