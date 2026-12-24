@@ -1964,21 +1964,22 @@ impl Draw<'_> {
         let temp = |t: Option<f32>| t.map(|t| (format!("{t:.0}°C"), temp_color(&pal, t)));
         let temp_line = |t: Option<f32>| t.map(|t| format!("\nTemperature {t:.0}°C")).unwrap_or_default();
         let gb = crate::sysmon::gb;
+        let extra_w = extra_width(ui, &s);
         let list = |on: bool, what: &str| if on { "\nClick to hide the process list".to_string() } else { format!("\nClick for the processes using the most {what}") };
         let cpu_tip = format!("{}\n{} cores · load {:.0}%{}{}", s.cpu_name, s.cores, s.cpu, temp_line(s.cpu_temp), list(self.v.procs == Some(Sort::Cpu), "CPU"));
-        if self.meter(ui, "CPU", Some(s.cpu), temp(s.cpu_temp), &cpu_tip, Some(self.v.procs == Some(Sort::Cpu))).clicked() {
+        if self.meter(ui, "CPU", Some(s.cpu), temp(s.cpu_temp), &cpu_tip, Some(self.v.procs == Some(Sort::Cpu)), extra_w).clicked() {
             self.v.toggle_procs(Sort::Cpu);
         }
         let mem = share(s.mem_used, s.mem_total);
         let used = (crate::sysmon::used_of(s.mem_used, s.mem_total), pal.fg_muted);
         let mem_tip = format!("Memory: {} GB of {} GB in use ({mem:.0}%){}", gb(s.mem_used), gb(s.mem_total), list(self.v.procs == Some(Sort::Mem), "memory"));
-        if self.meter(ui, "RAM", Some(mem), Some(used), &mem_tip, Some(self.v.procs == Some(Sort::Mem))).clicked() {
+        if self.meter(ui, "RAM", Some(mem), Some(used), &mem_tip, Some(self.v.procs == Some(Sort::Mem)), extra_w).clicked() {
             self.v.toggle_procs(Sort::Mem);
         }
         if s.swap_total > 0 {
             let sw = share(s.swap_used, s.swap_total);
             let used = (crate::sysmon::used_of(s.swap_used, s.swap_total), pal.fg_muted);
-            self.meter(ui, "SWAP", Some(sw), Some(used), &format!("Swap: {} GB of {} GB in use", gb(s.swap_used), gb(s.swap_total)), None);
+            self.meter(ui, "SWAP", Some(sw), Some(used), &format!("Swap: {} GB of {} GB in use", gb(s.swap_used), gb(s.swap_total)), None, extra_w);
         }
         if s.gpu.is_some() || s.gpu_name.is_some() {
             let vram = s.vram.map(|(u, t)| (crate::sysmon::used_of(u, t), pal.fg_muted));
@@ -1988,7 +1989,7 @@ impl Draw<'_> {
                 tip += &format!("\nVideo memory {} GB of {} GB", gb(u), gb(t));
             }
             tip += &temp_line(s.gpu_temp);
-            self.meter(ui, "GPU", s.gpu, temp(s.gpu_temp).or(vram), &tip, None);
+            self.meter(ui, "GPU", s.gpu, temp(s.gpu_temp).or(vram), &tip, None, extra_w);
         }
         match self.v.procs {
             Some(sort) => self.processes(ui, &s, sort, acts),
@@ -1998,8 +1999,9 @@ impl Draw<'_> {
     }
 
     /// One MACHINE row: name, a bar, the percentage and an extra (temperature or used/total). list: the row opens
-    /// a process list (Some(open)), clickable then.
-    fn meter(&self, ui: &mut egui::Ui, name: &str, value: Option<f32>, extra: Option<(String, Color32)>, tip: &str, list: Option<bool>) -> egui::Response {
+    /// a process list (Some(open)), clickable then. extra_w: the extra's column (`extra_width`), the same in every row.
+    #[allow(clippy::too_many_arguments)]
+    fn meter(&self, ui: &mut egui::Ui, name: &str, value: Option<f32>, extra: Option<(String, Color32)>, tip: &str, list: Option<bool>, extra_w: f32) -> egui::Response {
         let pal = self.m.pal;
         let sense = if list.is_some() { Sense::click() } else { Sense::hover() };
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), sense);
@@ -2013,7 +2015,7 @@ impl Draw<'_> {
         if let Some((t, col)) = extra {
             p.text(pos2(right, y), Align2::RIGHT_CENTER, t, font.clone(), col);
         }
-        let pct_right = right - 66.0;
+        let pct_right = right - extra_w;
         let pct = value.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "–".into());
         p.text(pos2(pct_right, y), Align2::RIGHT_CENTER, pct, font, pal.fg);
         let (x0, x1) = (rect.left() + LINE_X + 54.0, pct_right - 40.0);
@@ -2179,7 +2181,7 @@ impl Draw<'_> {
     }
 
     /// one process in its own card: name, CPU, memory; whose it is and its arguments (or its pid); Kill on hover
-    fn proc_row(&mut self, ui: &mut egui::Ui, rect: Rect, p: &crate::sysmon::Proc, sort: Sort, acts: &mut Vec<Act>) {
+    fn proc_row(&mut self, ui: &mut egui::Ui, rect: Rect, p: &crate::sysmon::Proc, sort: Sort, extra_w: f32, acts: &mut Vec<Act>) {
         let pal = self.m.pal;
         let whose = self.m.whose(p);
         let this_app = whose.as_ref().is_some_and(|w| w.this_app);
@@ -2191,7 +2193,7 @@ impl Draw<'_> {
         painter.rect_filled(rect.shrink2(vec2(8.0, 0.0)), 6.0, Color32::from_white_alpha(if over { 10 } else { 4 }));
         let x = rect.left() + LINE_X + 12.0;
         let right = rect.right() - 16.0;
-        let pct_right = right - 66.0;
+        let pct_right = right - extra_w;
         let (y1, y2) = (rect.top() + 12.0, rect.top() + 27.0);
         let font = FontId::proportional(11.5);
         let cpu = if p.cpu >= 10.0 { format!("{:.0}%", p.cpu) } else { format!("{:.1}%", p.cpu) };
@@ -2268,6 +2270,7 @@ impl Draw<'_> {
     /// TOP PROCESSES under the meters: name, CPU, memory, whose it is (a tab, a Claude) and its arguments; Kill on hover
     fn processes(&mut self, ui: &mut egui::Ui, s: &crate::sysmon::Stats, sort: Sort, acts: &mut Vec<Act>) {
         let pal = self.m.pal;
+        let extra_w = extra_width(ui, s);
         // held while the pointer is over the list or a menu opened from it is up
         let held = ui.rect_contains_pointer(self.v.proc_rect) || self.v.proc_held && egui::Popup::is_any_open(ui.ctx());
         let fresh = if sort == Sort::Cpu { &s.top_cpu } else { &s.top_mem };
@@ -2284,7 +2287,7 @@ impl Draw<'_> {
             ui.painter().text(pos2(head.right() + 6.0, y), Align2::LEFT_CENTER, "· paused", FontId::proportional(10.5), pal.fg_dim);
         }
         // the sort, over the list's own columns: CPU under the %, RAM under the GB
-        for (label, key, x) in [("CPU", Sort::Cpu, right - 66.0), ("RAM", Sort::Mem, right)] {
+        for (label, key, x) in [("CPU", Sort::Cpu, right - extra_w), ("RAM", Sort::Mem, right)] {
             let on = sort == key;
             let g = ui.painter().layout_no_wrap(label.into(), FontId::proportional(10.5), if on { pal.fg_strong } else { pal.fg_muted });
             let hit = Rect::from_min_max(pos2(x - g.size().x - 6.0, r.top() + 2.0), pos2(x + 6.0, r.bottom()));
@@ -2309,7 +2312,7 @@ impl Draw<'_> {
         }
         for (k, p) in self.v.proc_view.clone().iter().enumerate() {
             let rect = Rect::from_min_size(pos2(block.left(), block.top() + k as f32 * (row_h + gap)), vec2(block.width(), row_h));
-            self.proc_row(ui, rect, p, sort, acts);
+            self.proc_row(ui, rect, p, sort, extra_w, acts);
         }
     }
 
@@ -4387,6 +4390,17 @@ fn short(t: &str) -> String {
 fn mb(bytes: u64) -> String {
     let m = bytes as f64 / 1e6;
     if m < 10.0 { format!("{m:.1} MB") } else { format!("{m:.0} MB") }
+}
+
+/// The column right of MACHINE's percentages: room for the widest "used/total" this machine can show, in the font in
+/// use (without Google Sans the fallback's wider digits ran into the percentage). From the totals, not from what is in
+/// use now, so the columns don't move as memory fills.
+fn extra_width(ui: &egui::Ui, s: &crate::sysmon::Stats) -> f32 {
+    [Some(s.mem_total), Some(s.swap_total), s.vram.map(|(_, total)| total)]
+        .into_iter()
+        .flatten()
+        .map(|total| ui.painter().layout_no_wrap(crate::sysmon::widest_used_of(total), FontId::proportional(11.5), Color32::WHITE).size().x + 8.0)
+        .fold(66.0, f32::max)
 }
 
 fn elided(ui: &egui::Ui, text: &str, font: FontId, color: Color32, max_w: f32) -> Arc<egui::Galley> {
