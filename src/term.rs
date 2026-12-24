@@ -90,7 +90,7 @@ pub struct Terminal {
     drag_scrolled: f64,
     /// a left-button drag handed to the program (`drags_to_program`): the last cell reported (1-based col, row)
     app_drag: Option<(usize, usize)>,
-    /// what the program last put on the clipboard itself (OSC 52), until the next press or key: Claude's
+    /// what the program last put on the clipboard itself (OSC 52), until the next press it gets or key: Claude's
     /// full-screen view selects and copies on its own, so with nothing selected here the menu's Copy copies this
     program_copy: Option<String>,
     notice: Option<(String, f64)>,
@@ -1098,8 +1098,8 @@ impl Terminal {
                 TermEvent::Bell => self.bell = true,
                 TermEvent::ChildExit(_) | TermEvent::Exit => self.exited = true,
                 TermEvent::ClipboardStore(_, s) => {
-                    ctx.copy_text(s.clone());
-                    self.program_copy = Some(s);
+                    self.program_copy = Some(s.clone()).filter(|s| !s.is_empty()); // empty: it cleared the clipboard
+                    ctx.copy_text(s);
                 }
                 TermEvent::ColorRequest(i, f) => {
                     let c = match i {
@@ -1242,8 +1242,9 @@ impl Terminal {
         let now = ui.input(|i| i.time);
         let mode = *self.term.lock().mode();
         let mods = ui.input(|i| i.modifiers);
-        // a press here ends the program's selection too (Claude clears its highlight on a click)
-        if resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+        // a press here ends the program's selection too (Claude clears its highlight on a click); with Ctrl/⌘ (a link)
+        // or Shift (a selection here) the press never reaches the program
+        if resp.hovered() && !mods.shift && !mods.command && ui.input(|i| i.pointer.primary_pressed()) {
             self.program_copy = None;
         }
         if self.app_drag.is_some() || (drags_to_program(mode) && !mods.shift && !mods.command) {
@@ -1327,6 +1328,7 @@ impl Terminal {
                     self.notice = Some((format!("Copied {} characters", t.chars().count()), now));
                     ctx.copy_text(t);
                 }
+                self.focus_next = true;
                 ui.close();
             }
             if ui.button("Paste").clicked() {
@@ -2646,7 +2648,7 @@ mod paint_tests {
     }
 
     /// Claude's full-screen view selects and copies by itself (OSC 52), so nothing is selected here: the right-click
-    /// menu's Copy copies what it copied, until a press on the terminal ends that selection.
+    /// menu's Copy copies what it copied, until a press on the terminal ends that selection. Typing goes on after it.
     #[test]
     fn the_menu_copies_what_the_program_copied() {
         let ctx = egui::Context::default();
@@ -2698,11 +2700,27 @@ mod paint_tests {
         frame(&mut term, vec![]);
         assert_eq!(copy_from_menu(&mut term, at, &mut frame), Vec::<String>::new(), "nothing copied yet: Copy is greyed out");
         // the program copies its selection: on the clipboard at once, and the menu's Copy has it
-        parser.advance(&mut *term.term.lock(), b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07");
+        let hello = b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07";
+        parser.advance(&mut *term.term.lock(), hello);
         let (copied, _) = frame(&mut term, vec![]);
         assert_eq!(copied, ["hello world"]);
         assert_eq!(copy_from_menu(&mut term, at, &mut frame), ["hello world"]);
+        // the terminal has the keys again after the menu: one typed reaches the program, which ends its selection
+        frame(&mut term, vec![egui::Event::Text("x".into())]);
+        assert_eq!(term.program_copy, None, "the key typed after the menu's Copy was lost");
+        // Ctrl+click (a link) stays here, so the program's selection does too
+        parser.advance(&mut *term.term.lock(), hello);
+        frame(&mut term, vec![]);
+        frame(&mut term, vec![egui::Event::ModifiersChanged(egui::Modifiers::COMMAND), press(at, left, true)]);
+        frame(&mut term, vec![press(at, left, false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        assert_eq!(copy_from_menu(&mut term, at, &mut frame), ["hello world"], "after a Ctrl+click");
+        // the program clears the clipboard: nothing for the menu to copy
+        parser.advance(&mut *term.term.lock(), b"\x1b]52;c;\x07");
+        assert_eq!(frame(&mut term, vec![]).0, [""]);
+        assert_eq!(copy_from_menu(&mut term, at, &mut frame), Vec::<String>::new(), "after the clipboard was cleared");
         // a click on the terminal ends that selection
+        parser.advance(&mut *term.term.lock(), hello);
+        frame(&mut term, vec![]);
         frame(&mut term, vec![press(at, left, true)]);
         frame(&mut term, vec![press(at, left, false)]);
         assert_eq!(copy_from_menu(&mut term, at, &mut frame), Vec::<String>::new(), "after a click, nothing to copy");

@@ -148,7 +148,7 @@ ones, the old kept as icons.toml.v1).
   here: its conversation scrolls inside Claude. There the left button goes to Claude (press, drag, release; past the top or
   bottom reported as the first or last row), which selects, keeps scrolling the conversation while the drag stays at the top
   or bottom, and copies on release by itself (its "Copy on select" setting). Shift+drag still selects here. The right-click
-  menu's Copy copies the selection here, else what Claude copied of its own (OSC 52), until the next click or key on the
+  menu's Copy copies the selection here, else what Claude copied of its own (OSC 52), until the next key or plain click on the
   terminal. A plain click also goes to a program that asked for mouse reports, so Claude's "Jump to bottom" pill works.
 - **Links**: Ctrl+click (⌘+click on macOS) opens one (http, https, file; OSC 8 links too); holding the key underlines the one
   under the mouse.
