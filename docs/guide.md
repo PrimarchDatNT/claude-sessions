@@ -69,13 +69,16 @@ gives the real figure.
 Under a tab: the work its Claude started beside the turn, as Claude Code's /tasks lists it (subagents, background shells,
 monitors, workflows), read from the session's transcript (src/subtasks.rs, cs/src/tasks.rs; no hook, no model call).
 
-- A line says how many run and how many are done, then one row per task (status mark, kind, description, how long it ran);
-  an agent started by an agent sits under that one. Listed: the tasks running now and those of the latest request, the
-  running ones first, then newest first; unfolded while one runs (a click on the line folds or unfolds them). "N earlier"
-  lists 20 more of the earlier requests' tasks a click.
+- A line says how many run and how many are done, then one row per task (status mark, kind, description, an agent's tokens,
+  how long it ran); an agent started by an agent sits under that one. Listed: the tasks running now and those of the latest
+  request, the running ones first, then newest first; unfolded while one runs (a click on the line folds or unfolds them). "N
+  earlier" lists 20 more of the earlier requests' tasks a click.
 - A task begins at its tool call (or, for a command that ran past its timeout, when it went to the background) and ends at
   its <task-notification>, at Claude's TaskStop, or for a foreground agent at its result; SendMessage starts an agent again.
-  One still running when its claude went away shows as ended with its claude.
+  One still running when its claude went away shows as ended with its claude. A skill that runs as an agent of its own
+  (/code-review) is a task too.
+- An agent's tokens are those of its last call, its context and its answer, read from the end of its transcript every 3 s:
+  the count Claude Code gives when it finishes, not a sum of its calls.
 - One thread reads every open tab's transcript, what was appended once a second, and only while the tree (or a task) is on
   screen; the first read of a 1.5 GB transcript takes ~0.3 s warm.
 - A click on a task shows it in place of the terminal, as the log does, following it: an agent's steps from its own

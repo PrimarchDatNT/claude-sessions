@@ -2767,8 +2767,10 @@ impl Draw<'_> {
                 }
                 st::paint_status(p, pos2(x + 5.0, mid), s, &pal);
                 let mut rx = right - 4.0;
-                if let Some(d) = st::duration(t, s) {
-                    let g = small(ui, &d, 11.0, pal.fg_dim, 80.0);
+                // an agent's tokens, and how long it ran
+                let figures: Vec<String> = t.tokens.map(cs::tokens_short).into_iter().chain(st::duration(t, s)).collect();
+                if !figures.is_empty() {
+                    let g = small(ui, &figures.join(" · "), 11.0, pal.fg_dim, 120.0);
                     rx -= g.size().x;
                     ui.painter().galley(pos2(rx, mid - g.size().y / 2.0), g, pal.fg_dim);
                     rx -= 8.0;

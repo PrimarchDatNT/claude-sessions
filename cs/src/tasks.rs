@@ -4,7 +4,8 @@
 //! file Claude Code writes it to. No model is called.
 //!
 //! A task begins at its tool call (Agent, Bash with run_in_background, Monitor, Workflow) or, for a Bash call that ran
-//! past its timeout and was moved to the background, at that call's result. It ends at its <task-notification>, at a
+//! past its timeout and was moved to the background, at that call's result; so does a skill that runs as an agent of its
+//! own (/code-review). It ends at its <task-notification>, at a
 //! foreground agent's result, or at Claude's TaskStop. SendMessage to an agent that finished starts it again.
 use serde_json::Value;
 use std::collections::HashMap;
@@ -67,6 +68,8 @@ pub struct Task {
     /// a shell's or a monitor's command, an agent's type, a workflow's name
     pub detail: String,
     pub model: Option<String>,
+    /// an agent's size: its last call's context and answer, which is the count Claude Code gives for it
+    pub tokens: Option<u64>,
     /// the request it was started in (1 = the session's first, as the log counts them; 0 = before any)
     pub request: u32,
     pub started: String,
@@ -220,8 +223,8 @@ pub struct Tasks {
     offset: u64,
     /// times the file turned out shorter than what was read (another file, read again from the start)
     pub resets: u32,
-    /// nested agents' meta files read, with their size and mtime: only those that change are read again
-    metas: HashMap<PathBuf, (u64, u64)>,
+    /// the agents' files read, with their size and mtime: only those that change are read again
+    files: HashMap<PathBuf, (u64, u64)>,
 }
 
 /// A line of Claude Code's own records ({"type":"api-request-blob"…, copies of the conversation among them), not a
@@ -231,8 +234,8 @@ fn record(line: &[u8]) -> bool {
 }
 
 /// The tools a task starts, stops or restarts with, as they appear in an assistant line
-const TOOLS: [&[u8]; 7] =
-    [b"\"name\":\"Agent\"", b"\"name\":\"Task\"", b"\"name\":\"Bash\"", b"\"name\":\"Monitor\"", b"\"name\":\"Workflow\"", b"\"name\":\"TaskStop\"", b"\"name\":\"SendMessage\""];
+const TOOLS: [&[u8]; 8] =
+    [b"\"name\":\"Agent\"", b"\"name\":\"Skill\"", b"\"name\":\"Task\"", b"\"name\":\"Bash\"", b"\"name\":\"Monitor\"", b"\"name\":\"Workflow\"", b"\"name\":\"TaskStop\"", b"\"name\":\"SendMessage\""];
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("")
@@ -416,6 +419,7 @@ impl Tasks {
             title,
             detail,
             model: None,
+            tokens: None,
             request,
             started: ts.to_string(),
             ended: None,
@@ -446,6 +450,7 @@ impl Tasks {
                 let name = meta_field(script, "name").unwrap_or_else(|| first(s(input, "name"), "workflow"));
                 (meta_field(script, "description").unwrap_or_else(|| name.clone()), name, String::new())
             }
+            "Skill" => (crate::log::first_line(&format!("/{} {}", s(input, "skill"), s(input, "args"))), String::new(), String::new()),
             "TaskStop" => (String::new(), String::new(), first(s(input, "task_id"), s(input, "shell_id"))),
             "SendMessage" => (String::new(), String::new(), s(input, "to").to_string()),
             _ => return false,
@@ -501,6 +506,14 @@ impl Tasks {
                     .map(String::from)
                     .or_else(|| text.split("Output is being written to: ").nth(1).and_then(|r| r.split_whitespace().next()).map(|p| p.trim_end_matches('.').to_string()));
                 self.list.tasks[i].output = out;
+                true
+            }
+            // a skill that runs as an agent beside the turn; the others only add to Claude's context
+            "Skill" if s(tur, "status") == "forked" && tur.get("background").and_then(Value::as_bool) == Some(true) => {
+                let t = self.new_task(Kind::Agent, tool_use, call.title, call.detail, &call.ts, call.request);
+                self.push(t);
+                self.order();
+                self.set_id(self.by_tool[tool_use], s(tur, "agentId"));
                 true
             }
             "Agent" | "Task" => {
@@ -660,31 +673,56 @@ impl Tasks {
         self.by_id = self.list.tasks.iter().enumerate().filter(|(_, t)| !t.id.is_empty()).map(|(i, t)| (t.id.clone(), i)).collect();
     }
 
-    /// Agents started by the session's agents: their calls are in the agents' own transcripts, Claude Code's meta file
-    /// beside each names the one that started it. Reads only meta files new or changed since the last call. True when
-    /// it changed the list.
-    pub fn read_nested(&mut self, _: &crate::Blocking, session: &Path) -> bool {
+    /// What only the agents' own files tell: how many tokens each has used, from the end of its transcript, and the
+    /// agents started by the session's agents: their calls are in the agents' own transcripts, Claude Code's meta file
+    /// beside each names the one that started it. Reads only files new or changed since the last call. True when it
+    /// changed the list.
+    pub fn read_agents(&mut self, _: &crate::Blocking, session: &Path) -> bool {
         let dir = agents_dir(session);
         let Ok(rd) = std::fs::read_dir(&dir) else { return false };
         let mut changed = false;
         for e in rd.flatten() {
             let p = e.path();
             let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-            let Some(id) = name.strip_prefix("agent-").and_then(|n| n.strip_suffix(".meta.json")) else { continue };
+            let Some(name) = name.strip_prefix("agent-") else { continue };
+            let transcript = name.strip_suffix(".jsonl");
+            let Some(id) = transcript.or_else(|| name.strip_suffix(".meta.json")) else { continue };
+            let known = self.by_id.get(id).copied();
+            if transcript.is_some() && known.is_none() {
+                continue; // a nested one's meta file comes first
+            }
             let Ok(md) = e.metadata() else { continue };
             let stamp = (md.len(), md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64));
-            if self.metas.get(&p) == Some(&stamp) {
+            if self.files.get(&p) == Some(&stamp) {
                 continue;
             }
-            self.metas.insert(p.clone(), stamp);
+            self.files.insert(p.clone(), stamp);
+            if let (Some(_), Some(i)) = (transcript, known) {
+                let tokens = last_tokens(&p);
+                changed |= tokens.is_some() && std::mem::replace(&mut self.list.tasks[i].tokens, tokens) != tokens;
+                continue;
+            }
             let Some(m) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
-            let parent = s(&m, "parentAgentId");
+            let (parent, call) = (s(&m, "parentAgentId"), s(&m, "toolUseId"));
             if parent.is_empty() {
+                // one Claude waits for: the session's transcript names it only once it is done
+                if known.is_none() && !call.is_empty() {
+                    match self.by_tool.get(call) {
+                        Some(&i) if agent_file(session, id).exists() => {
+                            self.set_id(i, id);
+                            changed = true;
+                        }
+                        // its call or its own transcript isn't written yet: looked at again the next time
+                        _ => {
+                            self.files.remove(&p);
+                        }
+                    }
+                }
                 continue;
             }
             let finished = m.get("finished").and_then(Value::as_bool) == Some(true);
-            let i = match self.by_id.get(id) {
-                Some(&i) => i,
+            let i = match known {
+                Some(i) => i,
                 None => {
                     let request = self.by_id.get(parent).map_or(self.list.requests, |&pi| self.list.tasks[pi].request);
                     let started = first_ts(&dir.join(format!("agent-{id}.jsonl"))).unwrap_or_default();
@@ -715,6 +753,25 @@ pub fn agents_dir(session: &Path) -> PathBuf {
 /// An agent's own transcript
 pub fn agent_file(session: &Path, id: &str) -> PathBuf {
     agents_dir(session).join(format!("agent-{id}.jsonl"))
+}
+
+/// The tokens of the last call in an agent's transcript: what it was sent (cached or not) and what it answered.
+fn last_tokens(path: &Path) -> Option<u64> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    // the last answer is near the end, unless a big tool result follows it
+    [64 << 10, 1 << 20].into_iter().find_map(|end: u64| {
+        let mut buf = Vec::new();
+        f.seek(SeekFrom::Start(len.saturating_sub(end))).ok()?;
+        f.by_ref().take(end).read_to_end(&mut buf).ok()?;
+        buf.rsplit(|&b| b == b'\n').filter(|l| memmem::find(l, b"\"usage\"").is_some()).find_map(|l| {
+            let e: Value = serde_json::from_slice(l).ok()?;
+            let u = e.pointer("/message/usage").filter(|_| s(&e, "type") == "assistant")?;
+            let n = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"].iter().filter_map(|k| u.get(k)?.as_u64()).sum();
+            // 0: a message Claude Code wrote itself (an API error)
+            (n > 0).then_some(n)
+        })
+    })
 }
 
 /// The timestamp of a transcript's first line
@@ -1087,6 +1144,7 @@ mod tests {
             title: id.into(),
             detail: String::new(),
             model: None,
+            tokens: None,
             request: 1,
             started: format!("2026-12-09T11:{started}:00Z"),
             ended: None,
@@ -1105,6 +1163,76 @@ mod tests {
         assert_eq!(ids, ["new-done", "old-run"]);
     }
 
+    /// A skill that runs as an agent (/code-review) is listed while it runs, one that only adds to the context isn't.
+    #[test]
+    fn a_skill_that_runs_as_an_agent_is_a_task() {
+        let call = r#"{"parentUuid":"s","type":"assistant","timestamp":"2026-12-09T11:01:00Z","message":{"content":[{"type":"tool_use","id":"toolu_S","name":"Skill","input":{"skill":"code-review","args":"medium the diff"}}]}}"#;
+        let result = |status: &str| {
+            format!(r#"{{"parentUuid":"t","type":"user","timestamp":"2026-12-09T11:01:01Z","message":{{"role":"user","content":[{{"tool_use_id":"toolu_S","type":"tool_result","content":"ok"}}]}},"toolUseResult":{{"success":true,{status}}}}}"#)
+        };
+        let done = r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-09T11:05:00Z","content":"<task-notification>\n<task-id>f0f0</task-id>\n<tool-use-id>toolu_S</tool-use-id>\n<status>completed</status>\n</task-notification>"}"#;
+        let forked = result(r#""status":"forked","background":true,"agentId":"f0f0""#);
+        let list = |lines: &[&str]| read(lines).list.tasks.into_iter().map(|t| (t.id, t.title, t.started, t.status)).collect::<Vec<_>>();
+        let task = |status| vec![("f0f0".to_string(), "/code-review medium the diff".to_string(), "2026-12-09T11:01:00Z".to_string(), status)];
+        assert_eq!(list(&[ASK1, call, &forked]), task(Status::Running));
+        assert_eq!(list(&[ASK1, call, &forked, done]), task(Status::Done));
+        assert_eq!(list(&[ASK1, call, &result(r#""commandName":"tdd""#)]), vec![]);
+    }
+
+    /// The count Claude Code gives for an agent (`subagent_tokens`): its last call's context and answer.
+    #[test]
+    fn an_agents_tokens_follow_its_transcript() {
+        let b = crate::Blocking::no_window();
+        let dir = std::env::temp_dir().join(format!("cs-tasks-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let session = dir.join("s.jsonl");
+        std::fs::create_dir_all(agents_dir(&session)).unwrap();
+        std::fs::write(&session, [ASK1, AGENT, AGENT_RES].join("\n") + "\n").unwrap();
+        let call = |input: u64, cached: u64, out: u64| {
+            format!(r#"{{"type":"assistant","message":{{"content":[],"usage":{{"input_tokens":{input},"cache_read_input_tokens":{cached},"cache_creation_input_tokens":500,"output_tokens":{out}}}}}}}"#) + "\n"
+        };
+        let mut t = Tasks::default();
+        t.update(&b, &session).unwrap();
+        let mut read = |id: &str, text: &str| {
+            std::fs::write(agent_file(&session, id), text).unwrap();
+            let changed = t.read_agents(&b, &session);
+            (changed, t.list.tasks.iter().find(|t| t.id == id).and_then(|t| t.tokens))
+        };
+        assert_eq!(read("a1b2", ""), (false, None), "just started");
+        let mut text = call(2, 1000, 98);
+        assert_eq!(read("a1b2", &text), (true, Some(1600)));
+        // the last call counts, not the sum; what it read since is no call, and neither is an API error's message
+        text += &(call(3, 9000, 497) + &format!(r#"{{"type":"user","message":{{"content":"{}"}}}}"#, "x".repeat(100_000)) + "\n");
+        text += r#"{"type":"assistant","isApiErrorMessage":true,"message":{"model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}"#;
+        assert_eq!(read("a1b2", &text), (true, Some(10_000)));
+        // an agent of that agent is known from its meta file: a transcript seen before that is read the next time
+        std::fs::write(agent_file(&session, "c3"), call(1, 0, 99)).unwrap();
+        t.read_agents(&b, &session);
+        std::fs::write(agents_dir(&session).join("agent-c3.meta.json"), r#"{"agentType":"web-fetch","description":"docs","parentAgentId":"a1b2"}"#).unwrap();
+        t.read_agents(&b, &session);
+        t.read_agents(&b, &session);
+        assert_eq!(t.list.tasks.iter().find(|t| t.id == "c3").and_then(|t| t.tokens), Some(600));
+        // an agent Claude waits for has no id in the session's transcript until it is done: its meta file has the call,
+        // and may be there before the call's line and before the agent's own transcript
+        std::fs::remove_dir_all(agents_dir(&session)).unwrap();
+        std::fs::create_dir_all(agents_dir(&session)).unwrap();
+        std::fs::write(agents_dir(&session).join("agent-a1b2.meta.json"), r#"{"agentType":"Explore","toolUseId":"toolu_A"}"#).unwrap();
+        std::fs::write(&session, ASK1.to_string() + "\n").unwrap();
+        let mut t = Tasks::default();
+        let mut pass = || {
+            t.update(&b, &session).unwrap();
+            t.read_agents(&b, &session);
+            t.list.tasks.first().map(|t| (t.id.clone(), t.status, t.tokens))
+        };
+        assert_eq!(pass(), None);
+        std::fs::write(&session, [ASK1, AGENT].join("\n") + "\n").unwrap();
+        assert_eq!(pass(), Some((String::new(), Status::Running, None)), "no id while there is nothing to read");
+        std::fs::write(agent_file(&session, "a1b2"), &text).unwrap();
+        pass();
+        assert_eq!(pass(), Some(("a1b2".into(), Status::Running, Some(10_000))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_nested_agent_stays_under_its_agent() {
         let task = |id: &str, parent: Option<&str>, started: &str, status: Status| Task {
@@ -1114,6 +1242,7 @@ mod tests {
             title: id.into(),
             detail: String::new(),
             model: None,
+            tokens: None,
             request: 1,
             started: format!("2026-12-09T11:{started}:00Z"),
             ended: None,
@@ -1239,12 +1368,14 @@ mod real {
         let t0 = std::time::Instant::now();
         let mut t = Tasks::default();
         t.update(&b, &path).unwrap();
-        t.read_nested(&b, &path);
-        let took = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        t.read_agents(&b, &path);
+        let (took, agents) = (t0.elapsed(), t1.elapsed());
+        t.read_agents(&b, &path); // a nested agent's transcript, once its meta file was read
         for (i, x) in t.list.tasks.iter().enumerate() {
             let st = t.list.now(i, Some(u64::MAX));
-            println!("#{:<3} {:<8} {:<8} {:<20} {:<9} {} | {}", x.request, x.kind.label(), x.status.label(), x.id, st.label(), x.title, x.summary.as_deref().unwrap_or(""));
+            println!("#{:<3} {:<8} {:<8} {:<20} {:<9} {:>7} {} | {}", x.request, x.kind.label(), x.status.label(), x.id, st.label(), x.tokens.unwrap_or(0), x.title, x.summary.as_deref().unwrap_or(""));
         }
-        println!("{} tasks, {} requests, {} pending, read in {took:?}", t.list.tasks.len(), t.list.requests, t.pending.len());
+        println!("{} tasks, {} requests, {} pending, read in {took:?}, {agents:?} of it the agents' files", t.list.tasks.len(), t.list.requests, t.pending.len());
     }
 }

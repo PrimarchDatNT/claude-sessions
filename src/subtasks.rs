@@ -55,7 +55,7 @@ impl Watch {
                     let before = state.len();
                     state.retain(|p, _| want.contains(p));
                     unsent |= state.len() != before;
-                    // agents' meta files (nested agents) every 3 s
+                    // the agents' own files (their tokens, nested agents) every 3 s
                     let nested = nested_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
                     for p in &want {
                         let t = state.entry(p.clone()).or_insert_with(|| {
@@ -64,7 +64,7 @@ impl Watch {
                         });
                         unsent |= t.update(b, std::path::Path::new(p)).unwrap_or(false);
                         if nested {
-                            unsent |= t.read_nested(b, std::path::Path::new(p));
+                            unsent |= t.read_agents(b, std::path::Path::new(p));
                         }
                     }
                     if nested {
@@ -208,6 +208,9 @@ pub fn tip(t: &Task, s: Status) -> String {
     }
     if let Some(m) = &t.model {
         lines.push(m.clone());
+    }
+    if let Some(n) = t.tokens {
+        lines.push(format!("{} tokens: the context of its last call, with its answer", cs::tokens_short(n)));
     }
     if let Some(sm) = &t.summary {
         lines.push(sm.chars().take(300).collect());
@@ -444,6 +447,9 @@ pub fn pane(ui: &mut egui::Ui, v: &mut TaskView, task: Option<&Task>, status: St
         if let Some(m) = model {
             parts.push(m);
         }
+        if let Some(n) = t.tokens {
+            parts.push(format!("{} tokens", cs::tokens_short(n)));
+        }
         if !t.started.is_empty() {
             parts.push(format!("started {}", clock(&t.started, false)));
         }
@@ -612,6 +618,7 @@ pub fn demo_list(k: usize) -> List {
         title: title.into(),
         detail: detail.into(),
         model: (kind == Kind::Agent).then(|| "claude-sonnet-5-5".into()),
+        tokens: (kind == Kind::Agent).then(|| 21_400 * (2 + title.len() as u64 % 5)),
         request,
         started,
         ended,
