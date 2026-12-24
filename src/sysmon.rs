@@ -439,6 +439,12 @@ pub fn used_of(used: u64, total: u64) -> String {
     format!("{}/{total} GB", gb(used))
 }
 
+/// The longest `used_of` gives for this total, to size its column: "88.8/36 GB", "8.8/5.4 GB"
+pub fn widest_used_of(total: u64) -> String {
+    let used = if total >= 10 << 30 { 88.8 } else { 8.8 };
+    used_of((used * (1u64 << 30) as f64) as u64, total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,5 +518,12 @@ mod tests {
         assert_eq!((gb(13_542_604_800), gb(17_179_869_184), gb(5_791_285_248)), ("12.6".into(), "16".into(), "5.4".into()));
         assert_eq!(used_of(1_288_490_189, 27_703_301_734), "1.2/26 GB");
         assert_eq!(used_of(3_865_470_566, 5_368_709_120), "3.6/5 GB");
+        // the column's sample is at least as long as anything it has to hold
+        for total in [5_368_709_120, 5_791_285_248, 17_179_869_184, 38_654_705_664, 137_438_953_472u64] {
+            for i in 0..=1000 {
+                let shown = used_of(total / 1000 * i, total);
+                assert!(shown.len() <= widest_used_of(total).len(), "{shown} is longer than {}", widest_used_of(total));
+            }
+        }
     }
 }
