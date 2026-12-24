@@ -5,7 +5,7 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-chrono = "0.4.45"
+jiff = "1.1"
 libc = "0.2.191"
 memchr = "2.8.3"
 ratatui = "0.30.2"

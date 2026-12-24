@@ -6,7 +6,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 alacritty_terminal = "0.26"
-chrono = "0.4.45"
+jiff = "1.1"
 cs = { version = "0.1.0", path = "cs" }
 eframe = { version = "0.37", features = ["persistence"] }
 egui_extras = { version = "0.37", features = ["svg", "file"] }

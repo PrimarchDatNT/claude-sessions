@@ -1284,8 +1284,8 @@ impl Draw<'_> {
     fn cleanup_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let Some(mut c) = self.v.cleanup.take() else { return };
         let pal = self.m.pal;
-        let now = chrono::Utc::now().timestamp();
-        let age = |s: &Info| s.last_ts.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map_or(0, |t| now - t.timestamp());
+        let now = jiff::Timestamp::now().as_second();
+        let age = |s: &Info| s.last_ts.as_deref().and_then(|t| t.parse::<jiff::Timestamp>().ok()).map_or(0, |t| now - t.as_second());
         let open: HashSet<&str> = self.m.tabs.iter().filter_map(|t| t.session.as_deref()).collect();
         let mut list: Vec<Info> = self.m.sessions.iter().filter(|s| !open.contains(s.id.as_str())).cloned().collect();
         if c.by_size {
@@ -1473,7 +1473,7 @@ impl Draw<'_> {
             // gone meanwhile (deleted, or its tab closed)
             let Some(s) = self.m.sessions.iter().find(|s| s.id == id).cloned().filter(|_| tab.is_none() || tab_i.is_some()) else { return };
             let title = cs::title(&s);
-            let now = chrono::Utc::now().timestamp();
+            let now = jiff::Timestamp::now().as_second();
             let n = s.prompts;
             let body = format!(
                 "“{title}”\n{} · {n} request{} · {} · {}",
@@ -1694,7 +1694,7 @@ impl Draw<'_> {
                             let frac = (s.ctx as f32 / window as f32).clamp(0.0, 1.0);
                             ui.painter().rect_filled(Rect::from_min_size(track.min, vec2(track.width() * frac, 6.0)), 3.0, col);
                             ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, format!("{}k / {}", (s.ctx + 500) / 1000, cs::tokens_short(window)), FontId::proportional(12.0), col);
-                            let now = chrono::Utc::now().timestamp();
+                            let now = jiff::Timestamp::now().as_second();
                             let mut tip = format!(
                                 "Last turn's context: {}k tokens\nAuto-compact window: {} (Claude Code settings)\nSession {} · pid {pid}\nStarted {} · active {} ago",
                                 (s.ctx + 500) / 1000,
@@ -2986,7 +2986,7 @@ impl Draw<'_> {
                 acts.push(Act::Cleanup);
             }
             let list: Vec<Info> = if self.v.ui.folded[1] { vec![] } else { list };
-            let now = chrono::Utc::now().timestamp();
+            let now = jiff::Timestamp::now().as_second();
             let mut mids = vec![];
             for s in &list {
                 let cwd = s.cwd.clone().unwrap_or_default();
@@ -3255,7 +3255,7 @@ impl App {
                     title: cs::title(s),
                     cwd: s.cwd.clone().unwrap_or_default(),
                     size: s.size,
-                    deleted: chrono::Utc::now().timestamp() as u64 - 3600 * (i as u64 * 20 + 2),
+                    deleted: jiff::Timestamp::now().as_second() as u64 - 3600 * (i as u64 * 20 + 2),
                     ..Default::default()
                 });
                 let mut c = app.cleanup_for();
@@ -4143,12 +4143,12 @@ pub(crate) fn log_dot(ui: &mut egui::Ui, rect: Rect, c: Color32, filled: bool) {
 
 /// One row of the log, LOG_ROW_H tall: mark and time, status dot, the request, under it the first line of
 /// the reply. Returns true when its View more was clicked.
-fn log_row(ui: &mut egui::Ui, r: &cs::log::Row, status: Option<(Color32, &str, bool)>, today: chrono::NaiveDate, pal: &Palette) -> bool {
+fn log_row(ui: &mut egui::Ui, r: &cs::log::Row, status: Option<(Color32, &str, bool)>, today: jiff::civil::Date, pal: &Palette) -> bool {
     let mut more_clicked = false;
     // the time alone today, with its date (dd/mm) on earlier days
-    let shown = chrono::DateTime::parse_from_rfc3339(&r.ts)
-        .map(|t| t.with_timezone(&chrono::Local))
-        .map(|t| t.format(if t.date_naive() == today { "%H:%M" } else { "%d/%m %H:%M" }).to_string())
+    let shown = r.ts.parse::<jiff::Timestamp>()
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()))
+        .map(|t| t.strftime(if t.date() == today { "%H:%M" } else { "%d/%m %H:%M" }).to_string())
         .unwrap_or_default();
     let (mark, col) = log_mark(r, pal);
     let text_col = if r.kind == cs::log::Kind::Ask { pal.fg_strong } else { pal.fg };
@@ -4217,7 +4217,7 @@ fn log_list(ui: &mut egui::Ui, v: &mut LogView, title: &str, state: Option<State
         area = area.vertical_scroll_offset(v.log.rows.len() as f32 * (LOG_ROW_H + gap));
         v.to_end = false;
     }
-    let today = chrono::Local::now().date_naive();
+    let today = jiff::ZonedDateTime::now().date();
     let mut clicked = None;
     area.show_rows(ui, LOG_ROW_H, v.log.rows.len(), |ui, range| {
         for i in range {
@@ -4747,7 +4747,7 @@ impl App {
             return;
         }
         let busy = cs::busy(&self.m.out.places.claude, &self.m.sessions);
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = jiff::Timestamp::now().as_second() as u64;
         let (mut done, mut failed) = (vec![], vec![]);
         for s in &list {
             let title = cs::title(s);
@@ -5007,7 +5007,7 @@ impl App {
         if !self.m.demo && now - self.m.purged >= 3600.0 {
             self.m.purged = now;
             let places = self.m.out.places.clone();
-            std::thread::spawn(move || cs::trash::purge(&places, chrono::Utc::now().timestamp() as u64));
+            std::thread::spawn(move || cs::trash::purge(&places, jiff::Timestamp::now().as_second() as u64));
         }
         // tabs closed to delete their session: once their claude has quit (cs::busy), to the trash; 10 s at most
         if !self.m.close_then_delete.is_empty() && now - self.m.close_check >= 0.5 {

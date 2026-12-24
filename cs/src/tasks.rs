@@ -84,7 +84,7 @@ pub struct Task {
 
 /// Rough milliseconds since the epoch of an RFC 3339 time (0 when it doesn't parse).
 pub fn ms(ts: &str) -> u64 {
-    chrono::DateTime::parse_from_rfc3339(ts).map_or(0, |t| t.timestamp_millis().max(0) as u64)
+    ts.parse::<jiff::Timestamp>().map_or(0, |t| t.as_millisecond().max(0) as u64)
 }
 
 /// A session's tasks as the tree and the inspector show them: what the reader found, without its reading state.
@@ -1004,6 +1004,13 @@ pub fn clean_output(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ms_reads_the_times_transcripts_hold() {
+        assert_eq!(ms("2026-12-24T07:55:00.123Z"), 1_798_098_900_123);
+        assert_eq!(ms("2026-12-24T14:55:00.123+07:00"), 1_798_098_900_123);
+        assert_eq!((ms(""), ms("yesterday"), ms("2026-12-24T07:55:00")), (0, 0, 0), "no time, or none that says its zone");
+    }
 
     fn read(lines: &[&str]) -> Tasks {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

@@ -260,7 +260,7 @@ fn hang_up(s: &mut Session) {
 
 fn log(line: &str) {
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir().join("ptyd.log")) {
-        let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%F %T"));
+        let _ = writeln!(f, "{} {line}", jiff::ZonedDateTime::now().strftime("%F %T"));
     }
 }
 

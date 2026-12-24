@@ -177,7 +177,7 @@ pub fn duration(t: &Task, status: Status) -> Option<String> {
         return None;
     }
     let end = match (status, &t.ended) {
-        (Status::Running, _) => chrono::Utc::now().timestamp_millis().max(0) as u64,
+        (Status::Running, _) => jiff::Timestamp::now().as_millisecond().max(0) as u64,
         (_, Some(e)) => cs::tasks::ms(e),
         _ => return None,
     };
@@ -186,16 +186,16 @@ pub fn duration(t: &Task, status: Status) -> Option<String> {
 
 /// A time as the log shows it: alone today, with its date (dd/mm) on earlier days
 fn clock(ts: &str, secs: bool) -> String {
-    let today = chrono::Local::now().date_naive();
-    chrono::DateTime::parse_from_rfc3339(ts)
-        .map(|t| t.with_timezone(&chrono::Local))
+    let today = jiff::ZonedDateTime::now().date();
+    ts.parse::<jiff::Timestamp>()
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()))
         .map(|t| {
-            let f = match (t.date_naive() == today, secs) {
+            let f = match (t.date() == today, secs) {
                 (true, true) => "%H:%M:%S",
                 (true, false) => "%H:%M",
                 (false, _) => "%d/%m %H:%M",
             };
-            t.format(f).to_string()
+            t.strftime(f).to_string()
         })
         .unwrap_or_default()
 }
@@ -603,8 +603,8 @@ pub fn popup(ctx: &egui::Context, v: &mut TaskView, pal: &Palette) {
 pub fn demo_list(k: usize) -> List {
     let dir = std::env::temp_dir().join(format!("csa-demo-tasks-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
-    let now = chrono::Utc::now();
-    let at = |mins: i64| (now - chrono::Duration::seconds(mins * 60 + 7)).to_rfc3339();
+    let now = jiff::Timestamp::now();
+    let at = |mins: i64| (now - jiff::SignedDuration::from_secs(mins * 60 + 7)).to_string();
     let task = |kind, id: &str, title: &str, detail: &str, started: String, ended: Option<String>, status, request| Task {
         kind,
         id: id.into(),
@@ -678,6 +678,15 @@ pub fn demo_list(k: usize) -> List {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_has_the_date_on_earlier_days_only() {
+        let shape = |s: String| s.replace(|c: char| c.is_ascii_digit(), "9");
+        let now = jiff::Timestamp::now().to_string();
+        assert_eq!((shape(clock(&now, true)), shape(clock(&now, false))), ("99:99:99".into(), "99:99".into()));
+        assert_eq!(shape(clock("2026-01-02T03:04:05.678Z", true)), "99/99 99:99");
+        assert_eq!(clock("not a time", true), "");
+    }
 
     /// As the log: Esc goes to the View more popup first, and closes the view on its release, never on a press (its
     /// repeats would reach the terminal back in its place).

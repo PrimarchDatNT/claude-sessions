@@ -5,7 +5,7 @@
 //! Enter: new window (TRE `terminal`, e.g. konsole-zed) in the session's dir running `cl --resume ID`, then cs quits.
 //! n: same, new session in that dir · / filter · g group · r reload · q quit.
 
-use chrono::Utc;
+use jiff::Timestamp;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -114,7 +114,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     let area = f.area();
     let [head, body, prev, foot] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(3), Constraint::Length(1)]).areas(area);
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
 
     let q = if app.searching { format!("/{}▏", app.query) } else if app.query.is_empty() { String::new() } else { format!("/{}", app.query) };
     let head_line = Line::from(vec![
@@ -387,7 +387,7 @@ fn run_ui(all: Vec<Info>) -> std::io::Result<Option<String>> {
 }
 
 fn list(all: &[Info]) {
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let run = running(all);
     let mut out = std::io::stdout().lock();
     for s in all {

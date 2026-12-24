@@ -1,7 +1,8 @@
 //! Claude Code session index shared by `cs` (TUI) and `claude-sessions` (GUI):
 //! scans ~/.claude/projects/*/<session>.jsonl incrementally (cache ~/.cache/cs/index.json).
 
-use chrono::{DateTime, Local};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use memchr::memmem;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -974,8 +975,8 @@ pub fn fold(s: &str) -> String {
 }
 
 pub fn ago(ts: &Option<String>, now: i64) -> String {
-    let Some(t) = ts.as_deref().and_then(|t| DateTime::parse_from_rfc3339(t).ok()) else { return "?".into() };
-    ago_secs(now - t.timestamp())
+    let Some(t) = ts.as_deref().and_then(|t| t.parse::<Timestamp>().ok()) else { return "?".into() };
+    ago_secs(now - t.as_second())
 }
 
 /// A span of seconds as "42s", "5m", "3h", "12d", "2mo"
@@ -992,8 +993,8 @@ pub fn ago_secs(s: i64) -> String {
 
 pub fn local(ts: &Option<String>) -> String {
     ts.as_deref()
-        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| t.with_timezone(&Local).format("%d/%m %H:%M").to_string())
+        .and_then(|t| t.parse::<Timestamp>().ok())
+        .map(|t| t.to_zoned_datetime(TimeZone::system()).strftime("%d/%m %H:%M").to_string())
         .unwrap_or_else(|| "?".into())
 }
 
