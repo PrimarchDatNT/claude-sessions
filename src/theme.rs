@@ -31,6 +31,9 @@ pub struct Palette {
     pub sel_off: Color32,
     pub danger: Color32,
     pub accent: Color32,
+    /// a dialog's action button (app::cta): white text on it, 4.5:1 (on the accent only 2.2:1)
+    pub cta: Color32,
+    pub cta_hover: Color32,
     pub run: Color32,
     pub wait: Color32,
     /// background work: Claude's agents, a server or a training run going on without it
@@ -57,6 +60,8 @@ impl Default for Palette {
             sel_off: hex(0x37373d),
             danger: hex(0xf28b82),
             accent: hex(0x41c77c),
+            cta: hex(0x1c874b),
+            cta_hover: hex(0x229a57),
             run: hex(0x41c77c), // green, as the accent: a running Claude
             wait: hex(0xe8b33c),
             bg_work: hex(0x6aaef0), // blue

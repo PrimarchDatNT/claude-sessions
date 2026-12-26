@@ -1366,7 +1366,7 @@ impl Draw<'_> {
                     let bytes = picked.iter().map(|s| s.size).sum();
                     ui.label(egui::RichText::new(format!("{} selected · {}", picked.len(), mb(bytes))).color(pal.fg));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let go = cta(&pal, format!("Delete {}", picked.len())).min_size(vec2(84.0, 26.0));
+                        let go = cta(ui, &pal, format!("Delete {}", picked.len())).min_size(vec2(84.0, 26.0));
                         delete = ui.add_enabled(!picked.is_empty(), go).on_hover_text(format!("To the trash: Undo, or restore them within {} days", cs::trash::KEEP_DAYS)).clicked();
                         close = ui.add(plain(&pal, "Close").min_size(vec2(72.0, 26.0))).clicked();
                     });
@@ -1399,14 +1399,14 @@ impl Draw<'_> {
                         ui.label(egui::RichText::new(format!("{} sessions · {}", c.trash.len(), mb(bytes))).color(pal.fg));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let go = |t: &str| cta(&pal, t).min_size(vec2(84.0, 26.0));
+                        let go = |ui: &egui::Ui, t: &str| cta(ui, &pal, t).min_size(vec2(84.0, 26.0));
                         if c.empty_ask {
-                            empty = ui.add(go("Empty trash")).clicked();
+                            empty = ui.add(go(ui, "Empty trash")).clicked();
                             if ui.add(plain(&pal, "Cancel").min_size(vec2(72.0, 26.0))).clicked() {
                                 c.empty_ask = false;
                             }
                         } else {
-                            if ui.add_enabled(!c.trash.is_empty(), go("Empty trash…")).clicked() {
+                            if ui.add_enabled(!c.trash.is_empty(), go(ui, "Empty trash…")).clicked() {
                                 c.empty_ask = true;
                             }
                             close = ui.add(plain(&pal, "Close").min_size(vec2(72.0, 26.0))).clicked();
@@ -1588,7 +1588,7 @@ impl Draw<'_> {
             }
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let go = cta(&pal, "Add").min_size(vec2(72.0, 26.0));
+                let go = cta(ui, &pal, "Add").min_size(vec2(72.0, 26.0));
                 add |= ui.add_enabled(ready, go).clicked();
                 cancel = ui.add(plain(&pal, "Cancel").min_size(vec2(72.0, 26.0))).clicked();
             });
@@ -2125,7 +2125,7 @@ impl Draw<'_> {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add(cta(&self.m.pal, "Open")).clicked() && !dlg.path.trim().is_empty() {
+                if ui.add(cta(ui, &self.m.pal, "Open")).clicked() && !dlg.path.trim().is_empty() {
                     pick = Some(dlg.path.trim().to_string());
                 }
                 if ui.add(plain(&self.m.pal, "Cancel")).clicked() {
@@ -4432,9 +4432,13 @@ fn pick_row(ui: &mut egui::Ui, pal: &Palette, on: Option<bool>, title: &str, sub
     resp
 }
 
-/// A dialog's action button (Quit, Delete, Add, Open…): green text on a faint green fill, with a green border.
-fn cta(pal: &Palette, text: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(text).color(pal.accent)).fill(alpha(pal.accent, 0.14)).stroke(Stroke::new(1.0, pal.accent))
+/// A dialog's action button (Quit, Delete, Add, Open…): white text on a solid green, lighter under the pointer.
+/// Add it to `ui` right away: the pointer is read from the last frame's response of the next widget there, as egui
+/// itself styles a button (a set fill replaces egui's hover look).
+fn cta(ui: &egui::Ui, pal: &Palette, text: impl Into<String>) -> egui::Button<'static> {
+    let over = ui.ctx().read_response(ui.next_auto_id()).is_some_and(|r| r.hovered());
+    let fill = if over { pal.cta_hover } else { pal.cta };
+    egui::Button::new(egui::RichText::new(text).color(Color32::WHITE)).fill(fill).stroke(Stroke::new(1.0, fill))
 }
 
 /// A dialog's other buttons beside cta() (Cancel, Close, Browse…), and the Close of the icon picker, the log and a sub
@@ -4457,7 +4461,7 @@ fn confirm(ctx: &egui::Context, pal: &Palette, id: &str, title: &str, body: &str
         ui.label(egui::RichText::new(hint).size(12.0).color(pal.fg_muted));
         ui.add_space(10.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let go = ui.add(cta(pal, action).min_size(vec2(72.0, 26.0)));
+            let go = ui.add(cta(ui, pal, action).min_size(vec2(72.0, 26.0)));
             let cancel = ui.add(plain(pal, "Cancel").min_size(vec2(72.0, 26.0)));
             // a button holds the keyboard focus: Enter presses it, and the terminal under the dialog gets no keys
             if safe { cancel.request_focus() } else { go.request_focus() }
@@ -5313,6 +5317,42 @@ mod tests {
         assert_eq!(super::model_name("claude-opus-5-5"), "Opus 5.5");
         assert_eq!(super::model_name("claude-sonnet-5-20261101"), "Sonnet 5");
         assert_eq!(super::model_name("claude-haiku-5-5"), "Haiku 5.5");
+    }
+
+    /// cta() reads the pointer through the id the button gets next: a wrong id would leave it the same under the pointer
+    #[test]
+    fn a_dialog_button_lightens_under_the_pointer() {
+        use super::*;
+        let (ctx, pal) = (egui::Context::default(), Palette::default());
+        let fills = |pointer: Option<egui::Pos2>| {
+            let events = pointer.map(egui::Event::PointerMoved).into_iter().collect();
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.add_space(40.0);
+                ui.add(cta(ui, &pal, "Add").min_size(vec2(72.0, 26.0)));
+            });
+            out.textures_delta.clear();
+            let mut fills = vec![];
+            for s in &out.shapes {
+                if let egui::epaint::Shape::Rect(r) = &s.shape {
+                    fills.push(r.fill);
+                }
+            }
+            fills
+        };
+        for _ in 0..2 {
+            assert!(fills(None).contains(&pal.cta), "the button isn't the solid green");
+        }
+        let over = Some(egui::pos2(20.0, 53.0));
+        for _ in 0..2 {
+            fills(over);
+        }
+        let now = fills(over);
+        assert!(now.contains(&pal.cta_hover) && !now.contains(&pal.cta), "no lighter green under the pointer: {now:?}");
+        let gone = Some(egui::pos2(300.0, 180.0));
+        fills(gone);
+        let away = fills(gone);
+        assert!(away.contains(&pal.cta) && !away.contains(&pal.cta_hover), "still lighter with the pointer gone: {away:?}");
     }
 }
 
