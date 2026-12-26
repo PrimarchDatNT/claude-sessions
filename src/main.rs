@@ -92,6 +92,11 @@ fn main() -> eframe::Result {
             ptyd::run_daemon();
             return Ok(());
         }
+        // a tab's own process on macOS, started by launchd for the keeper
+        Some("tab") => {
+            ptyd::run_tab();
+            return Ok(());
+        }
         Some("install-hooks") => {
             match hooks::install() {
                 Ok(m) => println!("{m}"),

@@ -9,6 +9,18 @@ are kept as the reasoning behind the choice. Written 2026-12-07.
   lock file): spawns each tab's program on a new PTY (`setsid`, controlling terminal, IUTF8, the app's environment),
   is its parent and reaps it, and keeps the PTY's master open. Socket `ptyd.sock` (0600, in a 0700 folder: the
   folder of `events.jsonl`, or `CSA_PTYD_DIR`). Log `ptyd.log` beside it. It leaves 10 s after the last tab and app.
+- **A job per tab (macOS, 2026-12-27)**: the Dock's Force Quit ends every process in the *coalition* of the app it is
+  asked for, and only launchd makes coalitions: one per job, inherited by all that the job starts. With the tabs
+  started by the keeper they all shared one, so force quitting a hung `qlmanage` that one tab had started ended
+  80 processes: the keeper and all 7 tabs (the window, restarted since, was in another coalition and stayed, empty).
+  Now the keeper has launchd start `claude-sessions tab` for each (`launchctl bootstrap gui/UID` of a plist written for
+  the moment, ~10 ms) and hands it the program, its environment (never in the plist: it holds tokens), the keeper's
+  resource limits and the PTY's slave over a socket named in the job's environment. That process is the program's
+  parent: it tells the pid, then the wait status, and unloads its job. It is the app's own binary and stays the
+  parent, so macOS's privacy grants to the app hold for what the tab runs. Killed (Force Quit), its closed socket
+  ends the session. No job within 2 s, or launchctl failing: the program starts in the keeper as before, and ptyd.log says
+  so. The keeper is still in the coalition of the app that started it: force quitting the app itself ends it, and the
+  tabs with it.
 - **Protocol**: 4-byte length + JSON, fds sent with `SCM_RIGHTS`. Hello (version, keeper pid) · Spawn → sid, pid +
   the master fd and the read end of the session's exit socket · Adopt → every orphaned session (sid, tab id, pid +
   fds) · Close sid → hang up · Bye {keep} → the app is leaving: keep its sessions (restart) or hang them up (quit).

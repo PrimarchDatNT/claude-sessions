@@ -11,6 +11,11 @@
 //!
 //! The keeper is the children's parent: it reaps them, and tells the app through each session's exit socket
 //! (it writes the wait status there and closes it), so the app sees an exit without being the parent.
+//!
+//! On macOS a small process between them is the parent (`claude-sessions tab`, `run_tab`), one per tab, started by
+//! launchd as a job: only a job gets a coalition of its own, and the Dock's Force Quit ends every process in the
+//! coalition of the app it is asked for. In the keeper's, a hung program with a window started in one tab took
+//! every tab with it.
 
 use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite};
@@ -26,7 +31,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -227,6 +232,8 @@ struct Session {
     /// the connection it belongs to; None: orphaned since the Instant
     owner: Option<u64>,
     orphaned: Option<Instant>,
+    /// its program is a job's (macOS), not the keeper's child
+    job: bool,
 }
 
 #[derive(Default)]
@@ -242,6 +249,14 @@ impl Keeper {
         for s in self.sessions.values_mut().filter(|s| s.owner == Some(conn)) {
             s.owner = None;
             s.orphaned = Some(Instant::now());
+        }
+    }
+
+    /// The session's program ended: the app is told its wait status.
+    fn ended(&mut self, sid: u64, status: i32) {
+        if let Some(mut s) = self.sessions.remove(&sid) {
+            let _ = s.exit_w.write_all(&status.to_le_bytes());
+            log(&format!("session {sid} ended ({})", ExitStatus::from_raw(status)));
         }
     }
 }
@@ -349,7 +364,7 @@ fn private(dir: &Path) -> bool {
 }
 
 /// Requests of one app connection; true when it said Bye (its sessions are taken care of).
-fn serve(keeper: &Mutex<Keeper>, conn: u64, sock: &UnixStream, spawned: &Sender<()>) -> bool {
+fn serve(keeper: &Arc<Mutex<Keeper>>, conn: u64, sock: &UnixStream, spawned: &Sender<()>) -> bool {
     // an app that stops reading can't hold the keeper up (answers are sent under its lock)
     let _ = sock.set_write_timeout(Some(Duration::from_secs(3)));
     loop {
@@ -374,15 +389,20 @@ fn serve(keeper: &Mutex<Keeper>, conn: u64, sock: &UnixStream, spawned: &Sender<
             Req::Spawn { tab, program, args, cwd, env, cols, rows } => {
                 // under the lock: the reaper can't miss a child that exits at once
                 let mut k = keeper.lock().unwrap();
-                match spawn_child(&program, &args, &cwd, env, cols, rows) {
-                    Ok((pid, master, exit_r, exit_w)) => {
-                        let sid = k.next_sid;
-                        k.next_sid += 1;
+                let sid = k.next_sid;
+                k.next_sid += 1;
+                match spawn_child(sid, Program { program: program.clone(), args, cwd, env, limits: vec![] }, cols, rows) {
+                    Ok(Spawned { pid, master, exit_r, exit_w, job }) => {
                         let fds = [master.as_raw_fd(), exit_r.as_raw_fd()];
                         let r = send(sock, &Resp::Spawned { sid, pid }, &fds);
-                        k.sessions.insert(sid, Session { tab, pid, master: Some(master), exit_r, exit_w, owner: Some(conn), orphaned: None });
+                        let s = Session { tab, pid, master: Some(master), exit_r, exit_w, owner: Some(conn), orphaned: None, job: job.is_some() };
+                        k.sessions.insert(sid, s);
                         let _ = spawned.send(());
                         log(&format!("spawned session {sid} (tab {tab}), pid {pid}: {program}"));
+                        #[cfg(target_os = "macos")]
+                        if let Some(job) = job {
+                            watch_job(keeper.clone(), sid, job);
+                        }
                         r
                     }
                     Err(e) => send(sock, &Resp::Err { msg: format!("{program}: {e}") }, &[]),
@@ -441,46 +461,309 @@ fn serve(keeper: &Mutex<Keeper>, conn: u64, sock: &UnixStream, spawned: &Sender<
     }
 }
 
-/// Starts `program` on a new PTY as alacritty does (its own session, the PTY as controlling terminal, default
-/// signal handlers, UTF-8 input). Returns its pid, the master, and both ends of its exit socket.
-fn spawn_child(program: &str, args: &[String], cwd: &str, env: Vec<(String, String)>, cols: u16, rows: u16) -> io::Result<(u32, OwnedFd, OwnedFd, UnixStream)> {
+/// What a tab runs. Sent to the tab's process with the PTY's slave, so fields are only ever added, with
+/// `#[serde(default)]`: a keeper starts the binary in place now, which may be a newer build.
+#[derive(Serialize, Deserialize)]
+struct Program {
+    program: String,
+    args: Vec<String>,
+    cwd: String,
+    env: Vec<(String, String)>,
+    /// macOS: the keeper's resource limits (soft, hard), by RLIMIT_ number; launchd gives a job its own (256 open files)
+    #[serde(default)]
+    limits: Vec<(u64, u64)>,
+}
+
+impl Program {
+    /// Starts it on the PTY as alacritty does (its own session, the PTY as controlling terminal, default signal
+    /// handlers).
+    fn start(self, slave: OwnedFd) -> io::Result<Child> {
+        let mut cmd = Command::new(self.program);
+        cmd.args(self.args).env_clear().envs(self.env).env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID");
+        cmd.stdin(slave.try_clone()?).stderr(slave.try_clone()?).stdout(slave.try_clone()?);
+        let slave_fd = slave.as_raw_fd();
+        let cwd = CString::new(self.cwd).ok();
+        let limits = self.limits;
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if let Some(cwd) = &cwd {
+                    libc::chdir(cwd.as_ptr());
+                }
+                if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                for (resource, &(soft, hard)) in limits.iter().enumerate() {
+                    libc::setrlimit(resource as _, &libc::rlimit { rlim_cur: soft as _, rlim_max: hard as _ });
+                }
+                for sig in [libc::SIGCHLD, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGALRM] {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn()
+    }
+}
+
+/// A new PTY of that size, UTF-8 input: the master, the slave.
+fn open_pty(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
     use rustix_openpty::rustix::termios::{self, InputModes, OptionalActions, Winsize};
     let ws = Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
     let pty = rustix_openpty::openpty(None, Some(&ws))?;
-    let (master, slave) = (pty.controller, pty.user);
-    if let Ok(mut t) = termios::tcgetattr(&master) {
+    if let Ok(mut t) = termios::tcgetattr(&pty.controller) {
         t.input_modes.set(InputModes::IUTF8, true);
-        let _ = termios::tcsetattr(&master, OptionalActions::Now, &t);
+        let _ = termios::tcsetattr(&pty.controller, OptionalActions::Now, &t);
     }
-    let mut cmd = Command::new(program);
-    cmd.args(args).env_clear().envs(env).env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID");
-    cmd.stdin(slave.try_clone()?).stderr(slave.try_clone()?).stdout(slave.try_clone()?);
-    let (master_fd, slave_fd) = (master.as_raw_fd(), slave.as_raw_fd());
-    let cwd = CString::new(cwd).ok();
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            if let Some(cwd) = &cwd {
-                libc::chdir(cwd.as_ptr());
-            }
-            if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            libc::close(slave_fd);
-            libc::close(master_fd);
-            for sig in [libc::SIGCHLD, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGALRM] {
-                libc::signal(sig, libc::SIG_DFL);
-            }
-            Ok(())
-        });
-    }
-    let child = cmd.spawn()?;
-    drop(slave);
-    set_nonblocking(master_fd);
+    Ok((pty.controller, pty.user))
+}
+
+/// A program the keeper started.
+struct Spawned {
+    pid: u32,
+    master: OwnedFd,
+    exit_r: OwnedFd,
+    exit_w: UnixStream,
+    /// macOS: the connection to the tab's process, which tells of the program's end; None: the keeper's own child
+    job: Option<UnixStream>,
+}
+
+/// Starts `what` on a new PTY for session `sid`: on macOS in a job of its own, elsewhere (and when launchd takes no
+/// job: no login session, launchctl failing) as the keeper's child.
+fn spawn_child(sid: u64, what: Program, cols: u16, rows: u16) -> io::Result<Spawned> {
+    let (master, slave) = open_pty(cols, rows)?;
+    let (pid, job) = start(sid, what, slave)?;
+    set_nonblocking(master.as_raw_fd());
     let (exit_w, exit_r) = UnixStream::pair()?;
-    Ok((child.id(), master, exit_r.into(), exit_w))
+    Ok(Spawned { pid, master, exit_r: exit_r.into(), exit_w, job })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start(_sid: u64, what: Program, slave: OwnedFd) -> io::Result<(u32, Option<UnixStream>)> {
+    Ok((what.start(slave)?.id(), None))
+}
+
+#[cfg(target_os = "macos")]
+fn start(sid: u64, mut what: Program, slave: OwnedFd) -> io::Result<(u32, Option<UnixStream>)> {
+    match job::connect(sid) {
+        Ok(sock) => {
+            what.limits = job::limits();
+            send(&sock, &what, &[slave.as_raw_fd()])?;
+            drop(slave);
+            match recv(&sock)?.0 {
+                job::Told::Started { pid } => {
+                    sock.set_read_timeout(None)?; // the next word is the program's end
+                    Ok((pid, Some(sock)))
+                }
+                job::Told::Failed { msg } => Err(io::Error::other(msg)),
+                job::Told::Ended { .. } => Err(ErrorKind::InvalidData.into()),
+            }
+        }
+        Err(e) => {
+            log(&format!("session {sid}: no job of its own ({e}), started in the keeper"));
+            Ok((what.start(slave)?.id(), None))
+        }
+    }
+}
+
+/// macOS: a tab's program in a launchd job.
+#[cfg(target_os = "macos")]
+mod job {
+    use super::*;
+
+    /// How long a job may take to start (7 ms on an idle Mac mini). The app waits 3 s for its answer.
+    const START_WITHIN: Duration = Duration::from_secs(2);
+    /// Where the job finds the keeper's socket.
+    const SOCK: &str = "CSA_TAB_SOCK";
+    /// What starts `run_tab`: this binary, or the tests' (`tests::job_exe`).
+    #[cfg(not(test))]
+    const ARGS: &[&str] = &["tab"];
+    #[cfg(not(test))]
+    use std::env::current_exe as exe;
+    #[cfg(test)]
+    use super::tests::{JOB_ARGS as ARGS, job_exe as exe};
+
+    /// What the tab's process tells the keeper.
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "t")]
+    pub enum Told {
+        Started { pid: u32 },
+        Failed { msg: String },
+        /// the program's wait status
+        Ended { status: i32 },
+    }
+
+    /// With the keeper's pid: two keepers (a second app beside the first, the tests) may count from the same start.
+    fn label(sid: u64) -> String {
+        format!("local.claude-sessions.tab.{}.{sid}", std::process::id())
+    }
+
+    fn domain() -> String {
+        format!("gui/{}", unsafe { libc::getuid() })
+    }
+
+    /// Something to read (or an end) on `fd` before `deadline`.
+    fn ready(fd: RawFd, deadline: Instant) -> io::Result<()> {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as libc::c_int;
+            let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            match unsafe { libc::poll(&mut p, 1, left) } {
+                0 => return Err(io::Error::new(ErrorKind::TimedOut, "launchd took too long")),
+                n if n > 0 => return Ok(()),
+                _ if io::Error::last_os_error().kind() == ErrorKind::Interrupted => {}
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
+    }
+
+    /// Starts the job of session `sid`; the connection to its process.
+    pub fn connect(sid: u64) -> io::Result<UnixStream> {
+        // short names: a socket's path holds at most 103 bytes
+        let (path, plist) = (dir().join(format!("t{}", sid % 100_000)), dir().join(format!("t{}.plist", sid % 100_000)));
+        let _ = fs::remove_file(&path);
+        let r = connect_at(sid, &path, &plist);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&plist);
+        if r.is_err() {
+            unload(sid); // it may be loaded, or about to be
+        }
+        r
+    }
+
+    fn connect_at(sid: u64, path: &Path, plist: &Path) -> io::Result<UnixStream> {
+        let deadline = Instant::now() + START_WITHIN;
+        let listener = UnixListener::bind(path)?;
+        fs::write(plist, job_plist(sid, &exe()?, path))?;
+        let mut launchctl = Command::new("launchctl")
+            .args(["bootstrap", &domain()])
+            .arg(plist)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // its exit status goes to the keeper's reaper; what it says is about a failure
+        let mut err = launchctl.stderr.take().ok_or(ErrorKind::BrokenPipe)?;
+        let mut said = vec![];
+        loop {
+            ready(err.as_raw_fd(), deadline)?;
+            let mut buf = [0u8; 512];
+            match err.read(&mut buf)? {
+                0 => break,
+                n => said.extend_from_slice(&buf[..n]),
+            }
+        }
+        if !said.is_empty() {
+            return Err(io::Error::other(String::from_utf8_lossy(&said).trim().to_string()));
+        }
+        ready(listener.as_raw_fd(), deadline)?;
+        let (sock, _) = listener.accept()?;
+        sock.set_nonblocking(false)?;
+        sock.set_read_timeout(Some(START_WITHIN))?;
+        sock.set_write_timeout(Some(START_WITHIN))?;
+        Ok(sock)
+    }
+
+    /// Interactive: launchd slows the CPU and disk of a job of the standard kind. AbandonProcessGroup: what a tab
+    /// leaves running in the background goes on after it, as in any terminal.
+    fn job_plist(sid: u64, exe: &Path, sock: &Path) -> String {
+        let xml = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let args: String =
+            [&*exe.to_string_lossy()].iter().chain(ARGS).map(|a| format!("<string>{}</string>", xml(a))).collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{}</string>
+<key>ProgramArguments</key><array>{args}</array>
+<key>EnvironmentVariables</key><dict><key>{SOCK}</key><string>{}</string></dict>
+<key>RunAtLoad</key><true/>
+<key>ProcessType</key><string>Interactive</string>
+<key>AbandonProcessGroup</key><true/>
+</dict></plist>
+"#,
+            label(sid),
+            xml(&sock.to_string_lossy())
+        )
+    }
+
+    /// This process's resource limits, by RLIMIT_ number.
+    pub fn limits() -> Vec<(u64, u64)> {
+        let get = |resource| {
+            let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            (unsafe { libc::getrlimit(resource, &mut l) } == 0).then_some((l.rlim_cur, l.rlim_max))
+        };
+        (0..=libc::RLIMIT_NOFILE).map_while(get).collect()
+    }
+
+    /// Takes the job of session `sid` out of launchd's list, where it stays after its process was killed.
+    pub fn unload(sid: u64) {
+        unload_label(&label(sid));
+    }
+
+    fn unload_label(label: &str) {
+        let _ = Command::new("launchctl")
+            .args(["bootout", &format!("{}/{label}", domain())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn(); // not waited for: the keeper's reaper takes it, or this process is leaving
+    }
+
+    /// `claude-sessions tab`: the process of one tab's job. Starts the program the keeper sends, tells it the pid,
+    /// waits, tells the wait status, and takes its own job out of launchd's list (launchd names it in
+    /// XPC_SERVICE_NAME). Without a keeper it does the same: the program may run on in the app.
+    pub fn run_tab() {
+        host();
+        if let Ok(label) = std::env::var("XPC_SERVICE_NAME") {
+            unload_label(&label);
+        }
+    }
+
+    fn host() {
+        let Some(path) = std::env::var_os(SOCK) else { return };
+        let Ok(sock) = UnixStream::connect(path) else { return };
+        let Ok((what, fds)) = recv::<Program>(&sock) else { return };
+        let Some(slave) = fds.into_iter().next() else { return };
+        match what.start(slave) {
+            Ok(mut child) => {
+                let _ = send(&sock, &Told::Started { pid: child.id() }, &[]);
+                if let Ok(status) = child.wait() {
+                    let _ = send(&sock, &Told::Ended { status: status.into_raw() }, &[]);
+                }
+            }
+            Err(e) => {
+                let _ = send(&sock, &Told::Failed { msg: e.to_string() }, &[]);
+            }
+        }
+    }
+}
+
+/// `claude-sessions tab`, see `job::run_tab`.
+pub fn run_tab() {
+    #[cfg(target_os = "macos")]
+    job::run_tab();
+}
+
+/// Waits for the end of a program in a job of its own, as `reap` does for the keeper's children.
+#[cfg(target_os = "macos")]
+fn watch_job(keeper: Arc<Mutex<Keeper>>, sid: u64, sock: UnixStream) {
+    std::thread::spawn(move || {
+        let told = recv::<job::Told>(&sock);
+        let mut k = keeper.lock().unwrap();
+        if let Ok((job::Told::Ended { status }, _)) = told {
+            k.ended(sid, status);
+        } else {
+            // the tab's process was killed, with its coalition or alone: nobody can wait for the program any more
+            if let Some(s) = k.sessions.get_mut(&sid) {
+                hang_up(s);
+            }
+            k.ended(sid, libc::SIGKILL);
+            drop(k);
+            job::unload(sid); // it couldn't itself
+        }
+    });
 }
 
 /// Reaps the children; for each, its wait status into the exit socket, then the session is gone.
@@ -490,10 +773,8 @@ fn reap(keeper: Arc<Mutex<Keeper>>, spawned: Receiver<()>) {
         let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
         if pid > 0 {
             let mut k = keeper.lock().unwrap();
-            if let Some(sid) = k.sessions.iter().find(|(_, s)| s.pid == pid as u32).map(|(&sid, _)| sid) {
-                let mut s = k.sessions.remove(&sid).unwrap();
-                let _ = s.exit_w.write_all(&status.to_le_bytes());
-                log(&format!("session {sid} ended ({})", ExitStatus::from_raw(status)));
+            if let Some(sid) = k.sessions.iter().find(|(_, s)| !s.job && s.pid == pid as u32).map(|(&sid, _)| sid) {
+                k.ended(sid, status);
             }
             continue;
         }
@@ -1001,6 +1282,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// Not a test either: the process of a tab's job when the keeper is a test's.
+    #[test]
+    #[ignore]
+    fn tab_process() {
+        run_tab();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) const JOB_ARGS: &[&str] = &["--exact", "ptyd::tests::tab_process", "--ignored", "--nocapture"];
+
+    /// The test binary, copied out of the clone for the tabs' jobs. A job is an app of its own to macOS: started from
+    /// a clone in ~/Desktop or ~/Documents, it put "would like to access files in your Desktop folder" on the
+    /// screen of whoever ran the tests, for every build, and waited for the answer.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn job_exe() -> io::Result<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let exe = std::env::current_exe()?;
+        let m = fs::metadata(&exe)?;
+        let d = std::env::temp_dir().join("csa-ptyd-exe");
+        let copy = d.join(format!("tab-{}-{}", m.ino(), m.mtime()));
+        if !copy.exists() {
+            fs::create_dir_all(&d)?;
+            for old in fs::read_dir(&d)?.flatten() {
+                // an earlier build's; another test's copy in the making is seconds old
+                if old.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(600))) {
+                    let _ = fs::remove_file(old.path());
+                }
+            }
+            let mine = d.join(format!("new-{}", std::process::id()));
+            fs::copy(&exe, &mine)?; // a clone on APFS: no space, no time
+            fs::rename(&mine, &copy)?;
+        }
+        Ok(copy)
+    }
+
     /// A keeper in a folder of its own, in a process of its own.
     /// A test's keeper process, killed when the test ends, passed or not (else it would outlive the run).
     pub(crate) struct TestKeeper(std::process::Child);
@@ -1033,8 +1349,13 @@ pub(crate) mod tests {
     }
 
     fn keeper_in(d: &Path) -> TestKeeper {
+        keeper_with(d, &[])
+    }
+
+    fn keeper_with(d: &Path, env: &[(&str, &str)]) -> TestKeeper {
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "ptyd::tests::keeper_process", "--ignored", "--nocapture"])
+            .envs(env.iter().copied())
             .env("CSA_PTYD_DIR", d)
             .env("CSA_PTYD_FOREGROUND", "1")
             .stdout(Stdio::null())
@@ -1248,6 +1569,161 @@ pub(crate) mod tests {
         let exited = std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(5)).ok()).any(|e| matches!(e, TermEvent::Exit));
         assert!(exited, "the program's exit wasn't seen");
         assert!(screen(&term).contains("got hello"), "{:?}", screen(&term));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The coalition a process is in (macOS). The Dock's Force Quit ends the whole coalition of the app it is
+    /// asked for, so what shares one dies together.
+    #[cfg(target_os = "macos")]
+    fn coalition(pid: u32) -> u64 {
+        const PROC_PIDCOALITIONINFO: libc::c_int = 20; // proc_info_private.h: two ids (resource, jetsam) + reserved
+        let mut info = [0u64; 5];
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        let n = unsafe { libc::proc_pidinfo(pid as libc::c_int, PROC_PIDCOALITIONINFO, 0, info.as_mut_ptr().cast(), size) };
+        assert!(n > 0 && info[0] != 0, "no coalition of {pid}: {}", io::Error::last_os_error());
+        info[0]
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn alive(pid: u32) -> bool {
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn job_loaded(keeper: &TestKeeper, sid: u64) -> bool {
+        let list = Command::new("launchctl").arg("list").output().unwrap();
+        String::from_utf8_lossy(&list.stdout).contains(&format!("local.claude-sessions.tab.{}.{sid}", keeper.id()))
+    }
+
+    /// A program with a window started in one tab and force quit in the Dock took every tab, the keeper and what
+    /// they ran with it (27-12-2026: a hung qlmanage).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn each_tab_has_a_coalition_of_its_own() {
+        let (d, keeper) = start_keeper("coalition");
+        let app = connect(&d);
+        let (_, one) = sleeper(&app);
+        let (_, two) = sleeper(&app);
+        let (k, a, b) = (coalition(keeper.id()), coalition(one.pid), coalition(two.pid));
+        assert!(a != b && a != k && b != k, "keeper {k}, tabs {a} and {b}");
+        app.bye(false);
+        drop(keeper); // or it writes its log into the folder being removed
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Everything of one tab's coalition killed: that tab ends and its job is gone, the other tab goes on.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_killed_coalition_ends_only_its_tab() {
+        let (d, keeper) = start_keeper("killed");
+        let app = connect(&d);
+        let (sid, one) = sleeper(&app);
+        let (_, two) = sleeper(&app);
+        assert!(job_loaded(&keeper, sid));
+        let mine = coalition(one.pid);
+        // never the coalition this test runs in: it may hold the user's own sessions
+        assert_ne!(mine, coalition(std::process::id()));
+        let out = Command::new("ps").args(["-axo", "pid="]).output().unwrap();
+        let pids = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse::<libc::pid_t>().ok()).collect::<Vec<_>>();
+        let of_tab: Vec<_> = pids
+            .into_iter()
+            .filter(|&p| {
+                let mut info = [0u64; 5];
+                (unsafe { libc::proc_pidinfo(p, 20, 0, info.as_mut_ptr().cast(), std::mem::size_of_val(&info) as libc::c_int) }) > 0 && info[0] == mine
+            })
+            .collect();
+        assert!(of_tab.contains(&(one.pid as libc::pid_t)) && !of_tab.contains(&(two.pid as libc::pid_t)), "{of_tab:?}");
+        for p in of_tab {
+            unsafe { libc::kill(p, libc::SIGKILL) };
+        }
+        let mut status = vec![];
+        one.exit.try_clone().unwrap().read_to_end(&mut status).or_else(|e| if e.kind() == ErrorKind::WouldBlock { Ok(0) } else { Err(e) }).unwrap();
+        wait_until("the tab's end was not told", || {
+            let _ = (&one.exit).read_to_end(&mut status);
+            status.len() == 4
+        });
+        assert!(ExitStatus::from_raw(i32::from_le_bytes(status[..4].try_into().unwrap())).signal().is_some());
+        wait_until("the killed tab's job is still loaded", || !job_loaded(&keeper, sid));
+        assert!(alive(two.pid), "the other tab died too");
+        app.bye(false);
+        drop(keeper); // or it writes its log into the folder being removed
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The keeper killed: the tab's job doesn't stay in launchd's list once its program ended.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_dead_keeper_leaves_no_job() {
+        let (d, mut keeper) = start_keeper("nokeeper");
+        let app = connect(&d);
+        let (sid, pty) = sleeper(&app);
+        assert!(job_loaded(&keeper, sid));
+        keeper.kill().unwrap();
+        keeper.wait().unwrap();
+        unsafe { libc::kill(pty.pid as libc::pid_t, libc::SIGKILL) };
+        wait_until("the job is still loaded", || !job_loaded(&keeper, sid));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// What a tab's program starts with is what the app sent: folder, environment (nothing of the job's), limits;
+    /// and what it leaves running in the background outlives it, as before. Its job goes with it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_tab_in_a_job_runs_as_it_did() {
+        let (d, keeper) = start_keeper("same");
+        let d = d.canonicalize().unwrap();
+        let app = connect(&d);
+        let script = "pwd > out; env | cut -d= -f1 | sort | tr '\\n' ' ' >> out; echo >> out; ulimit -n >> out; umask >> out; tty >> out; nohup sleep 600 >/dev/null 2>&1 & echo $! > bg.tmp; mv bg.tmp bg; exit 3";
+        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string()), ("ONLY".to_string(), "this".to_string())];
+        let (sid, pty) = app.spawn(1, "/bin/sh", &["-c".into(), script.into()], d.to_str().unwrap(), env, (80, 24)).unwrap();
+        wait_until("the script didn't finish", || d.join("bg").exists() && !alive(pty.pid));
+        let out = fs::read_to_string(d.join("out")).unwrap();
+        let line: Vec<&str> = out.lines().collect();
+        assert_eq!(line[0], d.to_str().unwrap());
+        assert_eq!(line[1].split_whitespace().collect::<Vec<_>>(), ["ONLY", "PATH", "PWD", "SHLVL", "_"], "{out}");
+        let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
+        let here = if lim.rlim_cur == libc::RLIM_INFINITY { "unlimited".into() } else { lim.rlim_cur.to_string() };
+        assert_eq!(line[2], here, "the limit on open files is the keeper's");
+        assert!(line[4].starts_with("/dev/ttys"), "{out}");
+        let bg: u32 = fs::read_to_string(d.join("bg")).unwrap().trim().parse().unwrap();
+        wait_until("the tab's job is still loaded after its program ended", || !job_loaded(&keeper, sid));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(alive(bg), "the program it left in the background died with the tab");
+        unsafe { libc::kill(bg as libc::pid_t, libc::SIGKILL) };
+        app.bye(false);
+        drop(keeper); // or it writes its log into the folder being removed
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Where launchd takes no job (no login session, launchctl failing) a tab still starts, as the keeper's child.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn without_launchd_a_tab_starts_in_the_keeper() {
+        let d = std::env::temp_dir().join(format!("csa-ptyd-nojob-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let fake = d.join("launchctl");
+        fs::write(&fake, "#!/bin/sh\necho 'Bootstrap failed: 5: Input/output error' >&2\nexit 5\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let keeper = keeper_with(&d, &[("PATH", d.to_str().unwrap())]);
+        let app = connect(&d);
+        let t = Instant::now();
+        let (_, pty) = sleeper(&app);
+        assert!(t.elapsed() < Duration::from_secs(1), "waited {:?} for a job that had failed", t.elapsed());
+        assert_eq!(coalition(pty.pid), coalition(keeper.id()));
+        app.bye(false);
+        wait_until("the tab outlived the quit", || !alive(pty.pid));
+        drop(keeper); // or it writes its log into the folder being removed
         let _ = fs::remove_dir_all(&d);
     }
 
