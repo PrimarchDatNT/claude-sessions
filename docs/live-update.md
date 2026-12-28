@@ -18,14 +18,19 @@ are kept as the reasoning behind the choice. Written 2026-12-07.
   resource limits and the PTY's slave over a socket named in the job's environment. That process is the program's
   parent: it tells the pid, then the wait status, and unloads its job. It is the app's own binary and stays the
   parent, so macOS's privacy grants to the app hold for what the tab runs. Killed (Force Quit), its closed socket
-  ends the session. No job within 2 s, or launchctl failing: the program starts in the keeper as before, and ptyd.log says
-  so. The keeper is still in the coalition of the app that started it: force quitting the app itself ends it, and the
+  ends the session. The job has 2.5 s in all to connect and start the program (the app waits 3 s). launchctl failing,
+  no connection in time, or the program not sent: the job is unloaded, the program starts in the keeper as before, and
+  ptyd.log says so. No word of the start after the program was sent: the job is unloaded, the PTY closed (hanging up
+  what may have started) and the app runs the tab itself. The job's program gets the keeper's umask, read at start.
+  The keeper is still in the coalition of the app that started it: force quitting the app itself ends it, and the
   tabs with it.
 - **Protocol**: 4-byte length + JSON, fds sent with `SCM_RIGHTS`. Hello (version, keeper pid) · Spawn → sid, pid +
   the master fd and the read end of the session's exit socket · Adopt → every orphaned session (sid, tab id, pid +
   fds) · Close sid → hang up · Bye {keep} → the app is leaving: keep its sessions (restart) or hang them up (quit).
   An app that disconnects without Bye (a crash) leaves its sessions orphaned; orphans not adopted within 15 min are
   hung up. Claim sids (version 2) → these sessions are this connection's again (after the app's connection broke).
+  A Spawn whose answer can't be sent (the app gave up waiting, or is gone) is hung up at once, never left to be
+  adopted: the app runs that tab itself.
   Session ids start at the keeper's start time in ms × 1000, so a keeper never reuses another's.
 - **Compatibility rule**: requests and answers are only ever added (new fields `#[serde(default)]`), never changed
   or removed; `VERSION` goes up by one per added request, and the app sends a request only to a keeper whose

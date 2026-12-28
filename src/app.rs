@@ -4432,7 +4432,7 @@ fn pick_row(ui: &mut egui::Ui, pal: &Palette, on: Option<bool>, title: &str, sub
     resp
 }
 
-/// A dialog's action button (Quit, Delete, Add, Open…): white text on a solid green, lighter under the pointer.
+/// A dialog's action button (Quit, Delete, Add, Open…): white text on a solid green, darker under the pointer.
 /// Add it to `ui` right away: the pointer is read from the last frame's response of the next widget there, as egui
 /// itself styles a button (a set fill replaces egui's hover look).
 fn cta(ui: &egui::Ui, pal: &Palette, text: impl Into<String>) -> egui::Button<'static> {
@@ -5348,11 +5348,11 @@ mod tests {
             fills(over);
         }
         let now = fills(over);
-        assert!(now.contains(&pal.cta_hover) && !now.contains(&pal.cta), "no lighter green under the pointer: {now:?}");
+        assert!(now.contains(&pal.cta_hover) && !now.contains(&pal.cta), "no darker green under the pointer: {now:?}");
         let gone = Some(egui::pos2(300.0, 180.0));
         fills(gone);
         let away = fills(gone);
-        assert!(away.contains(&pal.cta) && !away.contains(&pal.cta_hover), "still lighter with the pointer gone: {away:?}");
+        assert!(away.contains(&pal.cta) && !away.contains(&pal.cta_hover), "still darker with the pointer gone: {away:?}");
     }
 }
 

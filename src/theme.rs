@@ -61,7 +61,7 @@ impl Default for Palette {
             danger: hex(0xf28b82),
             accent: hex(0x41c77c),
             cta: hex(0x1c874b),
-            cta_hover: hex(0x229a57),
+            cta_hover: hex(0x156a3a), // darker: nothing lighter than cta holds 4.5:1
             run: hex(0x41c77c), // green, as the accent: a running Claude
             wait: hex(0xe8b33c),
             bg_work: hex(0x6aaef0), // blue
@@ -224,6 +224,24 @@ pub fn apply(ctx: &egui::Context, pal: &Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// White on a dialog's action button can be read (WCAG 4.5:1), under the pointer too, which shows.
+    #[test]
+    fn white_text_on_the_action_button_has_contrast() {
+        let lum = |c: Color32| {
+            let lin = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let ratio = |a, b| (lum(a).max(lum(b)) + 0.05) / (lum(a).min(lum(b)) + 0.05);
+        let p = Palette::default();
+        for fill in [p.cta, p.cta_hover] {
+            assert!(ratio(Color32::WHITE, fill) >= 4.5, "{fill:?}: {:.2}", ratio(Color32::WHITE, fill));
+        }
+        assert!(ratio(p.cta, p.cta_hover) >= 1.3, "the hover color looks like the normal one");
+    }
 
     /// The UI font is Medium also when it is a variable font (fontconfig gives the one file for every weight)
     #[test]

@@ -279,6 +279,10 @@ fn log(line: &str) {
     }
 }
 
+/// The keeper's umask, for the programs that don't start as its children.
+#[cfg(target_os = "macos")]
+static UMASK: OnceLock<u32> = OnceLock::new();
+
 /// `claude-sessions ptyd`. Started by the app (`Client::connect`); returns at once when a keeper already runs.
 pub fn run_daemon() {
     let dir = dir();
@@ -296,6 +300,13 @@ pub fn run_daemon() {
         }
     }
     let _ = std::env::set_current_dir("/");
+    // only setting it reads it: now, while no other thread can create a file in between
+    #[cfg(target_os = "macos")]
+    let _ = UMASK.set(unsafe {
+        let mask = libc::umask(0o077);
+        libc::umask(mask);
+        mask as u32
+    });
     // one keeper: a second one finds the lock taken and leaves (after a moment: the one holding it may be
     // exiting just now)
     let Ok(lock) = File::create(dir.join("ptyd.lock")) else { return };
@@ -391,7 +402,7 @@ fn serve(keeper: &Arc<Mutex<Keeper>>, conn: u64, sock: &UnixStream, spawned: &Se
                 let mut k = keeper.lock().unwrap();
                 let sid = k.next_sid;
                 k.next_sid += 1;
-                match spawn_child(sid, Program { program: program.clone(), args, cwd, env, limits: vec![] }, cols, rows) {
+                match spawn_child(sid, Program { program: program.clone(), args, cwd, env, limits: vec![], umask: None }, cols, rows) {
                     Ok(Spawned { pid, master, exit_r, exit_w, job }) => {
                         let fds = [master.as_raw_fd(), exit_r.as_raw_fd()];
                         let r = send(sock, &Resp::Spawned { sid, pid }, &fds);
@@ -399,6 +410,12 @@ fn serve(keeper: &Arc<Mutex<Keeper>>, conn: u64, sock: &UnixStream, spawned: &Se
                         k.sessions.insert(sid, s);
                         let _ = spawned.send(());
                         log(&format!("spawned session {sid} (tab {tab}), pid {pid}: {program}"));
+                        // the app gave up waiting (it runs the tab itself) or is gone: kept as an orphan, this one
+                        // would be a second claude on the same conversation
+                        if let (Err(e), Some(s)) = (&r, k.sessions.get_mut(&sid)) {
+                            log(&format!("session {sid}: the app didn't get the answer ({e}), hanging up"));
+                            hang_up(s);
+                        }
                         #[cfg(target_os = "macos")]
                         if let Some(job) = job {
                             watch_job(keeper.clone(), sid, job);
@@ -472,6 +489,9 @@ struct Program {
     /// macOS: the keeper's resource limits (soft, hard), by RLIMIT_ number; launchd gives a job its own (256 open files)
     #[serde(default)]
     limits: Vec<(u64, u64)>,
+    /// macOS: the keeper's umask; launchd gives a job its own
+    #[serde(default)]
+    umask: Option<u32>,
 }
 
 impl Program {
@@ -484,6 +504,7 @@ impl Program {
         let slave_fd = slave.as_raw_fd();
         let cwd = CString::new(self.cwd).ok();
         let limits = self.limits;
+        let umask = self.umask;
         unsafe {
             cmd.pre_exec(move || {
                 if libc::setsid() == -1 {
@@ -494,6 +515,9 @@ impl Program {
                 }
                 if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) != 0 {
                     return Err(io::Error::last_os_error());
+                }
+                if let Some(mask) = umask {
+                    libc::umask(mask as libc::mode_t);
                 }
                 for (resource, &(soft, hard)) in limits.iter().enumerate() {
                     libc::setrlimit(resource as _, &libc::rlimit { rlim_cur: soft as _, rlim_max: hard as _ });
@@ -547,25 +571,30 @@ fn start(_sid: u64, what: Program, slave: OwnedFd) -> io::Result<(u32, Option<Un
 
 #[cfg(target_os = "macos")]
 fn start(sid: u64, mut what: Program, slave: OwnedFd) -> io::Result<(u32, Option<UnixStream>)> {
-    match job::connect(sid) {
+    // one deadline for the whole start: the app waits ANSWER_WITHIN for the answer, then runs the tab itself
+    let deadline = Instant::now() + job::START_WITHIN;
+    let e = match job::connect(sid, deadline) {
         Ok(sock) => {
             what.limits = job::limits();
-            send(&sock, &what, &[slave.as_raw_fd()])?;
-            drop(slave);
-            match recv(&sock)?.0 {
-                job::Told::Started { pid } => {
-                    sock.set_read_timeout(None)?; // the next word is the program's end
-                    Ok((pid, Some(sock)))
+            what.umask = UMASK.get().copied();
+            match send(&sock, &what, &[slave.as_raw_fd()]) {
+                Ok(()) => {
+                    drop(slave);
+                    // on an error the caller drops the PTY's master, which hangs up what the job may have started
+                    let pid = job::started(&sock, deadline).inspect_err(|_| job::unload(sid))?;
+                    return Ok((pid, Some(sock)));
                 }
-                job::Told::Failed { msg } => Err(io::Error::other(msg)),
-                job::Told::Ended { .. } => Err(ErrorKind::InvalidData.into()),
+                // it never got the whole program, so it can't have started it
+                Err(e) => {
+                    job::unload(sid);
+                    e
+                }
             }
         }
-        Err(e) => {
-            log(&format!("session {sid}: no job of its own ({e}), started in the keeper"));
-            Ok((what.start(slave)?.id(), None))
-        }
-    }
+        Err(e) => e,
+    };
+    log(&format!("session {sid}: no job of its own ({e}), started in the keeper"));
+    Ok((what.start(slave)?.id(), None))
 }
 
 /// macOS: a tab's program in a launchd job.
@@ -573,8 +602,9 @@ fn start(sid: u64, mut what: Program, slave: OwnedFd) -> io::Result<(u32, Option
 mod job {
     use super::*;
 
-    /// How long a job may take to start (7 ms on an idle Mac mini). The app waits 3 s for its answer.
-    const START_WITHIN: Duration = Duration::from_secs(2);
+    /// How long a job may take to start and to start its program (7 ms on an idle Mac mini). The app waits 3 s
+    /// for its answer.
+    pub const START_WITHIN: Duration = Duration::from_millis(2500);
     /// Where the job finds the keeper's socket.
     const SOCK: &str = "CSA_TAB_SOCK";
     /// What starts `run_tab`: this binary, or the tests' (`tests::job_exe`).
@@ -619,11 +649,11 @@ mod job {
     }
 
     /// Starts the job of session `sid`; the connection to its process.
-    pub fn connect(sid: u64) -> io::Result<UnixStream> {
+    pub fn connect(sid: u64, deadline: Instant) -> io::Result<UnixStream> {
         // short names: a socket's path holds at most 103 bytes
         let (path, plist) = (dir().join(format!("t{}", sid % 100_000)), dir().join(format!("t{}.plist", sid % 100_000)));
         let _ = fs::remove_file(&path);
-        let r = connect_at(sid, &path, &plist);
+        let r = connect_at(sid, &path, &plist, deadline);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&plist);
         if r.is_err() {
@@ -632,8 +662,7 @@ mod job {
         r
     }
 
-    fn connect_at(sid: u64, path: &Path, plist: &Path) -> io::Result<UnixStream> {
-        let deadline = Instant::now() + START_WITHIN;
+    fn connect_at(sid: u64, path: &Path, plist: &Path, deadline: Instant) -> io::Result<UnixStream> {
         let listener = UnixListener::bind(path)?;
         fs::write(plist, job_plist(sid, &exe()?, path))?;
         let mut launchctl = Command::new("launchctl")
@@ -660,9 +689,24 @@ mod job {
         ready(listener.as_raw_fd(), deadline)?;
         let (sock, _) = listener.accept()?;
         sock.set_nonblocking(false)?;
-        sock.set_read_timeout(Some(START_WITHIN))?;
-        sock.set_write_timeout(Some(START_WITHIN))?;
+        // what is left of the time (a timeout of zero is an error)
+        let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        sock.set_read_timeout(Some(left))?;
+        sock.set_write_timeout(Some(left))?;
         Ok(sock)
+    }
+
+    /// The pid of the program the job was sent, once it says it started it.
+    pub fn started(sock: &UnixStream, deadline: Instant) -> io::Result<u32> {
+        ready(sock.as_raw_fd(), deadline)?;
+        match recv(sock)?.0 {
+            Told::Started { pid } => {
+                sock.set_read_timeout(None)?; // the next word is the program's end
+                Ok(pid)
+            }
+            Told::Failed { msg } => Err(io::Error::other(msg)),
+            Told::Ended { .. } => Err(ErrorKind::InvalidData.into()),
+        }
     }
 
     /// Interactive: launchd slows the CPU and disk of a job of the standard kind. AbandonProcessGroup: what a tab
@@ -1353,7 +1397,15 @@ pub(crate) mod tests {
     }
 
     fn keeper_with(d: &Path, env: &[(&str, &str)]) -> TestKeeper {
-        let child = Command::new(std::env::current_exe().unwrap())
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        // a umask of its own: launchd's is 022, what a job's program would get by itself
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::umask(0o027);
+                Ok(())
+            });
+        }
+        let child = cmd
             .args(["--exact", "ptyd::tests::keeper_process", "--ignored", "--nocapture"])
             .envs(env.iter().copied())
             .env("CSA_PTYD_DIR", d)
@@ -1510,6 +1562,54 @@ pub(crate) mod tests {
         let _ = keeper.kill();
         let _ = keeper.wait();
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The app gave up on a Spawn (no answer in time: it runs the tab itself) or died before the answer: the
+    /// program the keeper started is hung up, not kept for the next app. The app's end stops reading before it
+    /// asks, so the answer fails however fast the keeper is.
+    #[test]
+    fn a_spawn_nobody_waits_for_is_hung_up() {
+        let (d, keeper) = start_keeper("gone");
+        let other = connect(&d);
+        let sock = UnixStream::connect(d.join("ptyd.sock")).unwrap();
+        sock.shutdown(std::net::Shutdown::Read).unwrap();
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        let req = Req::Spawn { tab: 1, program: "/bin/sleep".into(), args: vec!["600".into()], cwd: "/".into(), env, cols: 80, rows: 24 };
+        send(&sock, &req, &[]).unwrap();
+        drop(sock);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let log = loop {
+            let log = fs::read_to_string(d.join("ptyd.log")).unwrap_or_default();
+            if log.contains(" ended (") {
+                break log;
+            }
+            assert!(Instant::now() < deadline, "the program goes on: {log}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(log.contains("didn't get the answer") && log.contains("SIGHUP"), "{log}");
+        assert!(other.adopt().unwrap().is_empty(), "left to be adopted");
+        drop(keeper); // or it writes its log into the folder being removed
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The umask sent with a program is the one it runs with (macOS: a job's would be launchd's).
+    #[test]
+    fn a_program_starts_with_the_umask_sent() {
+        let (_master, slave) = open_pty(80, 24).unwrap();
+        let out = std::env::temp_dir().join(format!("csa-ptyd-umask-{}", std::process::id()));
+        let script = format!("umask > '{}'", out.display());
+        let what = Program {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script],
+            cwd: "/".into(),
+            env: vec![],
+            limits: vec![],
+            umask: Some(0o027),
+        };
+        assert!(what.start(slave).unwrap().wait().unwrap().success());
+        let got = fs::read_to_string(&out).unwrap();
+        let _ = fs::remove_file(&out);
+        assert_eq!(u32::from_str_radix(got.trim(), 8), Ok(0o027), "{got:?}");
     }
 
     /// A normal quit (Bye without keep) hangs the sessions up, as closing the window always did.
@@ -1694,6 +1794,7 @@ pub(crate) mod tests {
         unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
         let here = if lim.rlim_cur == libc::RLIM_INFINITY { "unlimited".into() } else { lim.rlim_cur.to_string() };
         assert_eq!(line[2], here, "the limit on open files is the keeper's");
+        assert_eq!(u32::from_str_radix(line[3], 8), Ok(0o027), "the umask is the keeper's: {out}");
         assert!(line[4].starts_with("/dev/ttys"), "{out}");
         let bg: u32 = fs::read_to_string(d.join("bg")).unwrap().trim().parse().unwrap();
         wait_until("the tab's job is still loaded after its program ended", || !job_loaded(&keeper, sid));
