@@ -1049,6 +1049,55 @@ fn unexpected(r: Resp) -> io::Error {
     }
 }
 
+/// Runs `exe ptyd`; its first process forks the keeper and returns at once. On Linux through `scope`
+/// (systemd-run), in a scope of the user's systemd: in the login session's own, a logout that ends what the
+/// session left running (TRE, logind's KillUserProcesses) took the keeper and every tab. OOMPolicy: by default a
+/// process killed for memory takes its whole scope with it, so one tab's would end them all. No systemd there, one
+/// before 253, or no answer: in the session, as before, and why is returned.
+fn run_keeper(exe: &Path, scope: &str) -> io::Result<Option<String>> {
+    let spawn = |mut cmd: Command| {
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        cmd.spawn()
+    };
+    let mut why = None;
+    if cfg!(target_os = "linux") {
+        let mut cmd = Command::new(scope);
+        cmd.args(["--user", "--scope", "--quiet", "--collect", "--description=claude-sessions PTY keeper", "-p", "OOMPolicy=continue", "--"]);
+        cmd.arg(exe).arg("ptyd");
+        why = match spawn(cmd).and_then(|child| wait_within(child, Duration::from_secs(2))) {
+            Ok(s) if s.success() => return Ok(None),
+            Ok(s) => Some(s.to_string()),
+            Err(e) => Some(e.to_string()),
+        };
+    }
+    let mut cmd = Command::new(exe);
+    cmd.arg("ptyd");
+    spawn(cmd)?.wait()?;
+    Ok(why)
+}
+
+/// Waits for `child` to end, at most `d`; then it is killed.
+fn wait_within(mut child: Child, d: Duration) -> io::Result<ExitStatus> {
+    let deadline = Instant::now() + d;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 impl Client {
     fn new(path: PathBuf, can_start: bool, answer_within: Duration) -> Self {
         Client { path, can_start, answer_within, conn: Mutex::default(), pid: AtomicU32::new(0), held: Mutex::default() }
@@ -1067,16 +1116,9 @@ impl Client {
             Err(_) => {
                 // the binary this app started from: after an update the new one, never the "(deleted)" old path
                 let exe = EXE.get().and_then(Option::as_ref).map(|(p, _)| p.clone()).map_or_else(std::env::current_exe, Ok)?;
-                let mut cmd = Command::new(exe);
-                cmd.arg("ptyd").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                unsafe {
-                    cmd.pre_exec(|| {
-                        libc::setsid();
-                        Ok(())
-                    });
+                if let Some(why) = run_keeper(&exe, "systemd-run")? {
+                    log(&format!("no systemd scope ({why}): the keeper stays in the login session and may end with it"));
                 }
-                // the first keeper process forks the real one and returns at once
-                cmd.spawn()?.wait()?;
                 let deadline = Instant::now() + Duration::from_secs(3);
                 loop {
                     match UnixStream::connect(&self.path) {
@@ -1231,11 +1273,13 @@ pub fn exe_changed() -> bool {
     EXE.get().and_then(Option::as_ref).is_some_and(|(path, at)| stamp(path).is_some_and(|now| now != *at) && settled(path))
 }
 
-/// After the window closed: a quit hangs up the sessions; a restart keeps them and runs the new binary.
-pub fn finish() {
+/// After the window closed: a quit hangs up the sessions; a restart keeps them and runs the new binary. `lost`:
+/// the window ended by an error, its display gone (logged out, the compositor crashed). Nobody quit, so they are
+/// kept for the next start.
+pub fn finish(lost: bool) {
     let restart = RESTART.load(Ordering::Relaxed);
     if let Some(c) = connected() {
-        c.bye(restart);
+        c.bye(restart || lost);
     }
     if let Some((path, _)) = restart.then(|| EXE.get().and_then(Option::as_ref)).flatten() {
         let e = Command::new(path).args(std::env::args_os().skip(1)).exec();
@@ -1610,6 +1654,56 @@ pub(crate) mod tests {
         let got = fs::read_to_string(&out).unwrap();
         let _ = fs::remove_file(&out);
         assert_eq!(u32::from_str_radix(got.trim(), 8), Ok(0o027), "{got:?}");
+    }
+
+    /// Logging out took the window's display, and the app then hung every tab up as if the person had quit.
+    #[test]
+    fn a_lost_display_keeps_the_sessions() {
+        let (d, keeper) = start_keeper("lost");
+        let app = connect(&d);
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        let (sid, _pty) = app.spawn(1, "/bin/sh", &["-c".into(), "sleep 60".into()], "/", env, (80, 24)).unwrap();
+        assert!(CLIENT.set(Some(app)).is_ok(), "only this test has a keeper for the whole process");
+        finish(true);
+        let next = connect(&d);
+        assert_eq!(next.adopt().unwrap().iter().map(|a| a.sid).collect::<Vec<_>>(), [sid]);
+        next.bye(false);
+        drop(keeper); // or it writes its log into the folder being removed
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// In the login session's scope the keeper ended with the session. Where systemd-run can't make a scope, or
+    /// doesn't answer, the keeper starts all the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_keeper_runs_outside_the_login_session() {
+        let d = std::env::temp_dir().join(format!("csa-ptyd-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let script = |name: &str, body: &str| {
+            let p = d.join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let exe = script("keeper", "echo \"$1\" >\"${0%/*}/ran\"; cat /proc/self/cgroup >>\"${0%/*}/ran\"");
+        let hung = script("hung", "exec sleep 60");
+        let ran_by = |scope: &str| {
+            let _ = fs::remove_file(d.join("ran"));
+            let why = run_keeper(&exe, scope).unwrap();
+            (fs::read_to_string(d.join("ran")).unwrap(), why)
+        };
+        let here = format!("ptyd\n{}", fs::read_to_string("/proc/self/cgroup").unwrap());
+        for scope in ["false", "/no/such/systemd-run", hung.to_str().unwrap()] {
+            let (ran, why) = ran_by(scope);
+            assert!(ran == here && why.is_some(), "{scope}: {ran} {why:?}");
+        }
+        // a machine without a user's systemd (a container, CI) has no scope to give
+        if Command::new("systemd-run").args(["--user", "--scope", "--quiet", "true"]).status().is_ok_and(|s| s.success()) {
+            let (ran, why) = ran_by("systemd-run");
+            assert!(ran.starts_with("ptyd\n") && ran.trim_end().ends_with(".scope") && ran != here && why.is_none(), "{ran} {why:?}");
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// A normal quit (Bye without keep) hangs the sessions up, as closing the window always did.

@@ -24,6 +24,14 @@ are kept as the reasoning behind the choice. Written 2026-12-07.
   what may have started) and the app runs the tab itself. The job's program gets the keeper's umask, read at start.
   The keeper is still in the coalition of the app that started it: force quitting the app itself ends it, and the
   tabs with it.
+- **A scope of its own (Linux, 2026-12-28)**: started by the app, the keeper sat in the login session's scope
+  (`session-N.scope`). TRE since 0.71 ends what is left there at logout, as logind's `KillUserProcesses=yes` does, and
+  with it the keeper and every tab. The app now starts it through `systemd-run --user --scope` (~15 ms), under the
+  user's systemd, which goes on while the person lingers (`loginctl enable-linger`) or has another session. The scope has
+  `OOMPolicy=continue`: by default systemd stops a whole scope once the kernel kills one of its processes for memory. No
+  systemd (or before 253), or no answer within 2 s: the keeper starts in the session as before, and ptyd.log says so. A
+  window that ends by an error (its display went away) says Bye {keep}: it used to hang the tabs up like a quit. A
+  keeper an older build started stays where it is, in that login's session, until its last tab closes.
 - **Protocol**: 4-byte length + JSON, fds sent with `SCM_RIGHTS`. Hello (version, keeper pid) · Spawn → sid, pid +
   the master fd and the read end of the session's exit socket · Adopt → every orphaned session (sid, tab id, pid +
   fds) · Close sid → hang up · Bye {keep} → the app is leaving: keep its sessions (restart) or hang them up (quit).

@@ -222,9 +222,9 @@ fn main() -> eframe::Result {
             break run;
         }
     };
-    // a quit hangs up the sessions; a restart keeps them and runs the new build (a crash never gets here: the
-    // keeper keeps them for the next start)
-    ptyd::finish();
+    // a quit hangs up the sessions; a restart keeps them and runs the new build; a window whose display went away
+    // (a logout) keeps them for the next start (as does a crash, which never gets here)
+    ptyd::finish(result.is_err());
     result
 }
 

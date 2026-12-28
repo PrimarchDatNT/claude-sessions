@@ -171,13 +171,15 @@ Ctrl+PgUp/PgDn prev/next · Ctrl+Shift+B tree · Shift+PgUp/PgDn scrollback · C
   program and holds its PTY; the app gets the PTY's fd over a Unix socket and reads and writes it directly. When a new build
   replaces the binary, the status bar offers "New build · Restart": every tab keeps running (Claude mid-turn included) and
   comes back with its screen, scrollback and state. After a crash the next start takes the tabs back too (the program redraws
-  its screen; the scrollback from before is lost); tabs nobody takes back within 15 min are hung up (a tab the keeper didn't answer for in time runs inside the app, and the keeper hangs
-  up what it had started). The keeper leaves when no
-  tab is left. On macOS each tab runs in a launchd job of its own (`claude-sessions tab`, listed by `launchctl list` as
-  `local.claude-sessions.tab.…` while it runs), so Force Quit in the Dock on something a tab started ends that tab at most. A keeper
-  started by an older build keeps running after "New build · Restart" and starts tabs as that build did until it exits
-  (10 s after the last tab and app are gone): coming from a build without the jobs, Force Quit can still end all the tabs
-  until then. Its log: $XDG_RUNTIME_DIR/claude-sessions/ptyd.log. Design notes: [live-update.md](live-update.md).
+  its screen; the scrollback from before is lost), and so does the first start after logging out and in again (Linux, with
+  `loginctl enable-linger` if it was the last session); tabs nobody takes back within 15 min are hung up (a tab the keeper didn't answer for in time runs inside the app, and the keeper hangs
+  up what it had started). The keeper leaves when no tab is left. On Linux it runs in a systemd scope of the user
+  (`systemctl --user list-units --type=scope`), outside the login session, so a desktop that ends what a session left at
+  logout (TRE does) spares it. On macOS each tab runs in a launchd job of its own (`claude-sessions tab`, listed by `launchctl list` as
+  `local.claude-sessions.tab.…` while it runs), so Force Quit in the Dock on something a tab started ends that tab at most.
+  A keeper started by an older build keeps running after "New build · Restart" and does as that build did until it exits
+  (10 s after the last tab and app are gone): until then a logout (Linux) or Force Quit (macOS) can still end all the tabs.
+  Its log: $XDG_RUNTIME_DIR/claude-sessions/ptyd.log. Design notes: [live-update.md](live-update.md).
 - **Closing the window** keeps the app in the panel's tray (Linux, when a tray shows icons: KDE, TRE's bar; src/tray.rs). The
   tabs go on, hook events are read and notifications sent; the icon gets an amber dot while tabs wait for you. Clicking it (or
   a notification, or starting the app again) brings the window back. Its menu's Quit (or Ctrl+Shift+Q) quits for real: every
