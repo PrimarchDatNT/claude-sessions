@@ -1876,7 +1876,8 @@ pub(crate) mod tests {
         let (d, keeper) = start_keeper("same");
         let d = d.canonicalize().unwrap();
         let app = connect(&d);
-        let script = "pwd > out; env | cut -d= -f1 | sort | tr '\\n' ' ' >> out; echo >> out; ulimit -n >> out; umask >> out; tty >> out; nohup sleep 600 >/dev/null 2>&1 & echo $! > bg.tmp; mv bg.tmp bg; exit 3";
+        // HUP is ignored before the fork (nohup does it after: on a busy machine the shell ended first, and took it along)
+        let script = "pwd > out; env | cut -d= -f1 | sort | tr '\\n' ' ' >> out; echo >> out; ulimit -n >> out; umask >> out; tty >> out; trap '' HUP; sleep 600 >/dev/null 2>&1 & echo $! > bg.tmp; trap - HUP; mv bg.tmp bg; exit 3";
         let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string()), ("ONLY".to_string(), "this".to_string())];
         let (sid, pty) = app.spawn(1, "/bin/sh", &["-c".into(), script.into()], d.to_str().unwrap(), env, (80, 24)).unwrap();
         wait_until("the script didn't finish", || d.join("bg").exists() && !alive(pty.pid));
