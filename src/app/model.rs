@@ -1,8 +1,10 @@
 //! What the app knows and runs: tabs, sessions, icons, processes, settings. Changed by `apply` and `tick` only.
-use crate::app::{GitJob, PATCHING, READING, Scan, SwitchJob};
+use crate::app::accounts::SwitchJob;
+use crate::app::git_jobs::{GitJob, PATCHING, READING};
 use crate::app::outside::{Outside, default_claude};
 use crate::app::saved::home;
 use crate::app::tab::{Kind, Pane, State, Tab, short};
+use crate::app::tick::Scan;
 use crate::git::Git;
 use crate::hooks::Tail;
 use crate::term;

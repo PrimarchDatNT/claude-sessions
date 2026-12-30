@@ -1,5 +1,5 @@
 //! The Git window: its repo, commits, pushes, patches, and the branch in the status bar.
-use crate::app::Act;
+use crate::app::act::Act;
 use crate::app::act_tests::{APP, T, closes, drag, draw, eventually, git_tab, lowest, open, press, t};
 use crate::app::saved::UiPrefs;
 use crate::app::tab::Tool;

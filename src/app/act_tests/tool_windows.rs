@@ -1,5 +1,5 @@
 //! The tool windows and their shells.
-use crate::app::Act;
+use crate::app::act::Act;
 use crate::app::act_tests::{APP, T, drag, draw, eventually, lowest, open, shells, t};
 use crate::app::keys::MAC;
 use crate::app::saved::Saved;

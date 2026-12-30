@@ -1,5 +1,6 @@
 //! Tokens: read again, switched, added; a tab reopened with another.
-use crate::app::{Act, SwitchJob, Then};
+use crate::app::accounts::{SwitchJob, Then};
+use crate::app::act::Act;
 use crate::app::act_tests::{T, t};
 use crate::app::outside::SwitchBy;
 use crate::app::tab::State;

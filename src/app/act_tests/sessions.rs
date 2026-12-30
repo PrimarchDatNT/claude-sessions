@@ -1,7 +1,8 @@
 //! Sessions and tabs: opened, picked, closed, deleted; what their hooks say; the dialogs.
-use crate::app::{Act, Scan};
+use crate::app::act::Act;
 use crate::app::act_tests::{T, closes, eventually, t};
 use crate::app::tab::State;
+use crate::app::tick::Scan;
 use std::collections::HashMap;
 
 /// Claude Code runs no Stop hook for a turn ended with Esc (or by an API error): the tab stayed Running.

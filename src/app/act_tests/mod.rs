@@ -5,7 +5,8 @@ mod pages;
 mod sessions;
 mod tool_windows;
 
-use crate::app::{Act, App};
+use crate::app::App;
+use crate::app::act::Act;
 use crate::app::keys::MAC;
 use crate::app::model::Model;
 use crate::app::outside::Outside;
