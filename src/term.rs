@@ -2674,7 +2674,10 @@ mod paint_tests {
         assert!(!braille(&texts), "not yet seen animating: {texts:?}");
         frame(&mut term, "\r\x1b[32m✶");
         let texts = frame(&mut term, "\r\x1b[32m✳");
-        assert!(texts.iter().any(|t| t.contains(" Calculating…") && t.chars().any(|c| SPINNER.contains(&c))), "{texts:?}");
+        // its line starts with one: in one piece with the words, or alone where the font has no braille (macOS)
+        let y = |t: &str| t.split([' ', ']']).nth(2).map(String::from);
+        let line = texts.iter().find(|t| t.contains("Calculating…")).and_then(|t| y(t));
+        assert!(line.is_some() && texts.iter().any(|t| y(t) == line && t.split('"').nth(1).is_some_and(|s| s.starts_with(SPINNER))), "{texts:?}");
         // ✻ ✶ ✳ come from a fallback font, each drawn alone
         assert!(!texts.iter().any(|t| t.ends_with("\"✳\"")), "{texts:?}");
         assert!(texts.iter().any(|t| t.ends_with("\"✻\"")), "the closing line's star stays: {texts:?}");
