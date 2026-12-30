@@ -732,6 +732,8 @@ enum Act {
     ShellSel(u64, usize),
     /// the line between two panes of a tab's shown shells dragged: the way to their split, the first one's share
     ShellBar(u64, Vec<bool>, f32),
+    /// a tab's (its id) Git window shown, on this repo: a branch of it was picked in the status bar
+    GitOpen(u64, String),
     /// a tab's (its id) Git window on this repo; None: on the one Claude works in
     GitRepo(u64, Option<String>),
     /// a repo's files committed as they are, with this message; then (true) what a push would send is shown
@@ -1146,7 +1148,10 @@ struct View {
     reopen_ask: Option<(u64, Account)>,
     /// the Add token dialog
     add_dlg: Option<AddDlg>,
-    /// screenshots (CSA_TOKEN_UI): chip = the status bar's popup open, menu = the selected tab's menu (right-clicked), submenu = its Token
+    /// the status bar's list of branches is open; it has just closed, and the keyboard goes back to the terminal
+    branch_menu: bool,
+    branch_menu_left: bool,
+    /// screenshots (CSA_TOKEN_UI): branch = the status bar's list of branches open, chip = the status bar's popup open, menu = the selected tab's menu (right-clicked), submenu = its Token
     /// submenu shown in it, add = the Add token dialog
     demo_ui: Option<String>,
     /// where the selected tab's row was last drawn: the menu and submenu screenshots right-click it
@@ -1444,6 +1449,8 @@ impl View {
         kill_ask: None,
         reopen_ask: None,
         add_dlg: None,
+            branch_menu: false,
+            branch_menu_left: false,
         demo_ui: None,
         demo_row: None,
         ui,
@@ -3201,11 +3208,7 @@ impl Draw<'_> {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 self.token_chip(ui, acts);
-                if let Some(t) = self.v.sel.map(|s| &self.m.tabs[s]).filter(|t| t.id == self.m.git.data.tab)
-                    && gitui::status(ui, &self.m.git.data, &pal)
-                {
-                    acts.push(Act::Tool(t.id, Tool::Git, !t.tools.shown(Tool::Git)));
-                }
+                self.branch_chip(ui, acts);
                 if let Some(t) = self.v.sel.map(|s| &self.m.tabs[s]) {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for (tool, glyph, name, tip) in TOOLS.into_iter().rev() {
@@ -3228,6 +3231,48 @@ impl Draw<'_> {
             });
         });
         restart
+    }
+
+    /// The repo and branch Claude works on; a click lists its branches, and one picked there shows its commits in the Git
+    /// window.
+    fn branch_chip(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let m = self.m;
+        let (ctx, id, was) = (ui.ctx().clone(), egui::Id::unique("branch menu"), self.v.branch_menu);
+        self.v.branch_menu = false;
+        if let Some(t) = self.v.sel.map(|s| &m.tabs[s]).filter(|t| t.id == m.git.data.tab)
+            && let Some(root) = m.git.data.root.clone()
+            && let Some(resp) = gitui::status(ui, &m.git.data, was, &m.pal)
+        {
+            if self.v.demo_ui.as_deref() == Some("branch") {
+                self.v.demo_ui = None;
+                egui::Popup::open_id(&ctx, id);
+            }
+            let view = self.v.git.entry(root.clone()).or_default();
+            let menu = egui::Popup::from_toggle_button_response(&resp).id(id).align(egui::RectAlign::TOP_END).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            menu.show(|ui| {
+                if gitui::branch_menu(ui, &m.git.data, view, !was, &m.pal) {
+                    acts.push(Act::GitOpen(t.id, root));
+                    ui.close();
+                }
+            });
+            self.v.branch_menu = egui::Popup::is_id_open(&ctx, id);
+            if was && !self.v.branch_menu {
+                gitui::branch_menu_closed(view);
+            }
+        }
+        if was && !self.v.branch_menu {
+            self.v.branch_menu_left = true;
+            ctx.request_repaint();
+        } else if self.v.branch_menu_left {
+            // back to the terminal, unless something else was clicked; not while Esc is held: its repeats would interrupt Claude
+            let taken = ctx.memory(|m| m.focused().is_some_and(|f| f != gitui::menu_field()));
+            if taken || !ctx.input(|i| i.key_down(Key::Escape)) {
+                self.v.branch_menu_left = false;
+                if !taken {
+                    self.v.refocus_terminal();
+                }
+            }
+        }
     }
 
     /// The whole machine's account in the status bar: its label with a key (Papirus), amber while a token is being
@@ -4166,7 +4211,9 @@ impl App {
     /// What the Git window, a diff and the status bar show of tab `i`'s repo, for the reader.
     fn git_want(&self, i: usize) -> git::Want {
         let (t, d) = (&self.m.tabs[i], &self.m.git.data);
-        let pick = t.git_pick.clone().or_else(|| t.git_at.clone());
+        // hidden, with no diff of it either: the repo Claude works in now
+        let at = t.git_at.as_ref().filter(|_| t.tools.git || self.v.diffs.contains_key(&t.id));
+        let pick = t.git_pick.as_ref().or(at).cloned();
         // what is picked in the repo shown: not asked of another one
         let root = d.root.as_ref().filter(|r| d.tab == t.id && pick.as_ref().is_none_or(|p| p == *r));
         let view = root.and_then(|r| self.v.git.get(r));
@@ -4178,7 +4225,7 @@ impl App {
             cwd: t.cwd.clone(),
             others: others.cloned().collect(),
             pick,
-            open: t.tools.shown(Tool::Git) || diff.is_some(),
+            open: t.tools.shown(Tool::Git) || diff.is_some() || self.v.branch_menu,
             commit: view.and_then(GitView::wants_commit),
             diff: diff.map(|x| x.of.clone()),
             page: diff.is_some_and(DiffView::wants_page),
@@ -5064,6 +5111,13 @@ impl App {
                     t.in_shell = true;
                     self.v.refocus_terminal();
                     self.save_tabs();
+                }
+                Act::GitOpen(id, root) => {
+                    if let Some(t) = self.m.tabs.iter_mut().find(|t| t.id == id) {
+                        t.tools.set(Tool::Git, true);
+                        t.git_at = Some(root);
+                        self.save_tabs();
+                    }
                 }
                 Act::GitRepo(id, repo) => {
                     let Some(i) = self.m.tabs.iter().position(|t| t.id == id) else { continue };
@@ -6681,7 +6735,7 @@ mod rule_tests {
             "Draw holds the model shared (m: &'a Model), so the compiler stops drawing that changes it"
         );
         let draw = blocks(&src, "impl Draw<'_> {");
-        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "tool_header", "tool_edge", "tools_edge", "git_repo", "git_window", "processes", "token_chip", "token_menu", "add_dialog"] {
+        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "tool_header", "tool_edge", "tools_edge", "git_repo", "git_window", "processes", "branch_chip", "token_chip", "token_menu", "add_dialog"] {
             assert!(draw.iter().any(|(_, l)| l.starts_with(&format!("    fn {f}("))), "{f} isn't drawn in impl Draw any more");
         }
         // App's methods: from "    fn name" to the next "    }" (impl blocks are indented 4)
@@ -8034,6 +8088,70 @@ mod act_tests {
     }
 
     #[test]
+    fn act_git_open() {
+        let mut t = t("git-open");
+        let (i, r) = git_tab(&mut t, "act-git-open");
+        let id = t.app.m.tabs[i].id;
+        t.apply(vec![Act::Tool(id, Tool::Git, false), Act::GitOpen(77, r.root())]);
+        assert_eq!(open(&t, i), (false, false, None));
+        t.apply(vec![Act::GitOpen(id, r.root())]);
+        assert_eq!((open(&t, i), t.app.git_want(i).pick), ((true, false, None), Some(r.root())), "on the repo the branch is of");
+        // behind the maximized shells: in front
+        t.apply(vec![Act::Tool(id, Tool::Terminal, true), Act::ToolMax(id, Tool::Terminal), Act::GitOpen(id, r.root())]);
+        assert_eq!(open(&t, i), (true, true, None));
+    }
+
+    /// The branch in the status bar: its list opens over it, a branch picked opens Git, and the keyboard goes back to
+    /// Claude; not while Esc is still held.
+    #[test]
+    fn the_branch_in_the_status_bar_lists_the_branches() {
+        let mut t = t("branch-chip");
+        let (i, r) = git_tab(&mut t, "app-branch-chip");
+        r.git(&["branch", "other", "HEAD~1"]);
+        let root = r.root();
+        let log = crate::git::tests::on(move |b| git::log(b, &root).unwrap());
+        t.app.m.git.data.log = Some(std::sync::Arc::new(log));
+        t.apply(vec![Act::Tool(t.app.m.tabs[i].id, Tool::Git, false)]);
+        t.frame(&[]);
+        assert!(!t.app.git_want(i).open, "nothing but the branch is read");
+        let name = format!("{} · main", r.root().rsplit('/').next().unwrap());
+        let click = |t: &mut T, name: &str| {
+            let at = lowest(t, name);
+            drag(t, at, at);
+        };
+        click(&mut t, &name);
+        assert!(t.app.v.branch_menu && t.app.git_want(i).open, "the branches are read");
+        assert!(lowest(&mut t, "other").y < lowest(&mut t, &name).y);
+        assert_eq!(open(&t, i), (false, false, None));
+        // Esc: closed, and Claude's terminal has the keyboard once the key is up
+        let esc = |t: &mut T, pressed, repeat| {
+            draw(t, vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE }]);
+        };
+        esc(&mut t, true, false);
+        for _ in 0..3 {
+            esc(&mut t, true, true);
+            assert!(!t.app.v.branch_menu && !t.app.v.claude_focus, "a held Esc would interrupt Claude");
+        }
+        esc(&mut t, false, false);
+        t.frame(&[]);
+        t.frame(&[]);
+        assert!(t.app.v.claude_focus);
+        // picked: Git, on it
+        click(&mut t, &name);
+        click(&mut t, "other");
+        assert_eq!((open(&t, i), t.app.v.branch_menu), ((true, false, None), false));
+        assert_eq!(t.app.m.tabs[i].git_at, Some(r.root()));
+        t.frame(&[]);
+        t.frame(&[]);
+        assert!(t.app.v.claude_focus);
+        // a second click on it closes it
+        click(&mut t, &name);
+        assert!(t.app.v.branch_menu);
+        click(&mut t, &name);
+        assert!(!t.app.v.branch_menu);
+    }
+
+    #[test]
     fn act_git_repo() {
         let mut t = t("git-repo");
         let (i, _r) = git_tab(&mut t, "act-repo");
@@ -8219,9 +8337,12 @@ mod act_tests {
         t.apply(vec![Act::GitRepo(id, Some("/r/old".into()))]);
         t.tick();
         assert_eq!((&t.app.m.tabs[i].git_pick, t.app.git_want(i).pick.as_deref()), (&None, Some("/r/old")));
-        // opened anew: where Claude works now
+        // hidden: the status bar's branch is of the repo Claude works in, wherever that is now
         t.app.m.watch.repos.insert(path.clone(), vec!["/r/new".into()]);
-        t.apply(vec![Act::Tool(id, Tool::Git, false), Act::Tool(id, Tool::Git, true)]);
+        t.apply(vec![Act::Tool(id, Tool::Git, false)]);
+        assert_eq!(t.app.git_want(i).pick, None);
+        // opened anew: where Claude works now
+        t.apply(vec![Act::Tool(id, Tool::Git, true)]);
         t.tick();
         assert_eq!(t.app.git_want(i).pick.as_deref(), Some("/r/new"));
         // a session that worked in no repo: its folder's, once the reader says which
@@ -8613,40 +8734,44 @@ mod act_tests {
         assert_eq!(open(&t, i), (false, false, None));
     }
 
+    /// A frame with these events; the texts it drew.
+    fn draw(t: &mut T, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+        fn texts(s: &egui::Shape, to: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Text(t) => to.push((t.galley.job.text.to_string(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, to)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))), events, focused: true, ..Default::default() };
+        let mut out = t.ctx.clone().run_ui(input, |ui| t.app.draw(ui));
+        out.textures_delta.clear();
+        let mut all = vec![];
+        out.shapes.iter().for_each(|s| texts(&s.shape, &mut all));
+        all
+    }
+
+    /// Where the lowest text of that name is drawn: the status bar's, if it has one.
+    fn lowest(t: &mut T, name: &str) -> egui::Pos2 {
+        let all = draw(t, vec![]);
+        all.iter().filter(|x| x.0 == name).map(|x| x.1.center()).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or_else(|| panic!("{name} isn't drawn"))
+    }
+
+    fn drag(t: &mut T, from: egui::Pos2, to: egui::Pos2) {
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for e in [vec![egui::Event::PointerMoved(from)], vec![button(from, true)], vec![egui::Event::PointerMoved(to)], vec![button(to, false)], vec![]] {
+            draw(t, e);
+        }
+    }
+
     /// The buttons at the right of the status bar open Git and the shells beside Claude, the one over the other, and hide
     /// them; the lines around them drag.
     #[test]
     fn the_status_bar_opens_both_tools() {
         let mut t = t("tools");
         let i = t.tab(Some("s-alpha"));
-        fn draw(t: &mut T, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
-            fn texts(s: &egui::Shape, to: &mut Vec<(String, Rect)>) {
-                match s {
-                    egui::Shape::Text(t) => to.push((t.galley.job.text.to_string(), t.visual_bounding_rect())),
-                    egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, to)),
-                    _ => {}
-                }
-            }
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))), events, focused: true, ..Default::default() };
-            let mut out = t.ctx.clone().run_ui(input, |ui| t.app.draw(ui));
-            out.textures_delta.clear();
-            let mut all = vec![];
-            out.shapes.iter().for_each(|s| texts(&s.shape, &mut all));
-            all
-        }
-        // the lowest of that name: the status bar's
-        fn at(t: &mut T, name: &str) -> egui::Pos2 {
-            let all = draw(t, vec![]);
-            all.iter().filter(|x| x.0 == name).map(|x| x.1.center()).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or_else(|| panic!("{name} isn't drawn"))
-        }
-        fn drag(t: &mut T, from: egui::Pos2, to: egui::Pos2) {
-            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-            for e in [vec![egui::Event::PointerMoved(from)], vec![button(from, true)], vec![egui::Event::PointerMoved(to)], vec![button(to, false)], vec![]] {
-                draw(t, e);
-            }
-        }
         t.frame(&[]);
-        let (terminal, git) = (at(&mut t, "Terminal"), at(&mut t, "Git"));
+        let (terminal, git) = (lowest(&mut t, "Terminal"), lowest(&mut t, "Git"));
         assert!(terminal.y > 870.0 && terminal.x > 600.0 && git.x > terminal.x, "at the right of the status bar: {terminal} {git}");
         drag(&mut t, terminal, terminal);
         assert_eq!(open(&t, i), (false, true, None));

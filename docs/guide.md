@@ -183,6 +183,9 @@ other sessions'. Everything is read with `git` itself, again every 2 s, and neve
   window is narrow the branches are in the Branch filter only; where it is wide (⤢) the files are at the right. Filter by
   text or hash, branch, user, date, and path (Enter). ↑/↓ move, Enter or a double click opens the first file. A right click
   on a file: "Show history". The newest 5000 commits are listed.
+- **The branch in the status bar** is that of the repo Claude works in (while Git is open: of the repo shown). A click lists
+  its branches, the one checked out first, with ↑ commits to push and ↓ to pull; type to search. A click on one, or Enter
+  for the first that matches, shows its commits in the Log. It checks nothing out.
 - **Diff**: a click on a file opens it over Claude's terminal, in a tab beside it. F7 / ⇧F7 go to the next / previous
   difference, ‹ › to the file before / after, the wheel sideways moves long lines, Esc closes it. A .md file has
   **Preview**: the file as it reads, with the repo's own pictures (those of the web aren't fetched).
