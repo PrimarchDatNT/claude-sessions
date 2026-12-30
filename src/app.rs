@@ -734,6 +734,8 @@ enum Act {
     Tool(u64, Tool, bool),
     /// a tab's tool window in Claude's place too, or back to its height
     ToolMax(u64, Tool),
+    /// the keyboard went to this shell of a tab, or to its Claude (None)
+    Typing(u64, Option<u64>),
     /// one more shell in a tab, in a tab of its own of the tool window
     ShellNew(u64),
     /// a shell (its id) split: another one right of it, or below (true)
@@ -3132,6 +3134,17 @@ impl Draw<'_> {
         }
     }
 
+    /// The terminal drawn with the keyboard, when it isn't the one the tab has it in: said first, before what the frame's
+    /// other Acts do to them.
+    fn keyboard(&mut self, acts: &mut Vec<Act>) {
+        let Some(t) = self.v.sel.and_then(|s| self.m.tabs.get(s)) else { return };
+        let now = t.shells.focused().map(|p| p.id).filter(|_| t.in_shell);
+        let typed = self.v.shell_focus;
+        if (typed.is_some() || self.v.claude_focus) && typed != now {
+            acts.insert(0, Act::Typing(t.id, typed));
+        }
+    }
+
     /// The Git window under its header.
     fn git_window(&mut self, ui: &mut egui::Ui, area: Rect, acts: &mut Vec<Act>) {
         let m = self.m;
@@ -5086,6 +5099,12 @@ impl App {
                     self.v.refocus_terminal();
                     self.save_tabs();
                 }
+                Act::Typing(id, shell) => {
+                    if let Some(t) = self.m.tabs.iter_mut().find(|t| t.id == id) {
+                        t.in_shell = shell.is_some();
+                        shell.into_iter().for_each(|p| t.shells.focus(p));
+                    }
+                }
                 Act::ToolMax(id, tool) => {
                     if let Some(t) = self.m.tabs.iter_mut().find(|t| t.id == id && t.tools.on(tool)) {
                         t.tools.max = (t.tools.max != Some(tool)).then_some(tool);
@@ -6028,7 +6047,6 @@ impl App {
                     let r = self.m.tabs[s].term.ui(ui, &font, &bold, tpal, self.m.term_thicken);
                     self.v.claude_focus = r.has_focus();
                     if r.has_focus() {
-                        self.m.tabs[s].in_shell = false;
                         self.v.shell_focus = None; // it took it from a shell drawn before it in this frame
                     }
                     let rect = r.rect;
@@ -6129,8 +6147,6 @@ impl App {
             });
             if r.inner.has_focus() {
                 self.v.shell_focus = Some(id);
-                t.shells.focus(id);
-                t.in_shell = true;
             }
         }
         for b in bars {
@@ -6583,6 +6599,7 @@ impl App {
             let left = area.right() - toolwin::width(self.v.ui.tool_w, area.width());
             self.d().tool_edge(ui, area, left);
         }
+        self.d().keyboard(&mut acts);
         self.file_drops(ui, area, &pal);
         self.d().new_dialog(&ctx, &mut acts);
         self.d().icon_picker(&ctx, &mut acts);
@@ -6756,7 +6773,7 @@ mod rule_tests {
             "Draw holds the model shared (m: &'a Model), so the compiler stops drawing that changes it"
         );
         let draw = blocks(&src, "impl Draw<'_> {");
-        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "tool_header", "tool_edge", "tools_edge", "git_repo", "git_window", "processes", "branch_chip", "token_chip", "token_menu", "add_dialog"] {
+        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "tool_header", "tool_edge", "tools_edge", "git_repo", "git_window", "processes", "branch_chip", "token_chip", "token_menu", "add_dialog", "keyboard"] {
             assert!(draw.iter().any(|(_, l)| l.starts_with(&format!("    fn {f}("))), "{f} isn't drawn in impl Draw any more");
         }
         // App's methods: from "    fn name" to the next "    }" (impl blocks are indented 4)
@@ -6858,6 +6875,8 @@ mod rule_tests {
             ("git::push(", "push Act::PushAsk (asks first)"),
             ("git::patch_set(", "push Act::PatchAsk"),
             ("git::save_new(", "push Act::PatchAsk"),
+            (".in_shell = ", "push Act::Typing (fn keyboard)"),
+            ("shells.focus(", "push Act::Typing (fn keyboard)"),
             ("ptyd::", "the keeper is the model's (Model::keeper): push an Act"),
         ];
         let mut found = vec![];
@@ -8552,6 +8571,20 @@ mod act_tests {
         t.frame(&[]);
         t.app.m.git.data = Data { tab: id, ..Default::default() };
         t.frame(&[]);
+    }
+
+    #[test]
+    fn act_typing() {
+        let mut t = t("typing");
+        let (i, ids) = shells(&mut t, 2);
+        let id = t.app.m.tabs[i].id;
+        t.apply(vec![Act::Typing(id, Some(ids[0]))]);
+        assert_eq!((t.app.m.tabs[i].in_shell, t.app.m.tabs[i].shells.focused().unwrap().id), (true, ids[0]));
+        t.apply(vec![Act::Typing(id, None)]);
+        assert_eq!((t.app.m.tabs[i].in_shell, t.app.m.tabs[i].shells.focused().unwrap().id), (false, ids[0]), "the shell to come back to");
+        // a shell that closed meanwhile
+        t.apply(vec![Act::Typing(id, Some(9999))]);
+        assert_eq!(t.app.m.tabs[i].shells.focused().unwrap().id, ids[0]);
     }
 
     /// A tab with `n` shells side by side; their ids.
