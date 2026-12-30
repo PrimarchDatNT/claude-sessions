@@ -158,6 +158,10 @@ pub fn install_fonts(ctx: &egui::Context, mono_pattern: Option<&str>) {
         }
         fonts.families.insert(FontFamily::Monospace, mono_fallbacks.clone());
     }
+    // the copy button of a code block (egui_commonmark's 🗐), which no system font here has: that one glyph of
+    // emoji-icon-font (MIT, (c) 2014 John Slegers), so that every other emoji still comes from the system
+    fonts.font_data.insert("copy-icon".into(), Arc::new(FontData::from_static(include_bytes!("../assets/copy-icon.ttf"))));
+    fonts.families.entry(FontFamily::Proportional).or_default().push("copy-icon".into());
     let mut bold = mono_fallbacks.clone();
     if let Some(b) = mono_bold {
         fonts.font_data.insert("mono-bold".into(), Arc::new(FontData::from_blob(b, 0)));
