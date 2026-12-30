@@ -716,6 +716,10 @@ struct Outside {
     settings_file: PathBuf,
     /// what a token check and the writes after it do
     switch: SwitchBy,
+    /// what Claude's hooks append to
+    events: PathBuf,
+    /// whether the session list is read again as the app runs (tests keep the one they made)
+    scans: bool,
     /// tests: a tab's program that can't start
     #[cfg(test)]
     broken_shell: bool,
@@ -747,6 +751,8 @@ impl Outside {
             settings_file: std::env::var_os("CSA_SETTINGS").map(PathBuf::from).unwrap_or_else(|| {
                 std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(home()).join(".claude")).join("settings.json")
             }),
+            events: crate::hooks::events_path(),
+            scans: true,
             switch: if demo { SwitchBy::Never } else { SwitchBy::Run },
             #[cfg(test)]
             broken_shell: false,
@@ -757,7 +763,8 @@ impl Outside {
     #[cfg(test)]
     fn test(places: cs::trash::Places) -> Outside {
         let (tokens_dir, settings_file) = (places.claude.with_file_name("tokens"), places.claude.join("settings.json"));
-        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]), own_look_file: None, tokens_dir, settings_file, switch: SwitchBy::List, broken_shell: false }
+        let events = places.claude.with_file_name("events.jsonl");
+        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]), own_look_file: None, tokens_dir, settings_file, switch: SwitchBy::List, events, scans: false, broken_shell: false }
     }
 
     /// The saved tokens and the machine's, read now; None when nothing changed since `stamp`.
@@ -1092,6 +1099,7 @@ impl Model {
     fn new(ctx: &egui::Context, konsole: Option<&term::KonsoleLook>, out: Outside, demo: bool, real_tasks: bool) -> Model {
         let pal = Palette::default();
         let write_icons = out.write_icons;
+        let tail = Tail::open(out.events.clone(), None, false);
         let tpal = match konsole {
             Some(k) => term::Palette { selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..k.palette.clone() },
             None => term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
@@ -1115,7 +1123,7 @@ impl Model {
         hiding: false,
         gave_back: 0.0,
         font: konsole.and_then(|k| k.font.clone()),
-        tail: Tail::new(),
+        tail,
         backlog_only: None,
         kinds: Default::default(),
         allow_quit: false,
@@ -3841,6 +3849,9 @@ impl App {
 
     /// later rescans run off the UI thread; the result arrives in logic()
     fn rescan_in_background(&mut self, ctx: &egui::Context) {
+        if !self.m.out.scans {
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         cs::Blocking::spawn(move |b| {
@@ -6811,6 +6822,19 @@ mod act_tests {
         }
     }
 
+    /// The user's tabs have the same ids as a test's, and their hooks fire while the tests run.
+    #[test]
+    fn a_test_reads_neither_the_users_hooks_nor_sessions() {
+        let mut t = t("own-events");
+        assert!(t.app.m.out.events.starts_with(&t.root) && !t.app.m.out.scans);
+        let i = t.tab(Some("s-alpha"));
+        for _ in 0..3 {
+            t.tick();
+        }
+        assert!(t.app.m.scanning.get().is_none());
+        assert_eq!((t.app.m.sessions.len(), t.app.m.tabs[i].session.as_deref()), (2, Some("s-alpha")));
+    }
+
     fn closes(cmds: &[egui::ViewportCommand]) -> bool {
         cmds.iter().any(|c| matches!(c, egui::ViewportCommand::Close))
     }
@@ -7805,6 +7829,7 @@ mod act_tests {
         let id = t.app.m.tabs[i].id;
         let path = t.app.m.sessions[0].path.clone();
         t.app.v.sel = Some(i);
+        t.app.m.watch = crate::subtasks::Watch::new(&t.ctx, false); // what it has read is said here
         // its transcript isn't read yet (the app just started): what the reader has is the session's folder's
         t.app.m.git.data.root = Some("/r/folder".into());
         t.tick();

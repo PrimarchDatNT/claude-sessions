@@ -201,11 +201,6 @@ pub struct Tail {
 }
 
 impl Tail {
-    /// Only what happens from now on.
-    pub fn new() -> Self {
-        Self::open(events_path(), None, false)
-    }
-
     /// The app's own: keeps its place (next to the events) as it reads. `resume`: go on from the place the app
     /// before this one kept (a restart, a crash: what happened in its tabs meanwhile isn't missed), else from now.
     pub fn kept(resume: bool) -> Self {
