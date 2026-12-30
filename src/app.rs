@@ -5,7 +5,9 @@
 use crate::hooks::{ENV_TAB, Tail};
 use crate::git::{self, Git, Push};
 use crate::gitui::{self, DiffView, GitView};
+use crate::beside::{self, Beside, What};
 use crate::md::Md;
+use crate::page::PageView;
 use crate::shells::{HasId, SavedShells, Shells};
 use crate::term::{self, Terminal};
 use crate::toolwin::{self, Glyph};
@@ -734,6 +736,10 @@ enum Act {
     Tool(u64, Tool, bool),
     /// a tab's tool window in Claude's place too, or back to its height
     ToolMax(u64, Tool),
+    /// a .md file clicked in a tab's terminal, as written there, and the folder of the shell it was in (None: Claude's)
+    Page(u64, String, Option<String>),
+    /// a file, to open in its own program
+    OpenFile(String),
     /// the keyboard went to this shell of a tab, or to its Claude (None)
     Typing(u64, Option<u64>),
     /// one more shell in a tab, in a tab of its own of the tool window
@@ -1136,7 +1142,7 @@ struct View {
     /// the Git window's state, by repo: its filters, what is ticked, the message typed
     git: HashMap<String, GitView>,
     /// the file whose diff is open over a tab's (its id) terminal
-    diffs: HashMap<u64, DiffView>,
+    beside: HashMap<u64, Beside>,
     /// "Push 3 commits to origin/main?" asked for this repo
     push_ask: Option<(String, Push)>,
     patch_dlg: Option<PatchDlg>,
@@ -1452,7 +1458,7 @@ impl View {
         shell_focus: None,
         claude_focus: false,
         git,
-        diffs: HashMap::new(),
+        beside: HashMap::new(),
         push_ask: None,
         patch_dlg: None,
         git_esc: false,
@@ -1540,7 +1546,7 @@ impl View {
 
     /// The log, a task, a diff or the maximized tool window is shown in place of tab `i`'s terminal.
     fn covered(&self, m: &Model, i: usize) -> bool {
-        if m.tabs.get(i).is_some_and(|t| t.tools.max.is_some() || self.diffs.get(&t.id).is_some_and(|d| d.front)) {
+        if m.tabs.get(i).is_some_and(|t| t.tools.max.is_some() || self.beside.get(&t.id).is_some_and(|b| b.front)) {
             return true;
         }
         self.log_covers(m, i) || self.task_view.as_ref().is_some_and(|v| m.tabs.get(i).is_some_and(|t| t.id == v.tab))
@@ -3000,11 +3006,11 @@ impl Draw<'_> {
             }
             // what has the keyboard: the shell, else the diff shown, else the session
             if hit(i, Key::W) && let Some(s) = self.v.sel {
-                let diff = self.v.sel.and_then(|s| self.m.tabs.get(s)).map(|t| t.id).filter(|id| self.v.diffs.get(id).is_some_and(|d| d.front));
+                let diff = self.v.sel.and_then(|s| self.m.tabs.get(s)).map(|t| t.id).filter(|id| self.v.beside.get(id).is_some_and(|b| b.front));
                 match (self.v.shell_focus, diff) {
                     (Some(id), _) => acts.push(Act::ShellClose(vec![id])),
                     (None, Some(id)) => {
-                        self.v.diffs.remove(&id);
+                        self.v.beside.remove(&id);
                         self.v.refocus_terminal();
                     }
                     // the Git window has it, not Claude's terminal beside it
@@ -3150,7 +3156,7 @@ impl Draw<'_> {
         let m = self.m;
         let Some(t) = self.v.sel.and_then(|s| m.tabs.get(s)).filter(|t| t.id == m.git.data.tab) else { return };
         let root = m.git.data.root.clone().unwrap_or_default();
-        let open = self.v.diffs.get(&t.id).filter(|d| d.front && d.root == root).map(|d| &d.of);
+        let open = self.v.beside.get(&t.id).filter(|b| b.front).and_then(Beside::diff).filter(|d| d.root == root).map(|d| &d.of);
         let look = gitui::Look { d: &m.git.data, open, busy: m.git_busy.as_deref(), pal: &m.pal, keys: self.v.esc_free };
         let view = self.v.git.entry(root.clone()).or_default();
         let (ask, dragged) = gitui::window(ui, area, &look, view, &mut self.v.ui.git);
@@ -3159,13 +3165,13 @@ impl Draw<'_> {
         }
         match ask {
             Some(gitui::Ask::Open(of)) => {
-                match self.v.diffs.get_mut(&t.id).filter(|d| d.root == root && d.of == of) {
-                    Some(d) => d.front = true,
+                match self.v.beside.get_mut(&t.id).filter(|b| b.diff().is_some_and(|d| d.root == root && d.of == of)) {
+                    Some(b) => b.front = true,
                     None => {
                         // the next .md file is shown as the last one was
                         let mut d = DiffView::new(root, of);
-                        d.page = self.v.diffs.get(&t.id).is_some_and(|d| d.page);
-                        self.v.diffs.insert(t.id, d);
+                        d.page = self.v.beside.get(&t.id).and_then(Beside::diff).is_some_and(|d| d.page);
+                        self.v.beside.insert(t.id, Beside::new(What::Diff(d)));
                     }
                 }
                 self.v.drop_panes();
@@ -3956,6 +3962,11 @@ impl App {
                 app.v.sel = Some(i);
                 app.v.open_log(&app.m, i, &cc.egui_ctx);
             }
+            // screenshots of a .md file clicked in Claude's terminal: CSA_PAGE=its path as written there
+            if let (Ok(name), Some(t)) = (std::env::var("CSA_PAGE"), app.v.sel.and_then(|s| app.m.tabs.get(s))) {
+                let id = t.id;
+                app.apply(&cc.egui_ctx, vec![Act::Page(id, name, None)]);
+            }
             // screenshots of the tool window: CSA_TOOL=terminal|git|both, CSA_SPLIT=N (N more shells: right, down, right…), CSA_TOOL_MAX=1
             let tools = match std::env::var("CSA_TOOL").as_deref() {
                 Ok("terminal") => &[Tool::Terminal][..],
@@ -3977,7 +3988,7 @@ impl App {
                         let of = git::DiffOf::Local { file: git::File { path: String::new(), old: None, change: git::Change::Modified, lines: None } };
                         let mut d = DiffView::new(r.clone(), of);
                         d.page = true;
-                        app.v.diffs.insert(id, d);
+                        app.v.beside.insert(id, Beside::new(What::Diff(d)));
                     }
                     t.git_pick = Some(r.clone());
                     // CSA_PATCH="hash hash": these commits picked, CSA_PATCH_ASK=1: with the Create Patch dialog
@@ -4244,12 +4255,12 @@ impl App {
     fn git_want(&self, i: usize) -> git::Want {
         let (t, d) = (&self.m.tabs[i], &self.m.git.data);
         // hidden, with no diff of it either: the repo Claude works in now
-        let at = t.git_at.as_ref().filter(|_| t.tools.git || self.v.diffs.contains_key(&t.id));
+        let at = t.git_at.as_ref().filter(|_| t.tools.git || self.v.beside.get(&t.id).is_some_and(|b| b.diff().is_some()));
         let pick = t.git_pick.as_ref().or(at).cloned();
         // what is picked in the repo shown: not asked of another one
         let root = d.root.as_ref().filter(|r| d.tab == t.id && pick.as_ref().is_none_or(|p| p == *r));
         let view = root.and_then(|r| self.v.git.get(r));
-        let diff = self.v.diffs.get(&t.id).filter(|x| x.front && Some(&x.root) == root);
+        let diff = self.v.beside.get(&t.id).filter(|b| b.front).and_then(Beside::diff).filter(|d| Some(&d.root) == root);
         let others = (0..self.m.tabs.len()).filter(|&k| k != i).flat_map(|k| self.m.repos(k).iter().chain([&self.m.tabs[k].cwd]));
         git::Want {
             tab: t.id,
@@ -4924,8 +4935,8 @@ impl App {
                 Act::Select(i) => {
                     if i < self.m.tabs.len() {
                         self.v.sel = Some(i);
-                        if let Some(d) = self.v.diffs.get_mut(&self.m.tabs[i].id) {
-                            d.front = false; // it stays in its tab beside Claude's
+                        if let Some(b) = self.v.beside.get_mut(&self.m.tabs[i].id) {
+                            b.front = false; // it stays in its tab beside Claude's
                         }
                         if self.m.tabs[i].tools.max.is_some() {
                             self.v.refocus_terminal(); // Claude's isn't shown
@@ -4957,6 +4968,11 @@ impl App {
                     let fm = if MAC { "open" } else { ["tre-filemanager", "file-manager"].into_iter().find(|f| in_path(f)).unwrap_or("xdg-open") };
                     let mut cmd = std::process::Command::new(fm);
                     cmd.arg(&d);
+                    self.m.out.launch(cmd);
+                }
+                Act::OpenFile(f) => {
+                    let mut cmd = std::process::Command::new(if MAC { "open" } else { "xdg-open" });
+                    cmd.arg(&f);
                     self.m.out.launch(cmd);
                 }
                 Act::PickIcon(key, title, cwd) => self.v.icon_pick = Some(IconPick::new(key, title, cwd, String::new())),
@@ -5098,6 +5114,21 @@ impl App {
                     }
                     self.v.refocus_terminal();
                     self.save_tabs();
+                }
+                Act::Page(id, name, shell) => {
+                    let Some(i) = self.m.tabs.iter().position(|t| t.id == id) else { continue };
+                    let mut dirs: Vec<String> = vec![];
+                    for d in shell.iter().chain([&self.m.tabs[i].cwd]).chain(self.m.repos(i)) {
+                        if !dirs.contains(d) {
+                            dirs.push(d.clone());
+                        }
+                    }
+                    self.v.beside.insert(id, Beside::new(What::Page(PageView::new(name, dirs, ctx.clone()))));
+                    self.v.drop_panes();
+                    if self.m.tabs[i].tools.max.take().is_some() {
+                        self.save_tabs(); // the tool window it was clicked in goes back beside it
+                    }
+                    ctx.memory_mut(|m| m.stop_text_input()); // Esc is the page's
                 }
                 Act::Typing(id, shell) => {
                     if let Some(t) = self.m.tabs.iter_mut().find(|t| t.id == id) {
@@ -6037,7 +6068,7 @@ impl App {
     }
 
     /// The selected tab's terminal (or a hint with no tab), and files dropped on it pasted as their paths.
-    fn term_panel(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+    fn term_panel(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(self.m.tpal.bg)).show(ui, |ui| {
             let font = theme::mono(self.m.term_font);
             let bold = theme::mono_bold(self.m.term_font);
@@ -6048,6 +6079,9 @@ impl App {
                     self.v.claude_focus = r.has_focus();
                     if r.has_focus() {
                         self.v.shell_focus = None; // it took it from a shell drawn before it in this frame
+                    }
+                    if let Some(name) = self.m.tabs[s].term.take_page() {
+                        acts.push(Act::Page(self.m.tabs[s].id, name, None));
                     }
                     let rect = r.rect;
                     if !self.m.tabs[s].loaded || self.m.tabs[s].reopening.is_some() {
@@ -6070,19 +6104,19 @@ impl App {
         Draw { m: &self.m, v: &mut self.v }
     }
 
-    /// The tabs over the terminal while a diff is open: Claude's, and the file's.
-    fn diff_strip(&mut self, ui: &mut egui::Ui, id: u64, pal: &Palette) {
-        let Some(d) = self.v.diffs.get_mut(&id) else { return };
-        let (was, mut close) = (d.front, false);
-        egui::Panel::top("diff tabs").exact_size(32.0).show_separator_line(false).frame(egui::Frame::new().fill(pal.bg_title).stroke(Stroke::new(1.0, pal.border))).show(ui, |ui| close = gitui::strip(ui, d, pal));
-        let front = d.front;
+    /// The tabs over the terminal while a file is open beside it: Claude's, and the file's.
+    fn beside_strip(&mut self, ui: &mut egui::Ui, id: u64, pal: &Palette) {
+        let Some(b) = self.v.beside.get_mut(&id) else { return };
+        let (was, mut close) = (b.front, false);
+        egui::Panel::top("beside tabs").exact_size(32.0).show_separator_line(false).frame(egui::Frame::new().fill(pal.bg_title).stroke(Stroke::new(1.0, pal.border))).show(ui, |ui| close = beside::strip(ui, b, pal));
+        let front = b.front;
         if close {
-            self.v.diffs.remove(&id);
+            self.v.beside.remove(&id);
         }
         if was && (close || !front) {
             self.v.refocus_terminal();
         } else if front && !was {
-            ui.memory_mut(|m| m.stop_text_input()); // Claude's terminal isn't drawn: Esc is the diff's
+            ui.memory_mut(|m| m.stop_text_input()); // Claude's terminal isn't drawn: Esc is the file's
         }
     }
 
@@ -6145,6 +6179,9 @@ impl App {
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
                 p.term.ui(ui, &font, &bold, &self.m.tpal, self.m.term_thicken)
             });
+            if let Some(name) = p.term.take_page() {
+                acts.push(Act::Page(t.id, name, Some(p.term.cwd().unwrap_or_else(|| p.cwd.clone()))));
+            }
             if r.inner.has_focus() {
                 self.v.shell_focus = Some(id);
             }
@@ -6385,7 +6422,7 @@ impl App {
         let covered_tab = self.v.log_view.as_ref().map(|v| v.tab).or(self.v.task_view.as_ref().map(|v| v.tab));
         for (i, t) in self.m.tabs.iter_mut().enumerate() {
             t.term.drain_events(ctx, &self.m.tpal);
-            t.term.set_shown(window_shown && self.v.sel == Some(i) && covered_tab != Some(t.id) && t.tools.max.is_none() && !self.v.diffs.get(&t.id).is_some_and(|d| d.front));
+            t.term.set_shown(window_shown && self.v.sel == Some(i) && covered_tab != Some(t.id) && t.tools.max.is_none() && !self.v.beside.get(&t.id).is_some_and(|b| b.front));
             let shells = window_shown && self.v.sel == Some(i) && t.tools.shown(Tool::Terminal);
             let front: Vec<u64> = t.shells.shown().filter(|_| shells).map(|g| g.root.panes().iter().map(|p| p.id).collect()).unwrap_or_default();
             for p in t.shells.panes_mut() {
@@ -6422,7 +6459,7 @@ impl App {
         self.m.watch.want(paths, window_shown);
         self.git_done(ctx);
         self.m.git.poll();
-        self.v.diffs.retain(|id, _| self.m.tabs.iter().any(|t| t.id == *id));
+        self.v.beside.retain(|id, _| self.m.tabs.iter().any(|t| t.id == *id));
         let shown = self.v.sel.filter(|&s| window_shown && s < self.m.tabs.len());
         if let Some(s) = shown.filter(|&s| self.m.tabs[s].tools.git && self.m.tabs[s].git_at.is_none()) {
             self.m.tabs[s].git_at = self.m.opens_on(s);
@@ -6575,23 +6612,27 @@ impl App {
                 }
             }
         } else {
-            let diff = self.v.sel.and_then(|s| self.m.tabs.get(s)).map(|t| t.id).filter(|id| self.v.diffs.contains_key(id));
-            if let Some(id) = diff {
-                self.diff_strip(ui, id, &pal);
+            let tab = self.v.sel.and_then(|s| self.m.tabs.get(s)).map(|t| t.id).filter(|id| self.v.beside.contains_key(id));
+            if let Some(id) = tab {
+                self.beside_strip(ui, id, &pal);
             }
-            match diff.and_then(|id| self.v.diffs.get_mut(&id)).filter(|d| d.front) {
-                Some(d) => {
-                    let mut close = false;
+            match tab.and_then(|id| self.v.beside.get_mut(&id)).filter(|b| b.front) {
+                Some(b) => {
+                    let mut ask = None;
                     let free = self.v.esc_free;
-                    egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg_main)).show(ui, |ui| close = gitui::diff_pane(ui, d, &self.m.git.data, &pal, free));
-                    if close {
-                        self.v.diffs.remove(&diff.unwrap_or_default());
-                        if !self.v.dialog_open() {
-                            self.v.refocus_terminal();
+                    egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg_main)).show(ui, |ui| ask = beside::pane(ui, b, &self.m.git.data, &pal, free));
+                    match ask {
+                        Some(beside::Ask::Close) => {
+                            self.v.beside.remove(&tab.unwrap_or_default());
+                            if !self.v.dialog_open() {
+                                self.v.refocus_terminal();
+                            }
                         }
+                        Some(beside::Ask::Open(path)) => acts.push(Act::OpenFile(path)),
+                        None => {}
                     }
                 }
-                None => self.term_panel(ui, &pal),
+                None => self.term_panel(ui, &pal, &mut acts),
             }
         }
         if beside && tools.is_some() {
@@ -6824,7 +6865,7 @@ mod rule_tests {
                 todo.extend(calls(l, true));
             }
         }
-        assert!(["d", "term_panel", "tool_window", "shells_panel", "diff_strip"].iter().all(|f| seen.contains(*f)), "App::draw no longer lends Draw the model (fn d) or draws the terminals (term_panel, shells_panel): update this test");
+        assert!(["d", "term_panel", "tool_window", "shells_panel", "beside_strip"].iter().all(|f| seen.contains(*f)), "App::draw no longer lends Draw the model (fn d) or draws the terminals (term_panel, shells_panel): update this test");
         let (subtasks, icon_grid) = (source("src/subtasks.rs"), source("src/icon_grid.rs"));
         let mut read: Vec<(String, usize, &str)> = vec![];
         for (what, head) in [("Draw", "impl Draw<'_> {"), ("View", "impl View {"), ("Model", "impl Model {")] {
@@ -6835,8 +6876,8 @@ mod rule_tests {
         }
         read.extend(blocks(&icon_grid, "impl AllTab {").into_iter().map(|(n, l)| ("icon_grid.rs AllTab".to_string(), n, l)));
         // the free fns all that calls, in app.rs and the task view's subtasks.rs
-        let (gitui, toolwin) = (source("src/gitui.rs"), source("src/toolwin.rs"));
-        let free = vec![("app.rs", free_fns(&src)), ("subtasks.rs", free_fns(&subtasks)), ("gitui.rs", free_fns(&gitui)), ("toolwin.rs", free_fns(&toolwin))];
+        let (gitui, toolwin, beside, page) = (source("src/gitui.rs"), source("src/toolwin.rs"), source("src/beside.rs"), source("src/page.rs"));
+        let free = vec![("app.rs", free_fns(&src)), ("subtasks.rs", free_fns(&subtasks)), ("gitui.rs", free_fns(&gitui)), ("toolwin.rs", free_fns(&toolwin)), ("beside.rs", free_fns(&beside)), ("page.rs", free_fns(&page))];
         let mut todo: Vec<String> = read.iter().flat_map(|(_, _, l)| calls(l, false)).collect();
         let mut seen_free: HashSet<String> = HashSet::new();
         while let Some(f) = todo.pop() {
@@ -6869,7 +6910,8 @@ mod rule_tests {
             ("cs::trash::remove(", "push Act::EmptyTrash"),
             ("cs::trash::restore(", "push Act::Restore"),
             ("cs::trash::purge(", "leave it to tick"),
-            ("term::launch(", "push Act::OpenDir or Act::EditIconRules"),
+            ("term::launch(", "push Act::OpenDir, Act::OpenFile or Act::EditIconRules"),
+            ("PageView::new(", "push Act::Page"),
             ("last_scan =", "push Act::Rescan"),
             ("git::commit(", "push Act::Commit"),
             ("git::push(", "push Act::PushAsk (asks first)"),
@@ -8542,18 +8584,18 @@ mod act_tests {
         t.frame(&[]);
         assert!(!t.app.v.covered(&t.app.m, i));
         let of = DiffOf::Local { file: file("a.txt", Change::Modified) };
-        t.app.v.diffs.insert(id, DiffView::new(r.root(), of.clone()));
+        t.app.v.beside.insert(id, Beside::new(What::Diff(DiffView::new(r.root(), of.clone()))));
         assert!(t.app.v.covered(&t.app.m, i), "what Claude says meanwhile counts as unseen");
         assert_eq!(t.app.git_want(i).diff, Some(of));
         t.ctx.memory_mut(|m| m.stop_text_input());
         t.frame(&[]);
         press(&mut t, Key::Escape);
-        assert!(t.app.v.diffs.is_empty(), "closed");
+        assert!(t.app.v.beside.is_empty(), "closed");
         assert!(t.app.m.tabs[i].term.focus_next, "the keyboard is Claude's");
         // its session picked again: the diff steps back, its tab stays
-        t.app.v.diffs.insert(id, DiffView::new(r.root(), DiffOf::Local { file: file("a.txt", Change::Modified) }));
+        t.app.v.beside.insert(id, Beside::new(What::Diff(DiffView::new(r.root(), DiffOf::Local { file: file("a.txt", Change::Modified) }))));
         t.apply(vec![Act::Select(i)]);
-        assert!(!t.app.v.diffs[&id].front && !t.app.v.covered(&t.app.m, i));
+        assert!(!t.app.v.beside[&id].front && !t.app.v.covered(&t.app.m, i));
         assert_eq!(t.app.git_want(i).diff, None, "not read while it isn't shown");
         // Esc in the Git window, nothing being typed: the keyboard goes back to Claude
         t.frame(&[]);
@@ -8563,9 +8605,9 @@ mod act_tests {
         press(&mut t, Key::Escape);
         assert!(t.app.m.tabs[i].term.focus_next);
         // ⌘W closes the diff shown, not the session
-        t.app.v.diffs.get_mut(&id).unwrap().front = true;
+        t.app.v.beside.get_mut(&id).unwrap().front = true;
         t.frame(&[(if MAC { Modifiers::MAC_CMD | Modifiers::COMMAND } else { Modifiers::CTRL | Modifiers::SHIFT }, Key::W)]);
-        assert_eq!((t.app.v.diffs.len(), t.app.m.tabs.len(), t.app.v.close_ask), (0, 1, None));
+        assert_eq!((t.app.v.beside.len(), t.app.m.tabs.len(), t.app.v.close_ask), (0, 1, None));
         // a log of nothing, a repo gone: drawn all the same
         t.app.m.git.data.log = Some(std::sync::Arc::new(Log { head: None, branch: None, refs: vec![], commits: vec![], more: false }));
         t.frame(&[]);
@@ -8585,6 +8627,101 @@ mod act_tests {
         // a shell that closed meanwhile
         t.apply(vec![Act::Typing(id, Some(9999))]);
         assert_eq!(t.app.m.tabs[i].shells.focused().unwrap().id, ids[0]);
+    }
+
+    /// A frame drawn with these events, applied; every text on it and where it is.
+    fn seen(t: &mut T, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))), events, focused: true, ..Default::default() };
+        let mut out = t.ctx.clone().run_ui(input, |ui| t.app.draw(ui));
+        out.textures_delta.clear();
+        out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))) } else { None }).collect()
+    }
+
+    /// A click in the middle of `words` where they are drawn, with these keys held.
+    fn click_on(t: &mut T, words: &str, modifiers: Modifiers) {
+        let texts = seen(t, vec![]);
+        let (text, r) = texts.iter().find(|(x, _)| x.contains(words)).unwrap_or_else(|| panic!("no {words} in {texts:?}"));
+        let before = text[..text.find(words).unwrap()].chars().count() + words.chars().count() / 2;
+        let pos = pos2(r.left() + r.width() * (before as f32 + 0.5) / text.chars().count() as f32, r.center().y);
+        seen(t, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            seen(t, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers }]);
+        }
+        seen(t, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+        (0..30).for_each(|_| drop(seen(t, vec![]))); // half a second: the next one isn't its double click
+    }
+
+    /// ⌘+click (Ctrl+click elsewhere) on a .md file's name in Claude's terminal: it is drawn in the terminal's place.
+    #[test]
+    fn act_page() {
+        let mut t = t("page");
+        std::fs::create_dir_all(t.root.join("work/docs")).unwrap();
+        std::fs::write(t.root.join("work/docs/plan.md"), "# The plan\n\nSome **bold** words\n").unwrap();
+        let i = t.tab(Some("s-alpha"));
+        let id = t.app.m.tabs[i].id;
+        t.frame(&[]);
+        // as in Claude's full-screen view, which has the mouse
+        t.app.m.tabs[i].term.write(b"\x1b[?1049h\x1b[?1002h\x1b[?1006hread docs/plan.md:3 now\r".to_vec());
+        assert!(eventually(|| seen(&mut t, vec![]).iter().any(|(s, _)| s.contains("docs/plan.md")) && t.app.m.tabs[i].term.alt_screen()));
+        click_on(&mut t, "docs/plan.md", Modifiers::NONE);
+        assert!(t.app.v.beside.is_empty(), "a plain click is Claude's");
+        click_on(&mut t, "docs/plan.md", Modifiers::COMMAND);
+        assert!(t.app.v.beside.get(&id).is_some_and(|b| b.front) && t.app.v.covered(&t.app.m, i));
+        let mut all = String::new();
+        assert!(eventually(|| {
+            all = seen(&mut t, vec![]).into_iter().map(|(s, _)| s).collect::<Vec<_>>().join("|");
+            all.contains("The plan")
+        }), "{all}");
+        assert!(all.contains("bold") && !all.contains("**") && all.contains("work/docs/plan.md") && all.contains("plan.md|"), "{all}");
+        // in the program .md files open with
+        click_on(&mut t, "Open", Modifiers::NONE);
+        let opened = t.started().last().unwrap().clone();
+        assert!(opened.ends_with("work/docs/plan.md") && !opened.contains(":3"), "{opened}");
+        press(&mut t, Key::Escape);
+        assert!(t.app.v.beside.is_empty() && t.app.m.tabs[i].term.focus_next, "Esc: Claude's terminal again");
+    }
+
+    /// Clicked in a shell: looked for in that shell's folder first; a maximized tool window makes room for it.
+    #[test]
+    fn a_page_from_a_shell() {
+        let mut t = t("page-shell");
+        std::fs::create_dir_all(t.root.join("else")).unwrap();
+        std::fs::write(t.root.join("work/a.md"), "of the session").unwrap();
+        std::fs::write(t.root.join("else/a.md"), "of the shell").unwrap();
+        let (i, _) = shells(&mut t, 1);
+        let id = t.app.m.tabs[i].id;
+        t.apply(vec![Act::ToolMax(id, Tool::Terminal)]);
+        t.frame(&[]);
+        t.frame(&[]);
+        assert!(t.app.v.shell_focus.is_some());
+        let dir = t.root.join("else").to_string_lossy().into_owned();
+        t.apply(vec![Act::Page(id, "a.md".into(), Some(dir))]);
+        assert_eq!(t.app.m.tabs[i].tools.max, None);
+        t.frame(&[]);
+        assert!(eventually(|| seen(&mut t, vec![]).iter().any(|(s, _)| s.contains("of the shell"))));
+        // another one takes its place; its session picked again: it steps back
+        t.apply(vec![Act::Page(id, "gone.md".into(), None)]);
+        assert!(eventually(|| seen(&mut t, vec![]).iter().any(|(s, _)| s.contains("There is no such file in"))));
+        t.apply(vec![Act::Select(i)]);
+        assert!(!t.app.v.beside[&id].front && !t.app.v.covered(&t.app.m, i));
+        // a tab closed meanwhile
+        t.apply(vec![Act::Page(9999, "a.md".into(), None)]);
+        assert_eq!(t.app.v.beside.len(), 1);
+        // the shell, drawn beside the page, doesn't keep the page's Esc
+        t.app.m.tabs[i].shells.panes_mut()[0].term.write(b"cd ../else; echo see a.md\r".to_vec());
+        assert!(eventually(|| seen(&mut t, vec![]).iter().any(|(s, _)| s.contains("see a.md"))));
+        click_on(&mut t, "a.md", Modifiers::COMMAND);
+        assert!(t.app.v.beside[&id].front);
+        assert!(eventually(|| seen(&mut t, vec![]).iter().any(|(s, _)| s.contains("of the shell"))), "looked for where that shell is now");
+        press(&mut t, Key::Escape);
+        assert!(t.app.v.beside.is_empty());
+    }
+
+    #[test]
+    fn act_open_file() {
+        let mut t = t("open-file");
+        t.apply(vec![Act::OpenFile("/r/a b.md".into())]);
+        assert_eq!(t.started(), [format!("{} /r/a b.md", if MAC { "open" } else { "xdg-open" })]);
     }
 
     /// A tab with `n` shells side by side; their ids.

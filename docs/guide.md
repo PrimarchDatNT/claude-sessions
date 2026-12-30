@@ -160,6 +160,10 @@ ones, the old kept as icons.toml.v1).
   terminal. A plain click also goes to a program that asked for mouse reports, so Claude's "Jump to bottom" pill works.
 - **Links**: Ctrl+click (⌘+click on macOS) opens one (http, https, file; OSC 8 links too); holding the key underlines the one
   under the mouse.
+- **A .md file** named in the terminal opens the same way, as it reads, in a tab over Claude's terminal (Esc closes it; it
+  follows the file as it changes). It is looked for in the shell's folder, the session's, and the repos Claude worked in;
+  a name alone is found anywhere in those repos, the one changed last if there are several, but not when git ignores it.
+  **Open** hands it to the program your system opens .md files with.
 - **Files** dropped on the terminal are pasted as quoted paths. "Folder" opens the session's folder in `tre-filemanager` (or
   the older `file-manager`) when installed, else with `xdg-open`; in Finder on macOS.
 
@@ -313,6 +317,7 @@ the real one of `$HOME`: for a picture to publish, run it with a `HOME` of made-
 | `CSA_ASK=quit\|close\|delete\|close-delete\|kill\|force` | a confirmation |
 | `CSA_LOG=1 [CSA_LOG_OPEN=1]` | the selected tab's log [and its last row's View more] |
 | `CSA_TASK=N [CSA_TASK_OPEN=1]` · `CSA_TASKS=real` · `CSA_SUB_MORE=N` | a sub task · the demo tabs' real tasks · N earlier ones listed |
+| `CSA_PAGE=docs/guide.md` | a .md file clicked in the selected tab's terminal |
 | `CSA_CLEANUP=sessions\|trash` · `CSA_UNDO=1` | the Clean up dialog · the Undo after a delete |
 | `CSA_NEW="~/Pro" [CSA_NEW_SEL=N]` | the New session dialog, that typed |
 | `CSA_PICK="query" [CSA_PICK_TAB=all [CSA_PICK_CAT=apps]]` | the Change icon dialog |

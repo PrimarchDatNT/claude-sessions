@@ -6,7 +6,7 @@ use crate::git::{Change, Commit, Data, DiffOf, File, Local, Log, Patch, PatchOf,
 use crate::graph;
 use crate::md::{self, Md};
 use crate::theme::{self, Palette, alpha, hex};
-use crate::toolwin::{self, Glyph};
+use crate::toolwin::{self, Glyph, cut, empty, head, part};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 /// a row of a list or a tree, and the bars over them, px
 const ROW: f32 = 24.0;
-const BAR: f32 = 36.0;
 /// a lane of the graph
 const LANE: f32 = 13.0;
 const LANES: [Color32; graph::COLOURS] = [hex(0x41c77c), hex(0x6aaef0), hex(0xe8b33c), hex(0xc79bea), hex(0xe8926f), hex(0x5fc7c4), hex(0xe77fa6), hex(0xa8bd5a)];
@@ -310,27 +309,6 @@ fn s(n: usize) -> &'static str {
 // ---------------------------------------------------------------- pieces
 
 /// A part of the window, drawn in `rect` and cut there.
-fn part(ui: &mut egui::Ui, rect: Rect, id: &str) -> egui::Ui {
-    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(id));
-    c.set_clip_rect(rect.intersect(ui.clip_rect()));
-    c
-}
-
-/// Text on one line, cut with … at `width`; its width.
-fn cut(p: &egui::Painter, at: Pos2, align: Align2, text: &str, font: FontId, c: Color32, width: f32) -> f32 {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, c);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
-    let g = p.layout_job(job);
-    let w = g.size().x;
-    p.galley(align.anchor_size(at, g.size()).min, g, c);
-    w
-}
-
-fn empty(ui: &mut egui::Ui, text: &str, pal: &Palette) {
-    ui.add_space(18.0);
-    ui.vertical_centered(|ui| ui.label(egui::RichText::new(text).color(pal.fg_dim)));
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Tick {
     On,
@@ -731,17 +709,6 @@ fn history(ui: &mut egui::Ui, area: Rect, l: &Look, log: &Arc<Log>, v: &mut GitV
         done |= dropped;
     }
     (ask, done)
-}
-
-/// The bar over a column, and the rest of it.
-fn head<R>(ui: &mut egui::Ui, pal: &Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> Rect {
-    let r = ui.max_rect();
-    let bar = Rect::from_min_size(r.min, vec2(r.width(), BAR));
-    ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, pal.border));
-    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(8.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    c.spacing_mut().item_spacing.x = 6.0;
-    add(&mut c);
-    Rect::from_min_max(pos2(r.left(), bar.bottom()), r.max)
 }
 
 fn branches(ui: &mut egui::Ui, log: &Log, v: &mut GitView, pal: &Palette) {
@@ -1389,7 +1356,6 @@ struct Read {
 pub struct DiffView {
     pub root: String,
     pub of: DiffOf,
-    pub front: bool,
     read: Option<Read>,
     /// a .md file drawn, in place of its diff; and the text it is drawn from
     pub page: bool,
@@ -1398,7 +1364,6 @@ pub struct DiffView {
     x: f32,
     y: f32,
     jump: Option<Jump>,
-    armed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1424,7 +1389,7 @@ const NUMBERS: f32 = 42.0;
 
 impl DiffView {
     pub fn new(root: String, of: DiffOf) -> DiffView {
-        DiffView { root, of, front: true, read: None, page: false, drawn: None, x: 0.0, y: 0.0, jump: Some(Jump::First), armed: false }
+        DiffView { root, of, read: None, page: false, drawn: None, x: 0.0, y: 0.0, jump: Some(Jump::First) }
     }
 
     /// The file is asked for whole: to be drawn.
@@ -1433,7 +1398,7 @@ impl DiffView {
     }
 
     /// Its tab beside Claude's: "app.rs (8873dd86)".
-    fn name(&self) -> (String, String) {
+    pub fn name(&self) -> (String, String) {
         let name = self.of.file().path.rsplit('/').next().unwrap_or("").to_string();
         match &self.of {
             DiffOf::Commit { hash, .. } => (name, format!("({})", short(hash))),
@@ -1458,7 +1423,7 @@ impl DiffView {
             DiffOf::Commit { hash, .. } => DiffOf::Commit { hash: hash.clone(), file },
             DiffOf::Local { .. } => DiffOf::Local { file },
         };
-        *self = DiffView { front: self.front, page: self.page, ..DiffView::new(std::mem::take(&mut self.root), of) };
+        *self = DiffView { page: self.page, ..DiffView::new(std::mem::take(&mut self.root), of) };
     }
 
     /// Takes the newest patch of its file.
@@ -1480,26 +1445,8 @@ impl DiffView {
     }
 }
 
-/// The tabs over the session's terminal while a diff is open; true: the diff is closed.
-pub fn strip(ui: &mut egui::Ui, v: &mut DiffView, pal: &Palette) -> bool {
-    ui.spacing_mut().item_spacing.x = 0.0;
-    let mut close = false;
-    ui.horizontal_centered(|ui| {
-        if toolwin::tab(ui, "Claude", Some(Glyph::Terminal), "", !v.front, false, pal).0.clicked() {
-            v.front = false;
-        }
-        let (name, of) = v.name();
-        let (r, x) = toolwin::tab(ui, &name, Some(Glyph::File), &of, v.front, true, pal);
-        if r.clicked() {
-            v.front = true;
-        }
-        close = x;
-    });
-    close
-}
-
-/// The diff drawn; true: Esc closed it.
-pub fn diff_pane(ui: &mut egui::Ui, v: &mut DiffView, d: &Data, pal: &Palette, free: bool) -> bool {
+/// The diff drawn, or its file as it reads.
+pub fn diff_pane(ui: &mut egui::Ui, v: &mut DiffView, d: &Data, pal: &Palette) {
     v.take(d);
     let area = ui.max_rect();
     ui.painter().rect_filled(area, 0.0, pal.bg_main);
@@ -1557,18 +1504,15 @@ pub fn diff_pane(ui: &mut egui::Ui, v: &mut DiffView, d: &Data, pal: &Palette, f
         let mut p = part(ui, r.shrink2(vec2(24.0, 0.0)), "page");
         let at = std::path::Path::new(&v.root).join(&v.of.file().path);
         let dir = at.parent().unwrap_or(&at).to_path_buf();
-        match v.drawn.as_mut().map(|(t, md)| (&**t, md)) {
+        match &mut v.drawn {
+            Some((t, md)) => crate::page::draw(&mut p, "page", Some(&**t), md, &dir, pal),
             None => empty(&mut p, "Reading…", pal),
-            Some((Ok(Patch::Text(t)), md)) => md.page(&mut p, "page", t, &dir, 14.0, pal),
-            Some((Ok(Patch::Binary), _)) => empty(&mut p, "A binary file", pal),
-            Some((Ok(Patch::Large), _)) => empty(&mut p, "Too large to show (over 4 MB)", pal),
-            Some((Err(e), _)) => empty(&mut p, e, pal),
         }
         if let Some(f) = next {
             v.step(f);
             ui.ctx().request_repaint();
         }
-        return crate::app::esc_release(ui, &mut v.armed, free);
+        return;
     }
     // what each side is
     let commit = |h: &str| d.log.as_ref().and_then(|l| l.commits.iter().find(|c| c.hash == h));
@@ -1608,7 +1552,6 @@ pub fn diff_pane(ui: &mut egui::Ui, v: &mut DiffView, d: &Data, pal: &Palette, f
         v.step(f);
         ui.ctx().request_repaint();
     }
-    crate::app::esc_release(ui, &mut v.armed, free)
 }
 
 /// Both sides, scrolled together: the line a third down the view is at the same place in both, and a ribbon joins each
@@ -2249,14 +2192,15 @@ mod tests {
 
     #[test]
     fn esc_closes_the_diff() {
+        use crate::beside::{self, Beside, What};
         let mut d = data();
         let of = DiffOf::Commit { hash: "aaaa1111".into(), file: file("src/app.rs", Change::Modified) };
         d.patch = Some((of.clone(), Arc::new(Ok(Patch::Text(PATCH.into())))));
         let mut s = Screen::new(d);
-        let mut v = DiffView::new("/r/app".into(), of);
-        let draw = |s: &mut Screen, v: &mut DiffView, events: Vec<Event>| {
+        let mut v = Beside::new(What::Diff(DiffView::new("/r/app".into(), of)));
+        let draw = |s: &mut Screen, v: &mut Beside, events: Vec<Event>| {
             let (mut closed, pal) = (false, Palette::default());
-            s.draw(events, &mut |ui, d, _, _| closed = diff_pane(ui, v, d, &pal, true));
+            s.draw(events, &mut |ui, d, _, _| closed = beside::pane(ui, v, d, &pal, true) == Some(beside::Ask::Close));
             closed
         };
         let esc = |pressed| Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: M::NONE };
@@ -2273,11 +2217,11 @@ mod tests {
         draw(&mut s, &mut v, vec![Event::PointerMoved(next), button(true)]);
         draw(&mut s, &mut v, vec![button(false)]);
         draw(&mut s, &mut v, vec![]);
-        assert_eq!(v.of.file().path, "src/new.rs");
+        assert_eq!(v.diff().unwrap().of.file().path, "src/new.rs");
         assert!(!s.has("added") && s.has("2/3"));
         // git's answer when there is no text to show
         for (p, says) in [(Ok(Patch::Binary), "A binary file"), (Ok(Patch::Large), "Too large"), (Ok(Patch::Text(String::new())), "An empty file"), (Err("fatal: x".to_string()), "fatal: x")] {
-            s.d.patch = Some((v.of.clone(), Arc::new(p)));
+            s.d.patch = Some((v.diff().unwrap().of.clone(), Arc::new(p)));
             draw(&mut s, &mut v, vec![]);
             assert!(s.texts.iter().any(|t| t.0.starts_with(says)), "{says}");
         }
@@ -2294,7 +2238,7 @@ mod tests {
         let draw = |s: &mut Screen, v: &mut DiffView, events: Vec<Event>| {
             let pal = Palette::default();
             s.draw(events, &mut |ui, d, _, _| {
-                diff_pane(ui, v, d, &pal, true);
+                diff_pane(ui, v, d, &pal);
             });
         };
         for _ in 0..2 {

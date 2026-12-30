@@ -18,6 +18,7 @@
 //!   dialog with that typed [on its All icons tab, one category].
 
 mod app;
+mod beside;
 mod diff;
 mod git;
 mod gitui;
@@ -29,6 +30,7 @@ mod icons;
 mod md;
 mod mem;
 mod notify;
+mod page;
 mod ptyd;
 mod reader;
 mod shells;

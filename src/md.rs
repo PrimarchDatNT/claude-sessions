@@ -57,12 +57,23 @@ impl Md {
     /// A whole file, scrolling by itself: only what is visible is laid out. `dir`: where its pictures are; those of the
     /// web aren't fetched.
     pub fn page(&mut self, ui: &mut egui::Ui, id: &str, text: &str, dir: &std::path::Path, size: f32, pal: &Palette) {
-        let text = self.page.get_or_insert_with(|| worded(text));
+        let text = self.page.get_or_insert_with(|| worded(&fronted(text)));
+        ui.add_space(10.0);
         styled(ui, size, pal, |ui| {
             let look = egui_commonmark::CommonMarkScrollOptions::default();
             let width = ui.available_width() as usize;
             CommonMarkViewer::new().default_implicit_uri_scheme(format!("file://{}/", dir.display())).max_image_width(Some(width)).show_scrollable(egui::Id::unique(id), ui, &mut self.cache, &look, text);
         });
+    }
+}
+
+/// The fields a file starts with between two `---` (a skill's name and description), as a block of code: markdown takes
+/// them for a heading.
+fn fronted(text: &str) -> String {
+    let fields = text.strip_prefix("---\n").and_then(|t| t.split_once("\n---\n").or_else(|| Some((t.strip_suffix("\n---")?, ""))));
+    match fields {
+        Some((f, rest)) if f.lines().next().is_some_and(|l| l.contains(':')) && !f.contains("```") => format!("```yaml\n{f}\n```\n{rest}"),
+        _ => text.into(),
     }
 }
 
@@ -172,6 +183,16 @@ mod tests {
                 opened += out.platform_output.commands.iter().filter(|c| matches!(c, OutputCommand::OpenUrl(_))).count();
             }
             assert_eq!(opened, urls, "{text}");
+        }
+    }
+
+    #[test]
+    fn front_matter_is_no_heading() {
+        assert_eq!(fronted("---\nname: a\nx: 1\n---\n\n# T\n"), "```yaml\nname: a\nx: 1\n```\n\n# T\n");
+        assert_eq!(fronted("---\nname: a\n---"), "```yaml\nname: a\n```\n");
+        // rules, not fields
+        for t in ["# T\n---\na: b\n---\n", "---\n\nText: this\n\n---\n", "---\nname: a\n", "---"] {
+            assert_eq!(fronted(t), t);
         }
     }
 

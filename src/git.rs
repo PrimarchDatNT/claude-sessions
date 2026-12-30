@@ -482,13 +482,7 @@ pub fn page(b: &Blocking, root: &str, of: &DiffOf) -> Result<Patch, String> {
     let gone = f.change == Change::Deleted;
     let name = match of {
         DiffOf::Local { .. } if !gone => {
-            let path = Path::new(root).join(&f.path);
-            let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", f.path))?;
-            return match meta.len() > PATCH as u64 {
-                _ if !meta.is_file() => Err("Not a file".into()),
-                true => Ok(Patch::Large),
-                false => std::fs::read(&path).map(as_text).map_err(|e| format!("{}: {e}", f.path)),
-            };
+            return on_disk(b, &Path::new(root).join(&f.path)).map_err(|e| format!("{}: {e}", f.path));
         }
         DiffOf::Local { .. } => format!("HEAD:{}", f.path),
         DiffOf::Commit { hash, .. } => {
@@ -497,6 +491,21 @@ pub fn page(b: &Blocking, root: &str, of: &DiffOf) -> Result<Patch, String> {
         }
     };
     Ok(output(b, git(root, &["cat-file", "blob", &name]), None, PATCH)?.map_or(Patch::Large, as_text))
+}
+
+/// A file on disk, whole.
+pub fn on_disk(_: &Blocking, path: &Path) -> Result<Patch, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    match meta.len() > PATCH as u64 {
+        _ if !meta.is_file() => Err("Not a file".into()),
+        true => Ok(Patch::Large),
+        false => std::fs::read(path).map(as_text).map_err(|e| e.to_string()),
+    }
+}
+
+/// The paths of the files git knows in a repo, and of those it would add.
+pub fn files(b: &Blocking, root: &str) -> Result<Vec<String>, String> {
+    Ok(parts(&run(b, root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?).map(text).collect())
 }
 
 fn as_text(bytes: Vec<u8>) -> Patch {

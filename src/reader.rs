@@ -17,10 +17,8 @@ pub struct Reader<T> {
     pub thread: std::thread::JoinHandle<()>,
 }
 
-/// What the reader does with the file each second: read what was appended (Ok(true): something changed)
-pub type Update<T> = fn(&mut T, &cs::Blocking, &std::path::Path) -> std::io::Result<bool>;
-
-pub fn read<T: Default + Clone + Send + 'static>(path: String, ctx: egui::Context, update: Update<T>) -> Reader<T> {
+/// `update`: what the reader does with the file each second, read what was appended (Ok(true): something changed).
+pub fn read<T: Default + Clone + Send + 'static>(path: String, ctx: egui::Context, update: impl Fn(&mut T, &cs::Blocking, &std::path::Path) -> std::io::Result<bool> + Send + 'static) -> Reader<T> {
     let slot = Arc::new(Mutex::new(None));
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let out = slot.clone();

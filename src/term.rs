@@ -103,6 +103,8 @@ pub struct Terminal {
     notice: Option<(String, f64)>,
     /// cells of the link under the pointer while ⌘ (Ctrl elsewhere) is held: drawn underlined
     hover_link: Vec<Point>,
+    /// a .md file clicked, as written: the app shows it
+    page_asked: Option<String>,
     pub focus_next: bool,
     shown: Arc<AtomicBool>,
     rows: RowCache,
@@ -1109,6 +1111,7 @@ impl Terminal {
             program_copy: None,
             notice: None,
             hover_link: Vec::new(),
+            page_asked: None,
             focus_next: true,
             shown,
             rows: RowCache::default(),
@@ -1381,9 +1384,14 @@ impl Terminal {
             // ⌘+click (Ctrl+click elsewhere) opens the link under the pointer
             if let Some(p) = resp.interact_pointer_pos() {
                 let (pt, _) = self.point_at(rect, p, offset);
-                if let Some(link) = link_at(&self.term.lock(), pt) {
-                    open_url(&link.url);
-                    self.notice = Some((format!("Opening {}", right_trunc_chars(&link.url, 60)), now));
+                let link = link_at(&self.term.lock(), pt); // not locked as the link is opened
+                match link.map(|l| l.to) {
+                    Some(To::Url(url)) => {
+                        open_url(&url);
+                        self.notice = Some((format!("Opening {}", right_trunc_chars(&url, 60)), now));
+                    }
+                    Some(To::Page(path)) => self.page_asked = Some(path),
+                    None => {}
                 }
             }
         } else if resp.clicked() {
@@ -1779,6 +1787,11 @@ impl Terminal {
         Some(name).filter(|n| !n.is_empty())
     }
 
+    /// The .md file clicked since the last call.
+    pub fn take_page(&mut self) -> Option<String> {
+        self.page_asked.take()
+    }
+
     /// The folder its shell is in now.
     pub fn cwd(&self) -> Option<String> {
         #[cfg(target_os = "macos")]
@@ -1919,8 +1932,38 @@ fn grid_has_text(term: &Term<Listener>) -> bool {
     })
 }
 
+#[derive(Clone, PartialEq, Debug)]
+pub enum To {
+    /// for the system to open
+    Url(String),
+    /// a .md file, as written: the app draws it
+    Page(String),
+}
+
+impl To {
+    fn url(url: String) -> To {
+        let path = url.get(..7).filter(|s| s.eq_ignore_ascii_case("file://")).and_then(|_| file_path(&url[7..]));
+        path.filter(|p| crate::md::is_page(p)).map_or(To::Url(url), To::Page)
+    }
+}
+
+/// The path in what follows `file://` (a host, then the path, its odd characters as %20).
+fn file_path(rest: &str) -> Option<String> {
+    let path = rest[rest.find('/')?..].split(['#', '?']).next()?.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < path.len() {
+        let hex = path.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex.filter(|_| path[i] == b'%') {
+            Some(c) => (out.push(c), i += 3),
+            None => (out.push(path[i]), i += 1),
+        };
+    }
+    String::from_utf8(out).ok()
+}
+
 pub struct Link {
-    pub url: String,
+    pub to: To,
     /// grid points of its characters (line as in the grid: negative = scrollback)
     pub cells: Vec<Point>,
 }
@@ -1953,8 +1996,8 @@ fn right_trunc_chars(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { s.chars().take(n - 1).collect::<String>() + "…" }
 }
 
-/// The link at a grid point: the cell's OSC 8 hyperlink, else an http(s)/file URL written in the text of its
-/// line (soft-wrapped rows joined, so a URL the terminal wrapped is found whole).
+/// The link at a grid point: the cell's OSC 8 hyperlink, else an http(s)/file URL or the path of a .md file written in
+/// the text of its line (soft-wrapped rows joined, so one the terminal wrapped is found whole).
 pub fn link_at(term: &Term<Listener>, pt: Point) -> Option<Link> {
     let grid = term.grid();
     let (top, bottom) = (-(grid.history_size() as i32), grid.screen_lines() as i32 - 1);
@@ -1984,7 +2027,7 @@ pub fn link_at(term: &Term<Listener>, pt: Point) -> Option<Link> {
                 }
             }
         }
-        return Some(Link { url: uri, cells });
+        return Some(Link { to: To::url(uri), cells });
     }
     // the logical line around the point, one char per cell (wide-char spacers skipped)
     let (mut l0, mut l1) = (pt.line.0, pt.line.0);
@@ -2011,8 +2054,24 @@ pub fn link_at(term: &Term<Listener>, pt: Point) -> Option<Link> {
         }
     }
     let click = click?;
-    let (start, end) = url_span(&chars, click)?;
-    Some(Link { url: chars[start..end].iter().collect(), cells: at[start..end].to_vec() })
+    let link = |(a, b): (usize, usize), to: fn(String) -> To| Link { to: to(chars[a..b].iter().collect()), cells: at[a..b].to_vec() };
+    url_span(&chars, click).map(|s| link(s, To::url)).or_else(|| page_span(&chars, click).map(|s| link(s, To::Page)))
+}
+
+/// The path of a .md file in `chars` that covers index `i`, as a char range: "docs/guide.md" of `(docs/guide.md:17)`.
+fn page_span(chars: &[char], i: usize) -> Option<(usize, usize)> {
+    let stop = |c: char| c.is_whitespace() || c == '\0' || "<>\"'`|(){}[]*,;:=#…“”‘’".contains(c) || ('\u{2500}'..='\u{259f}').contains(&c);
+    if stop(*chars.get(i)?) {
+        return None;
+    }
+    let mut start = chars[..i].iter().rposition(|&c| stop(c)).map_or(0, |k| k + 1);
+    let mut end = chars[i..].iter().position(|&c| stop(c)).map_or(chars.len(), |k| i + k);
+    // Claude's @docs/guide.md; the end of a sentence
+    start += chars[start..end].iter().take_while(|&&c| c == '@').count();
+    end -= chars[start..end].iter().rev().take_while(|&&c| ".!?".contains(c)).count();
+    let path: String = chars.get(start..end)?.iter().collect();
+    let named = path.rsplit('/').next().is_some_and(|n| !n.starts_with('.'));
+    ((start..end).contains(&i) && named && crate::md::is_page(&path)).then_some((start, end))
 }
 
 /// The http(s)/file URL in `chars` that covers index `i`, as a char range.
@@ -2240,7 +2299,7 @@ mod link_tests {
 
     #[test]
     fn links_on_a_real_grid() {
-        use super::{Listener, Size, link_at};
+        use super::{Listener, Size, To, link_at};
         use alacritty_terminal::index::{Column, Line, Point};
         use alacritty_terminal::term::{Config, Term};
         use alacritty_terminal::vte::ansi::Processor;
@@ -2253,12 +2312,45 @@ mod link_tests {
         let mut vt: Processor = Processor::new();
         // a URL the terminal soft-wraps over two rows, then an OSC 8 hyperlink on plain text
         vt.advance(&mut term, b"see https://example.com/path/x ok\r\n\x1b]8;;https://a.dev/doc\x1b\\the docs\x1b]8;;\x1b\\ here");
-        let at = |l: i32, c: usize| link_at(&term, Point::new(Line(l), Column(c))).map(|k| (k.url, k.cells.len()));
-        assert_eq!(at(1, 3), Some(("https://example.com/path/x".to_string(), 26)));
-        assert_eq!(at(0, 6), Some(("https://example.com/path/x".to_string(), 26)));
+        let at = |l: i32, c: usize| link_at(&term, Point::new(Line(l), Column(c))).map(|k| (k.to, k.cells.len()));
+        let web = |u: &str, n: usize| Some((To::Url(u.into()), n));
+        assert_eq!(at(1, 3), web("https://example.com/path/x", 26));
+        assert_eq!(at(0, 6), web("https://example.com/path/x", 26));
         assert_eq!(at(0, 1), None);
-        assert_eq!(at(2, 2), Some(("https://a.dev/doc".to_string(), 8)));
+        assert_eq!(at(2, 2), web("https://a.dev/doc", 8));
         assert_eq!(at(2, 12), None);
+        // a .md file: its path wrapped, and as Claude Code links the files it names
+        vt.advance(&mut term, b"\r\nread docs/long/guide.md:7\r\n\x1b]8;;file:///r/My%20notes.md\x1b\\notes\x1b]8;;\x1b\\ \x1b]8;;file:///r/a.png\x1b\\pic\x1b]8;;\x1b\\");
+        let at = |l: i32, c: usize| link_at(&term, Point::new(Line(l), Column(c))).map(|k| (k.to, k.cells.len()));
+        assert_eq!(at(4, 1), Some((To::Page("docs/long/guide.md".into()), 18)));
+        assert_eq!(at(3, 6), Some((To::Page("docs/long/guide.md".into()), 18)));
+        assert_eq!((at(3, 1), at(4, 4)), (None, None));
+        assert_eq!(at(5, 2), Some((To::Page("/r/My notes.md".into()), 5)));
+        assert_eq!(at(5, 7), web("file:///r/a.png", 3));
+    }
+
+    #[test]
+    fn md_files_in_terminal_text() {
+        let page = |text: &str, at: &str| {
+            let chars: Vec<char> = text.chars().collect();
+            super::page_span(&chars, text[..text.find(at).unwrap()].chars().count()).map(|(a, b)| chars[a..b].iter().collect::<String>())
+        };
+        for (text, path) in [
+            ("xem `docs/guide.md`.", "docs/guide.md"),
+            ("sửa xong README.md.", "README.md"),
+            ("⏺ Update(~/x/CLAUDE.md)", "~/x/CLAUDE.md"),
+            ("(/r/a b/../c.MD:17:3)", "b/../c.MD"),
+            ("[guide](docs/guide.md#wheel)", "docs/guide.md"),
+            ("@docs/ghi-chú.md, …", "docs/ghi-chú.md"),
+            ("│ **notes.md** │", "notes.md"),
+            (" src/app.rs, plan.markdown", "plan.markdown"),
+        ] {
+            assert_eq!(page(text, path).as_deref(), Some(path), "{text}");
+            assert_eq!(page(text, path.rsplit('.').next().unwrap()).as_deref(), Some(path), "{text}: at its end");
+        }
+        for (text, at) in [("*.md", "md"), (".md", "md"), ("docs/.md", "md"), ("a.md ", " "), ("src/md.rs", "md"), ("cmd", "md"), ("x.md:17", "17"), ("x.mdown", "x")] {
+            assert_eq!(page(text, at), None, "{text}");
+        }
     }
 
     #[test]

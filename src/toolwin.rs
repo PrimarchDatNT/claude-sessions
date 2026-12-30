@@ -189,6 +189,40 @@ pub fn bar(ui: &mut egui::Ui, id: egui::Id, line: Rect, down: bool, pal: &Palett
     (at, r.drag_stopped())
 }
 
+const BAR: f32 = 36.0;
+
+pub fn part(ui: &mut egui::Ui, rect: Rect, id: &str) -> egui::Ui {
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(id));
+    c.set_clip_rect(rect.intersect(ui.clip_rect()));
+    c
+}
+
+/// Text on one line, cut with … at `width`; its width.
+pub fn cut(p: &egui::Painter, at: Pos2, align: Align2, text: &str, font: FontId, c: Color32, width: f32) -> f32 {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, c);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+    let g = p.layout_job(job);
+    let w = g.size().x;
+    p.galley(align.anchor_size(at, g.size()).min, g, c);
+    w
+}
+
+pub fn empty(ui: &mut egui::Ui, text: &str, pal: &Palette) {
+    ui.add_space(18.0);
+    ui.vertical_centered(|ui| ui.label(egui::RichText::new(text).color(pal.fg_dim)));
+}
+
+/// The bar over a column, and the rest of it.
+pub fn head<R>(ui: &mut egui::Ui, pal: &Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> Rect {
+    let r = ui.max_rect();
+    let bar = Rect::from_min_size(r.min, vec2(r.width(), BAR));
+    ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, pal.border));
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(8.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    c.spacing_mut().item_spacing.x = 6.0;
+    add(&mut c);
+    Rect::from_min_max(pos2(r.left(), bar.bottom()), r.max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
