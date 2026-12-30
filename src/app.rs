@@ -3207,19 +3207,23 @@ impl Draw<'_> {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
-                self.token_chip(ui, acts);
+                // a line between each two of them
                 ui.spacing_mut().item_spacing.x = 4.0;
-                self.branch_chip(ui, acts);
-                if let Some(t) = self.v.sel.map(|s| &self.m.tabs[s]) {
+                self.token_chip(ui, acts);
+                let tab = self.v.sel.map(|s| &self.m.tabs[s]);
+                if tab.is_some_and(|t| t.id == self.m.git.data.tab) && self.m.git.data.root.is_some() {
                     toolwin::gap(ui, &pal);
-                    for (tool, glyph, name, tip) in TOOLS.into_iter().rev() {
-                        let on = t.tools.shown(tool);
-                        if toolwin::chip(ui, glyph, name, &k(tip), on, &pal).clicked() {
-                            acts.push(Act::Tool(t.id, tool, !on));
-                        }
-                    }
-                    ui.add_space(8.0);
                 }
+                self.branch_chip(ui, acts);
+                for (tool, glyph, name, tip) in TOOLS.into_iter().rev() {
+                    let Some(t) = tab else { break };
+                    toolwin::gap(ui, &pal);
+                    let on = t.tools.shown(tool);
+                    if toolwin::chip(ui, glyph, name, &k(tip), on, &pal).clicked() {
+                        acts.push(Act::Tool(t.id, tool, !on));
+                    }
+                }
+                toolwin::gap(ui, &pal);
                 ui.spacing_mut().item_spacing.x = 16.0;
                 ui.label(t(format!("{} sessions", self.m.sessions.len()), pal.fg_muted));
                 if self.m.update_ready {
