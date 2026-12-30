@@ -1,6 +1,6 @@
 # Updating the app without losing running sessions
 
-Status: option A3 (below) is implemented: `src/ptyd.rs`, wired in `src/term.rs` and `src/app.rs`. The other options
+Status: option A3 (below) is implemented: `src/ptyd.rs`, wired in `src/term.rs` and `src/app/` (`tabs.rs`, `quit.rs`). The other options
 are kept as the reasoning behind the choice. Written 2026-12-07.
 
 ## What was built (A3)

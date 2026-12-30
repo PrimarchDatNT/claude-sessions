@@ -160,6 +160,12 @@ fn drawing_only_records_acts() {
     for f in &seen {
         read.extend(methods[f].iter().map(|&(p, n, l)| (format!("App::{f}"), p, n, l)));
     }
+    // src/app/ui is drawing, whatever calls it: nothing there takes the App, or the model to change it
+    let ui: Vec<_> = app.iter().filter(|(p, _)| p.starts_with("src/app/ui/")).flat_map(|(p, s)| s.lines().enumerate().map(move |(n, l)| (p.as_str(), n + 1, l))).collect();
+    assert!(!ui.is_empty(), "no src/app/ui: update this test");
+    let takes: Vec<_> = ui.iter().filter(|(_, _, l)| ["impl App", "&mut App", "&mut Model"].iter().any(|t| l.contains(t))).map(|(p, n, l)| format!("{p}:{n}: {}", l.trim())).collect();
+    assert!(takes.is_empty(), "src/app/ui only draws (impl Draw): what changes the model goes in src/app, set going by an Act:\n{}", takes.join("\n"));
+    read.extend(ui.into_iter().map(|(p, n, l)| ("src/app/ui".to_string(), p, n, l)));
     // the free fns all that calls, in the files that draw
     let all = sources();
     let draws = |p: &str| ["src/app/", "src/gitui/"].iter().any(|d| p.starts_with(d)) || ["subtasks", "toolwin", "beside", "page", "widgets"].iter().any(|f| p == format!("src/{f}.rs"));

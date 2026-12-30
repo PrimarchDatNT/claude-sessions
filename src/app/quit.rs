@@ -93,7 +93,6 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    /// Show the "Quit?" dialog, bringing the window back if it is minimized or behind others
     /// Tabs whose Claude is working or whose background jobs run: quitting would stop them.
     pub(super) fn running(&self) -> usize {
         if self.m.demo { 0 } else { self.m.tabs.iter().filter(|t| t.would_end().is_some()).count() + usize::from(self.m.git_writes().is_some()) }
@@ -176,6 +175,7 @@ impl App {
         }
     }
 
+    /// Show the "Quit?" dialog, bringing the window back if it is minimized or behind others
     pub(super) fn ask_quit(&mut self, ctx: &egui::Context) {
         self.v.quit_ask = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));

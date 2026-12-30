@@ -53,7 +53,7 @@ Here:
 - Right-click a Log row → Mark / Edit note / Remove. Stored in ~/.local/state/claude-sessions/marks.json as
   `{session_id: {request_uuid: {note, ts}}}`: keyed by uuid, not by number, so a compaction or a rewind doesn't
   move it (same need for `Row.uuid` as in 1).
-- Marked rows get an amber mark in the Log (`log_row`, src/app.rs); a "Marks" list (a section in the tree or a
+- Marked rows get an amber mark in the Log (`log_row`, src/app/log.rs); a "Marks" list (a section in the tree or a
   popup like View more) lists every marked request across sessions, newest first; a click opens that session's
   tab with its Log scrolled to the row.
 - "Send note to Claude": paste the note into the tab's prompt (`Terminal::paste`, src/term.rs), never pressing

@@ -31,7 +31,7 @@ pub struct Palette {
     pub sel_off: Color32,
     pub danger: Color32,
     pub accent: Color32,
-    /// a dialog's action button (app::cta): white text on it, 4.5:1 (on the accent only 2.2:1)
+    /// a dialog's action button (widgets::cta): white text on it, 4.5:1 (on the accent only 2.2:1)
     pub cta: Color32,
     pub cta_hover: Color32,
     pub run: Color32,

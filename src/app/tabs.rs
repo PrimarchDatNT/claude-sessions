@@ -1,14 +1,15 @@
 //! Tabs and shells: opened, closed, kept for the next start and taken back from the keeper.
 use crate::app::App;
 use crate::app::keys::MAC;
-use crate::app::saved::{Kept, Saved, SavedWindow, home};
+use crate::app::saved::{Kept, Saved, SavedWindow, home, state_file};
 use crate::app::tab::{Pane, State, Tab, Tool, Tools};
-use crate::hooks::ENV_TAB;
+use crate::hooks::{ENV_TAB, Tail};
 use crate::shells::Shells;
 use crate::term::{self, Terminal};
 use crate::tokens::{self, Account};
 use eframe::egui;
 use std::collections::HashMap;
+use std::path::Path;
 
 impl App {
     pub(super) fn save_tabs(&self) {
@@ -304,6 +305,57 @@ impl App {
         }
         if closed > 0 {
             self.v.toast("Folder not trusted, so Claude didn't start: tab closed".into(), ctx);
+        }
+    }
+
+    /// At start: the tabs the last run left.
+    pub(super) fn tabs_back(&mut self, ctx: &egui::Context) {
+        *self.m.keeper.get() = crate::ptyd::client();
+        let saved: Vec<Saved> = std::fs::read(state_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // the sessions the app before left running (a restart for an update, a crash) come back as they were;
+        // the other saved tabs are resumed as before
+        let mut kept = self.m.keeper.get().and_then(|k| k.adopt().map_err(|e| eprintln!("claude-sessions: adopting sessions: {e}")).ok()).unwrap_or_default();
+        self.m.next_id = kept.iter().map(|a| a.tab).chain(saved.iter().map(|s| s.tab)).max().unwrap_or(0) + 1;
+        let shell_sids: Vec<u64> = saved.iter().flat_map(|s| s.window.shells.sids()).collect();
+        for mut s in saved {
+            if let Some(i) = s.sid.and_then(|sid| kept.iter().position(|a| a.sid == sid)) {
+                let a = kept.remove(i);
+                // a fresh "New session" tab (Claude never started): drop its shell instead of bringing
+                // it back — it would show every launch, only to be closed by hand
+                if s.session.is_none() && !s.seen && s.window.shells.is_empty() {
+                    if let Some(k) = *self.m.keeper.get() {
+                        k.close(a.sid);
+                    }
+                    continue;
+                }
+                self.take_back(ctx, a, Some(s), &mut kept);
+            } else if s.session.is_some() && Path::new(&s.cwd).is_dir() {
+                let (window, n) = (std::mem::take(&mut s.window), self.m.tabs.len());
+                self.open_as(ctx, s.cwd, s.session, false, s.account);
+                if self.m.tabs.len() > n {
+                    // its shells may have outlived its claude's
+                    self.window_back(ctx, n, window, &mut kept);
+                }
+            }
+        }
+        // a shell whose tab didn't come back has no place
+        kept.retain(|a| {
+            let shell = shell_sids.contains(&a.sid);
+            if shell && let Some(k) = *self.m.keeper.get() {
+                k.close(a.sid);
+            }
+            !shell
+        });
+        for a in kept {
+            self.take_back(ctx, a, None, &mut vec![]); // opened just before a crash, not saved yet
+        }
+        crate::ptyd::clear_snapshots();
+        let taken: Vec<u64> = self.m.tabs.iter().filter(|t| t.sid.is_some()).map(|t| t.id).collect();
+        self.m.tail = Tail::kept(!taken.is_empty());
+        self.m.backlog_only = Some(taken);
+        if !self.m.tabs.is_empty() {
+            self.v.sel = Some(0);
+            self.save_tabs();
         }
     }
 }

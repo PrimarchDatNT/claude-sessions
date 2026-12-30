@@ -91,7 +91,11 @@ flowchart TB
 
 | | |
 |---|---|
-| `src/app.rs` | the window: `Model`, `View`, `Draw`, `Act` |
+| `src/app/` | the window: what it knows (`model`, `tab`), what is on screen (`view`), what you can do (`act`), what does it (`tabs`, `accounts`, `git_jobs`, `trash`, `quit`), what goes on by itself (`tick`) |
+| `src/app/ui/` | its drawing, `impl Draw`: the tree, the status bar, the dialogs |
+| `src/gitui/` · `git.rs` · `diff.rs` · `graph.rs` | the Git window · git itself · a patch as two sides · the commit graph |
+| `src/page.rs` · `md.rs` · `beside.rs` | a Markdown file as it reads · Markdown · what opens beside Claude |
+| `src/toolwin.rs` · `shells.rs` · `widgets.rs` | the tool windows' frame · how their shells are laid out · parts the views share |
 | `src/term.rs` | the terminal: drawing, selection, keys, mouse |
 | `src/ptyd.rs` | the keeper and its protocol |
 | `src/hooks.rs` | the Claude Code hook and the file it writes |

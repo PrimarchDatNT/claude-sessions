@@ -9,6 +9,7 @@ mod parts;
 mod rows;
 mod shortcuts;
 mod status_bar;
+mod toasts;
 mod tool_windows;
 mod tree;
 
