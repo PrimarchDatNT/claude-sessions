@@ -13,6 +13,7 @@ use crate::term::{self, Terminal};
 use crate::toolwin::{self, Glyph};
 use crate::theme::{self, Palette, alpha};
 use crate::tokens::{self, Account};
+use crate::widgets::{LOG_ROW_H, cta, esc_release, log_dot, plain};
 use cs::Info;
 use cs::tasks::Status;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Rect, Sense, Stroke, pos2, vec2};
@@ -443,10 +444,6 @@ type LogReader = crate::reader::Reader<cs::log::Log>;
 fn read_log(path: String, ctx: egui::Context) -> LogReader {
     crate::reader::read(path, ctx, cs::log::Log::update)
 }
-
-/// a log row's height: two lines (the request, the reply's first line). Every row is as tall, so only the rows on
-/// screen are laid out: the log costs the same with 20 requests or 2000.
-pub(crate) const LOG_ROW_H: f32 = 40.0;
 
 struct IconPick {
     key: String,
@@ -5353,14 +5350,6 @@ fn log_mark(r: &cs::log::Row, pal: &Palette) -> (String, Color32) {
     }
 }
 
-pub(crate) fn log_dot(ui: &mut egui::Ui, rect: Rect, c: Color32, filled: bool) {
-    if filled {
-        ui.painter().circle_filled(rect.center(), 4.0, c);
-    } else {
-        ui.painter().circle_stroke(rect.center(), 3.5, Stroke::new(1.2, c));
-    }
-}
-
 /// One row of the log, LOG_ROW_H tall: mark and time, status dot, the request, under it the first line of
 /// the reply. Returns true when its View more was clicked.
 fn log_row(ui: &mut egui::Ui, r: &cs::log::Row, status: Option<(Color32, &str, bool)>, today: jiff::civil::Date, pal: &Palette) -> bool {
@@ -5463,30 +5452,6 @@ fn log_list(ui: &mut egui::Ui, v: &mut LogView, title: &str, state: Option<State
     if let Some(i) = clicked {
         (v.detail, v.detail_top) = (Some(i), true);
     }
-    close
-}
-
-/// Esc for a view in place of the terminal (the log, a task): it closes on an Esc pressed and released with nothing else
-/// holding Esc in between (`free`: no popup of its own, and nothing else held Esc as the last frame ended), and the
-/// window focused throughout. A popup, a menu or a dialog that came during the hold, and took its repeats, keeps it; a
-/// release after the window lost focus (lost, faked by X11 as it leaves, or another app's key) closes nothing. On the
-/// release, never the press: a held Esc's repeats would reach the terminal back in its place, and interrupt Claude.
-pub(crate) fn esc_release(ui: &egui::Ui, armed: &mut bool, free: bool) -> bool {
-    if !free {
-        *armed = false;
-    }
-    // in order: a frame can hold one Esc's release and the next one's press, and closes only with Esc up
-    let mut close = false;
-    ui.input(|i| {
-        for e in &i.events {
-            match e {
-                egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, .. } => (*armed, close) = (free, false),
-                egui::Event::Key { key: Key::Escape, pressed: false, .. } => close = std::mem::take(armed),
-                egui::Event::WindowFocused(false) => *armed = false,
-                _ => {}
-            }
-        }
-    });
     close
 }
 
@@ -5613,21 +5578,6 @@ fn pick_row(ui: &mut egui::Ui, pal: &Palette, on: Option<bool>, title: &str, sub
     let sg = elided(ui, sub, FontId::proportional(12.0), pal.fg_dim, w);
     p.galley(pos2(x, rect.top() + 25.0), sg, pal.fg_dim);
     resp
-}
-
-/// A dialog's action button (Quit, Delete, Add, Open…): white text on a solid green, darker under the pointer.
-/// Add it to `ui` right away: the pointer is read from the last frame's response of the next widget there, as egui
-/// itself styles a button (a set fill replaces egui's hover look).
-pub(crate) fn cta(ui: &egui::Ui, pal: &Palette, text: impl Into<String>) -> egui::Button<'static> {
-    let over = ui.ctx().read_response(ui.next_auto_id()).is_some_and(|r| r.hovered());
-    let fill = if over { pal.cta_hover } else { pal.cta };
-    egui::Button::new(egui::RichText::new(text).color(Color32::WHITE)).fill(fill).stroke(Stroke::new(1.0, fill))
-}
-
-/// A dialog's other buttons beside cta() (Cancel, Close, Browse…), and the Close of the icon picker, the log and a sub
-/// task's view: the usual look with a grey border.
-pub(crate) fn plain(pal: &Palette, text: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(text.into()).stroke(Stroke::new(1.0, pal.guide))
 }
 
 /// What Enter (and Space) does in a `confirm`.
@@ -5840,7 +5790,6 @@ struct RowData<'a> {
 }
 
 impl App {
-
     // ------------------------------------------------------------ panels
 
     /// While a tab's claude starts (seconds for a long session), a spinner line where its output will begin,
@@ -5890,7 +5839,6 @@ impl App {
         p.galley(origin + vec2(left, 0.0), ui.painter().layout_job(job), self.m.tpal.fg);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
     }
-
 }
 
 impl App {
@@ -6095,7 +6043,6 @@ impl App {
             }
         });
     }
-
 }
 
 impl App {
@@ -6723,42 +6670,6 @@ mod tests {
         assert_eq!(super::model_name("claude-sonnet-5-20261101"), "Sonnet 5");
         assert_eq!(super::model_name("claude-haiku-5-5"), "Haiku 5.5");
     }
-
-    /// cta() reads the pointer through the id the button gets next: a wrong id would leave it the same under the pointer
-    #[test]
-    fn a_dialog_button_lightens_under_the_pointer() {
-        use super::*;
-        let (ctx, pal) = (egui::Context::default(), Palette::default());
-        let fills = |pointer: Option<egui::Pos2>| {
-            let events = pointer.map(egui::Event::PointerMoved).into_iter().collect();
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() };
-            let mut out = ctx.run_ui(input, |ui| {
-                ui.add_space(40.0);
-                ui.add(cta(ui, &pal, "Add").min_size(vec2(72.0, 26.0)));
-            });
-            out.textures_delta.clear();
-            let mut fills = vec![];
-            for s in &out.shapes {
-                if let egui::epaint::Shape::Rect(r) = &s.shape {
-                    fills.push(r.fill);
-                }
-            }
-            fills
-        };
-        for _ in 0..2 {
-            assert!(fills(None).contains(&pal.cta), "the button isn't the solid green");
-        }
-        let over = Some(egui::pos2(20.0, 53.0));
-        for _ in 0..2 {
-            fills(over);
-        }
-        let now = fills(over);
-        assert!(now.contains(&pal.cta_hover) && !now.contains(&pal.cta), "no darker green under the pointer: {now:?}");
-        let gone = Some(egui::pos2(300.0, 180.0));
-        fills(gone);
-        let away = fills(gone);
-        assert!(away.contains(&pal.cta) && !away.contains(&pal.cta_hover), "still darker with the pointer gone: {away:?}");
-    }
 }
 
 #[cfg(test)]
@@ -6877,7 +6788,8 @@ mod rule_tests {
         read.extend(blocks(&icon_grid, "impl AllTab {").into_iter().map(|(n, l)| ("icon_grid.rs AllTab".to_string(), n, l)));
         // the free fns all that calls, in app.rs and the task view's subtasks.rs
         let (gitui, toolwin, beside, page) = (source("src/gitui.rs"), source("src/toolwin.rs"), source("src/beside.rs"), source("src/page.rs"));
-        let free = vec![("app.rs", free_fns(&src)), ("subtasks.rs", free_fns(&subtasks)), ("gitui.rs", free_fns(&gitui)), ("toolwin.rs", free_fns(&toolwin)), ("beside.rs", free_fns(&beside)), ("page.rs", free_fns(&page))];
+        let widgets = source("src/widgets.rs");
+        let free = vec![("app.rs", free_fns(&src)), ("subtasks.rs", free_fns(&subtasks)), ("gitui.rs", free_fns(&gitui)), ("toolwin.rs", free_fns(&toolwin)), ("beside.rs", free_fns(&beside)), ("page.rs", free_fns(&page)), ("widgets.rs", free_fns(&widgets))];
         let mut todo: Vec<String> = read.iter().flat_map(|(_, _, l)| calls(l, false)).collect();
         let mut seen_free: HashSet<String> = HashSet::new();
         while let Some(f) = todo.pop() {

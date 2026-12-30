@@ -1328,11 +1328,11 @@ fn message(ui: &mut egui::Ui, area: Rect, l: &Look, log: &Log, now: &Local, v: &
     let mut b = ui.new_child(egui::UiBuilder::new().max_rect(low).id_salt("buttons").layout(egui::Layout::left_to_right(egui::Align::Center)));
     b.spacing_mut().item_spacing.x = 8.0;
     let n = files.len();
-    let commit = crate::app::cta(&b, pal, "Commit").min_size(vec2(78.0, 28.0));
+    let commit = crate::widgets::cta(&b, pal, "Commit").min_size(vec2(78.0, 28.0));
     let tip = if now.merging { "Commit the merge".to_string() } else { format!("Commit {n} file{}", s(n)) };
     let key = if cfg!(target_os = "macos") { "⌘Enter" } else { "Ctrl+Enter" };
     let go = (enter && why.is_empty()) | b.add_enabled(why.is_empty(), commit).on_hover_text(format!("{tip} ({key})")).on_disabled_hover_text(why).clicked();
-    let push = b.add_enabled(why.is_empty(), crate::app::plain(pal, "Commit and Push…").min_size(vec2(0.0, 28.0))).on_hover_text(format!("{tip}, then show what a push would send")).on_disabled_hover_text(why).clicked();
+    let push = b.add_enabled(why.is_empty(), crate::widgets::plain(pal, "Commit and Push…").min_size(vec2(0.0, 28.0))).on_hover_text(format!("{tip}, then show what a push would send")).on_disabled_hover_text(why).clicked();
     if go || push {
         ask = Some(Ask::Commit(ToCommit { files, merging: now.merging, message: v.message.clone() }, push));
     }

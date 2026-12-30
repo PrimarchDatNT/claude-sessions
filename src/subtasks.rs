@@ -258,7 +258,7 @@ pub struct TaskView {
     detail_top: bool,
     /// what the agent said or was asked in it, as markdown
     md: crate::md::Md,
-    /// an Esc press was the view's: it closes on that Esc's release (App::esc_release)
+    /// an Esc press was the view's: it closes on that Esc's release (widgets::esc_release)
     esc_armed: bool,
     /// screenshots (CSA_TASK_OPEN): the last step in the popup once read
     demo_detail: bool,
@@ -364,7 +364,7 @@ impl TaskView {
 }
 
 /// The task view's height of a step row: two lines, as the log's rows
-const STEP_H: f32 = crate::app::LOG_ROW_H;
+const STEP_H: f32 = crate::widgets::LOG_ROW_H;
 
 /// One step: its mark (the tool, "asked", "said") and time, a status dot, what it was given, under it the first line
 /// of what came back. Returns true when its View more was clicked.
@@ -393,7 +393,7 @@ fn step_row(ui: &mut egui::Ui, s: &cs::tasks::Step, running: bool, pal: &Palette
             StepKind::Tool => Some((pal.fg_dim, "No result", false)),
         };
         if let Some((c, what, filled)) = status {
-            crate::app::log_dot(ui, dot, c, filled);
+            crate::widgets::log_dot(ui, dot, c, filled);
             dot_resp.on_hover_text(what);
         }
         let out_first = s.out.as_deref().map(cs::log::first_line).filter(|l| !l.is_empty());
@@ -421,17 +421,17 @@ fn step_row(ui: &mut egui::Ui, s: &cs::tasks::Step, running: bool, pal: &Palette
 /// The task view, in place of its tab's terminal: what the task is (kind, title, status, model, times), then an
 /// agent's steps (following its transcript; View more shows one whole) or a shell's or a monitor's output (its file's
 /// end, following it). `task`: its newest state (None: gone from the list, as after a /clear). Returns true when it
-/// closes: Close, or Esc as the log closes (App::esc_release).
+/// closes: Close, or Esc as the log closes (widgets::esc_release).
 pub fn pane(ui: &mut egui::Ui, v: &mut TaskView, task: Option<&Task>, status: Status, tab_title: &str, pal: &Palette, esc_free: bool) -> bool {
     if let Some(t) = task {
         v.follow(t, ui.ctx());
     }
     v.poll();
     let free = esc_free && v.detail.is_none();
-    let mut close = crate::app::esc_release(ui, &mut v.esc_armed, free);
+    let mut close = crate::widgets::esc_release(ui, &mut v.esc_armed, free);
     let Some(t) = task else {
         ui.label(egui::RichText::new("This task is no longer in the session's list").color(pal.fg_muted));
-        close |= ui.add(crate::app::plain(pal, "Close")).clicked();
+        close |= ui.add(crate::widgets::plain(pal, "Close")).clicked();
         return close;
     };
     // what it is
@@ -556,7 +556,7 @@ pub fn pane(ui: &mut egui::Ui, v: &mut TaskView, task: Option<&Task>, status: St
             ui.add(egui::Label::new(egui::RichText::new(cs::tilde(f)).size(11.5).color(pal.fg_dim)).truncate());
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close |= ui.add(crate::app::plain(pal, "Close")).on_hover_text("Back to the terminal (Esc)").clicked();
+            close |= ui.add(crate::widgets::plain(pal, "Close")).on_hover_text("Back to the terminal (Esc)").clicked();
         });
     });
     if let Some(i) = clicked {
@@ -608,8 +608,8 @@ pub fn popup(ctx: &egui::Context, v: &mut TaskView, pal: &Palette) {
         });
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close = ui.add(crate::app::plain(pal, "Close")).clicked();
-            if ui.add(crate::app::plain(pal, "Copy")).on_hover_text(if s.out.is_some() { "What it was given, then what came back" } else { "The text as it was written" }).clicked() {
+            close = ui.add(crate::widgets::plain(pal, "Close")).clicked();
+            if ui.add(crate::widgets::plain(pal, "Copy")).on_hover_text(if s.out.is_some() { "What it was given, then what came back" } else { "The text as it was written" }).clicked() {
                 ui.ctx().copy_text(s.out.as_ref().map_or(s.full.clone(), |o| format!("{}\n\n{o}", s.full)));
             }
         });

@@ -16,7 +16,7 @@ pub struct Beside {
     /// shown, not Claude's terminal
     pub front: bool,
     pub what: What,
-    /// an Esc press was its own: it closes on that Esc's release (app::esc_release)
+    /// an Esc press was its own: it closes on that Esc's release (widgets::esc_release)
     esc_armed: bool,
 }
 
@@ -68,7 +68,7 @@ pub fn pane(ui: &mut egui::Ui, v: &mut Beside, d: &Data, pal: &Palette, free: bo
         }
         What::Page(p) => page::pane(ui, p, pal),
     };
-    if crate::app::esc_release(ui, &mut v.esc_armed, free) {
+    if crate::widgets::esc_release(ui, &mut v.esc_armed, free) {
         return Some(Ask::Close);
     }
     open.map(|p| Ask::Open(p.to_string_lossy().into_owned()))

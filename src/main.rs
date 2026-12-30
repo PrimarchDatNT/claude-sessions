@@ -41,6 +41,7 @@ mod theme;
 mod tokens;
 mod toolwin;
 mod tray;
+mod widgets;
 
 use eframe::egui;
 use std::path::PathBuf;
