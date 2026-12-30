@@ -1061,7 +1061,7 @@ fn details(ui: &mut egui::Ui, l: &Look, v: &mut GitView) -> Option<Ask> {
     let c = &log.commits[i];
     let r = ui.max_rect();
     // the files over the message, or beside it where it is low
-    let (files_at, about_at) = if r.width() >= 520.0 && r.width() > r.height() {
+    let (files_at, about_at) = if r.width() >= 400.0 && r.width() > r.height() * 1.5 {
         let mid = r.left() + (r.width() * 0.5).round();
         ui.painter().vline(mid, r.y_range(), Stroke::new(1.0, pal.border));
         (Rect::from_min_max(r.min, pos2(mid, r.bottom())), Rect::from_min_max(pos2(mid + 1.0, r.top()), r.max))

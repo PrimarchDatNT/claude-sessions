@@ -30,8 +30,8 @@ running dev server dies on "New build · Restart"; the UI thread waits for git; 
 
 ## Approaches
 
-Changed on 30-12-2026, after use: the user asked for the tools in a column at the right, opened from a stripe there. So it
-is 2 now, and a log in a narrow column is stacked: the commits over the commit's files and message, the branches left to
+Changed on 30-12-2026, after use: the user asked for the tools in a column at the right, both at once, Git over the
+Terminal, their buttons at the right of the status bar. So it is 2 now, and a log in a narrow column is stacked: the commits over the commit's files and message, the branches left to
 the Branch filter under 600 px. From 860 px (maximized, or dragged) it is side by side as drawn below.
 
 1. **A tool window at the bottom, both tools in it, the diff in the upper area** (picked first, from the mockup). The commit
@@ -44,10 +44,10 @@ hooks, credentials and signing, and adds no dependency.
 
 ## Behaviour
 
-**Tool window.** Per session tab: which tool is open, and whether it fills the area, belongs to that tab and is kept
-across restarts; the width is the same for every tab. Switches: `Terminal` and `Git` in the stripe at the window's right
-edge (a click on the open one hides it), Ctrl+` for Terminal, ⌘G for Git (Ctrl+Shift+G on Linux). Its header holds the
-tool's own tabs, then maximize and hide. The line between it and Claude drags. It stays under the
+**Tool windows.** Per session tab: which of the two are open, and whether one fills the area, belongs to that tab and is
+kept across restarts; the column's width and Git's share of it are the same for every tab. Switches: `Terminal` and `Git`
+at the right of the status bar (a click on an open one hides it), Ctrl+` for Terminal, ⌘G for Git (Ctrl+Shift+G on Linux).
+Each has a header: its own tabs, then maximize and hide. The line between it and Claude drags. It stays under the
 session log, a sub task or a diff when one of those is shown above.
 
 **Terminal.** Opening it on a session with no shell starts one: the login shell, in the repo Claude is working in, else

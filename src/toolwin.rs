@@ -1,13 +1,11 @@
-//! The tool window at the right of a session's terminal, as Android Studio's: the stripe that opens it, its header's tabs
-//! and buttons, and the line icons they and the Git window (src/gitui.rs) use. What it shows is the app's: the session's shells
+//! The tool windows at the right of a session's terminal, as Android Studio's: the status bar's buttons that open them,
+//! their headers' tabs and buttons, and the line icons they and the Git window (src/gitui.rs) use. What it shows is the app's: the session's shells
 //! (App::shells_panel) or Git.
 use crate::theme::{Palette, alpha};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 
 /// the header's height, px
 pub const HEADER: f32 = 38.0;
-/// the stripe's width, px
-pub const STRIPE: f32 = 52.0;
 /// the least of its width, and of what is beside it
 const LEAST: f32 = 300.0;
 
@@ -15,6 +13,12 @@ const LEAST: f32 = 300.0;
 pub fn width(kept: f32, area: f32) -> f32 {
     let least = LEAST.min(area / 2.0);
     (if kept > 0.0 { kept } else { (area * 0.42).min(720.0) }).clamp(least, (area - least).max(least))
+}
+
+/// Git's height in a column this high with the shells under it, for the share of it kept (0: never dragged).
+pub fn upper(kept: f32, area: f32) -> f32 {
+    let least = 140.0_f32.min(area * 0.3);
+    (area * if kept > 0.0 { kept } else { 0.58 }).round().clamp(least, (area - least).max(least))
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -98,29 +102,25 @@ pub fn button(ui: &mut egui::Ui, g: Glyph, tip: &str, enabled: bool, on: bool, p
     r.on_hover_text(tip)
 }
 
-/// A tool in the stripe at the window's right edge: its icon over its name, filled while it is open.
-pub fn stripe(ui: &mut egui::Ui, g: Glyph, name: &str, tip: &str, on: bool, pal: &Palette) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(vec2(STRIPE, 50.0), Sense::click());
-    if on || r.hovered() {
-        ui.painter().rect_filled(rect.shrink2(vec2(3.0, 2.0)), 6.0, if on { pal.sel_off } else { alpha(pal.fg_strong, 0.07) });
-    }
-    let c = if on || r.hovered() { pal.fg_strong } else { pal.fg_muted };
-    paint(ui.painter(), g, rect.center() - vec2(0.0, 8.0), 17.0, c);
-    ui.painter().text(rect.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, name, FontId::proportional(10.5), c);
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
-    r.on_hover_text(tip)
+/// A tool's button in the status bar: icon and name, filled while it is open.
+pub fn chip(ui: &mut egui::Ui, g: Glyph, name: &str, tip: &str, on: bool, pal: &Palette) -> egui::Response {
+    pill(ui, g, name, tip, on, (20.0, 11.5), pal)
 }
 
 /// A button with its name: icon and text in a pill.
 pub fn switch(ui: &mut egui::Ui, g: Glyph, name: &str, tip: &str, on: bool, pal: &Palette) -> egui::Response {
-    let font = FontId::proportional(13.0);
+    pill(ui, g, name, tip, on, (26.0, 13.0), pal)
+}
+
+fn pill(ui: &mut egui::Ui, g: Glyph, name: &str, tip: &str, on: bool, (height, size): (f32, f32), pal: &Palette) -> egui::Response {
+    let font = FontId::proportional(size);
     let w = ui.painter().layout_no_wrap(name.into(), font.clone(), pal.fg).size().x;
-    let (rect, r) = ui.allocate_exact_size(vec2(w + 38.0, 26.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(w + 38.0, height), Sense::click());
     if on || r.hovered() {
         ui.painter().rect_filled(rect, 5.0, if on { pal.bg_input } else { alpha(pal.fg_strong, 0.05) });
     }
     let c = if on { pal.fg_strong } else { pal.fg_muted };
-    paint(ui.painter(), g, pos2(rect.left() + 15.0, rect.center().y), 13.0, c);
+    paint(ui.painter(), g, pos2(rect.left() + 15.0, rect.center().y), size.min(12.5), c);
     ui.painter().text(pos2(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, name, font, c);
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
     r.on_hover_text(tip)
@@ -198,5 +198,12 @@ mod tests {
         assert_eq!(width(20.0, 1000.0), 300.0);
         assert_eq!(width(500.0, 400.0), 200.0, "a tiny window: half each");
         assert_eq!(width(500.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn git_and_the_shells_share_the_column() {
+        assert_eq!(upper(0.0, 1000.0), 580.0);
+        assert_eq!((upper(0.3, 1000.0), upper(0.99, 1000.0), upper(0.01, 1000.0)), (300.0, 860.0, 140.0), "neither is squeezed out");
+        assert_eq!((upper(0.9, 200.0), upper(0.5, 0.0)), (140.0, 0.0));
     }
 }

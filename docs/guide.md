@@ -161,17 +161,17 @@ ones, the old kept as icons.toml.v1).
 
 ## Terminal and Git windows
 
-Each session has a tool window at the right of its terminal: **Terminal** and **Git**, one at a time, opened from the
-stripe at the window's right edge or with Ctrl+` and Ctrl+Shift+G (⌘G); a click on the open one hides it. What is open
-belongs to the tab and comes back after a restart; the width is every tab's. The line at its left drags, ⤢ gives it all the
-room, – hides it.
+Each session has two tool windows in a column at the right of its terminal: **Git**, and **Terminal** under it. Each opens
+and hides on its own, from the right of the status bar (beside the branch and the account) or with Ctrl+Shift+G (⌘G) and
+Ctrl+`; one alone has the whole column. What is open belongs to the tab and comes back after a restart; the sizes are every
+tab's. The lines at their left and between them drag, ⤢ gives one all the room, – hides it.
 
 **Terminal**: login shells of that session, started in the repo Claude is working in, else in the session's folder.
 
 - `+` opens another; Ctrl+Shift+D (⌘D) splits right, Ctrl+Shift+E (⌘⇧D) down; the line between two drags. A tab is named by
   the program running in it, else by its folder.
 - Ctrl+Shift+W (⌘W) closes the shell typed in, not the session (in the Git window: hides it); one with a program running
-  asks first. The last one closed hides the window. Closing the session, or quitting, names what still runs in its shells.
+  asks first. The last one closed hides the Terminal. Closing the session, or quitting, names what still runs in its shells.
 - They live in the keeper as Claude's terminal does: "New build · Restart" keeps them, splits and all. A `claude` started
   in one is a session of its own and doesn't report to this one.
 

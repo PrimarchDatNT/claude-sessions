@@ -89,11 +89,10 @@ struct Tab {
     started_key: Option<String>,
     /// its claude was asked to end and the same session starts again on another account once the terminal has exited
     reopening: Option<Reopening>,
-    /// the session's own shells, in the tool window under Claude (src/toolwin.rs)
+    /// the session's own shells, in the tool window beside Claude (src/toolwin.rs)
     shells: Shells<Pane>,
-    /// the tool window: which tool it shows (None: hidden), and whether it takes Claude's place too
-    tool: Option<Tool>,
-    tool_max: bool,
+    /// what is open at the right of Claude
+    tools: Tools,
     /// the keyboard was last in its shells, not in Claude's terminal: where it goes back to (pass_refocus)
     in_shell: bool,
     /// the repo the Git window shows: picked by hand
@@ -128,11 +127,45 @@ impl HasId for Pane {
     }
 }
 
-/// What the tool window shows.
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+/// A tool window beside Claude.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub(crate) enum Tool {
     Terminal,
     Git,
+}
+
+/// The tool windows a session has open, Git over its shells; `max`: one of them has all the room, Claude's too.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Tools {
+    git: bool,
+    terminal: bool,
+    max: Option<Tool>,
+}
+
+impl Tools {
+    fn on(self, tool: Tool) -> bool {
+        match tool {
+            Tool::Git => self.git,
+            Tool::Terminal => self.terminal,
+        }
+    }
+
+    /// Open, and not behind the other one maximized.
+    fn shown(self, tool: Tool) -> bool {
+        self.on(tool) && self.max.is_none_or(|m| m == tool)
+    }
+
+    fn set(&mut self, tool: Tool, on: bool) {
+        match tool {
+            Tool::Git => self.git = on,
+            Tool::Terminal => self.terminal = on,
+        }
+        // the maximized one closed, or the other one asked for: Claude is back too
+        if self.max.is_some_and(|m| (m == tool) != on) {
+            self.max = None;
+        }
+    }
 }
 
 /// A tab waiting for its claude to end before the session resumes on `account`.
@@ -229,7 +262,11 @@ struct Saved {
 struct SavedWindow {
     /// its shells, which the keeper holds
     shells: SavedShells,
+    tools: Tools,
+    /// what the first builds with them wrote (30-12-2026), when only one showed at a time
+    #[serde(skip_serializing)]
     tool: Option<Tool>,
+    #[serde(skip_serializing)]
     tool_max: bool,
     git_pick: Option<String>,
 }
@@ -260,6 +297,8 @@ struct UiPrefs {
     machine_folded: bool,
     /// the tool window's width, px (0: never dragged; toolwin::width)
     tool_w: f32,
+    /// Git's share of its height, with the shells under it (0: never dragged; toolwin::upper)
+    git_share: f32,
     /// the Git window's columns
     git: gitui::Cols,
     /// the folder the last patch file was put in
@@ -678,9 +717,9 @@ enum Act {
     /// a token added (its name, its value as pasted): tried with a `claude -p` call, then saved
     AddToken(String, String),
     /// a tab's (its id) tool window: this tool shown, or None: hidden. The first Terminal starts a shell
-    Tool(u64, Option<Tool>),
+    Tool(u64, Tool, bool),
     /// a tab's tool window in Claude's place too, or back to its height
-    ToolMax(u64),
+    ToolMax(u64, Tool),
     /// one more shell in a tab, in a tab of its own of the tool window
     ShellNew(u64),
     /// a shell (its id) split: another one right of it, or below (true)
@@ -1478,7 +1517,7 @@ impl View {
 
     /// The log, a task, a diff or the maximized tool window is shown in place of tab `i`'s terminal.
     fn covered(&self, m: &Model, i: usize) -> bool {
-        if m.tabs.get(i).is_some_and(|t| (t.tool_max && t.tool.is_some()) || self.diffs.get(&t.id).is_some_and(|d| d.front)) {
+        if m.tabs.get(i).is_some_and(|t| t.tools.max.is_some() || self.diffs.get(&t.id).is_some_and(|d| d.front)) {
             return true;
         }
         self.log_covers(m, i) || self.task_view.as_ref().is_some_and(|v| m.tabs.get(i).is_some_and(|t| t.id == v.tab))
@@ -2911,16 +2950,16 @@ impl Draw<'_> {
         // read the terminal before entering egui's input lock: never lock a terminal inside an egui closure
         let plain_shell = self.v.sel.filter(|&s| !self.m.tabs[s].term.alt_screen() && !self.v.covered(self.m, s) && self.v.shell_focus.is_none());
         let tab = self.v.sel.map(|s| &self.m.tabs[s]);
-        let shell = tab.filter(|t| t.tool == Some(Tool::Terminal)).and_then(|t| t.shells.focused()).map(|p| p.id);
+        let shell = tab.filter(|t| t.tools.shown(Tool::Terminal)).and_then(|t| t.shells.focused()).map(|p| p.id);
         ctx.input_mut(|i| {
             if let Some(t) = tab {
                 // Terminal: shown and typed in → hidden; shown → typed in; hidden → shown
                 if i.consume_key(Modifiers::CTRL, Key::Backtick) {
-                    let hide = t.tool == Some(Tool::Terminal) && self.v.shell_focus.is_some();
-                    acts.push(Act::Tool(t.id, (!hide).then_some(Tool::Terminal)));
+                    let hide = t.tools.shown(Tool::Terminal) && self.v.shell_focus.is_some();
+                    acts.push(Act::Tool(t.id, Tool::Terminal, !hide));
                 }
                 if hit(i, Key::G) {
-                    acts.push(Act::Tool(t.id, (t.tool != Some(Tool::Git)).then_some(Tool::Git)));
+                    acts.push(Act::Tool(t.id, Tool::Git, !t.tools.shown(Tool::Git)));
                 }
             }
             if let Some(id) = shell {
@@ -2945,8 +2984,8 @@ impl Draw<'_> {
                         self.v.diffs.remove(&id);
                         self.v.refocus_terminal();
                     }
-                    // the Git window has it, not Claude's terminal above
-                    _ if !self.v.claude_focus && self.m.tabs[s].tool == Some(Tool::Git) => acts.push(Act::Tool(self.m.tabs[s].id, None)),
+                    // the Git window has it, not Claude's terminal beside it
+                    _ if !self.v.claude_focus && self.m.tabs[s].tools.shown(Tool::Git) => acts.push(Act::Tool(self.m.tabs[s].id, Tool::Git, false)),
                     _ => acts.push(Act::Close(s)),
                 }
             }
@@ -2994,8 +3033,8 @@ impl Draw<'_> {
         });
     }
 
-    /// The tool window's header: the tools, the shown one's tabs, its buttons.
-    fn tool_header(&mut self, ui: &mut egui::Ui, rect: Rect, acts: &mut Vec<Act>) {
+    /// A tool window's header: its tabs, its buttons.
+    fn tool_header(&mut self, ui: &mut egui::Ui, rect: Rect, tool: Tool, acts: &mut Vec<Act>) {
         let (pal, m) = (self.m.pal, self.m);
         let Some(t) = self.v.sel.and_then(|s| m.tabs.get(s)) else { return };
         ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));
@@ -3003,17 +3042,17 @@ impl Draw<'_> {
         let mut r = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)));
         r.spacing_mut().item_spacing.x = 4.0;
         if toolwin::button(&mut r, Glyph::Minus, "Hide", true, false, &pal).clicked() {
-            acts.push(Act::Tool(t.id, None));
+            acts.push(Act::Tool(t.id, tool, false));
         }
-        let (glyph, tip) = if t.tool_max { (Glyph::Restore, "Restore its width") } else { (Glyph::Maximize, "Maximize") };
+        let (glyph, tip) = if t.tools.max.is_some() { (Glyph::Restore, "Restore its size") } else { (Glyph::Maximize, "Maximize") };
         if toolwin::button(&mut r, glyph, tip, true, false, &pal).clicked() {
-            acts.push(Act::ToolMax(t.id));
+            acts.push(Act::ToolMax(t.id, tool));
         }
         let shown = m.git.data.tab == t.id; // else another tab's, for the moment it takes to read this one's
-        if t.tool == Some(Tool::Git) && rect.width() >= gitui::SLIM {
+        if tool == Tool::Git && rect.width() >= gitui::SLIM {
             self.git_repo(&mut r, acts);
         }
-        if t.tool == Some(Tool::Terminal) && let Some(p) = t.shells.focused() {
+        if tool == Tool::Terminal && let Some(p) = t.shells.focused() {
             let (right, down) = if MAC { ("⌘D", "⌘⇧D") } else { ("Ctrl+Shift+D", "Ctrl+Shift+E") };
             if toolwin::button(&mut r, Glyph::SplitDown, &format!("Split down ({down})"), true, false, &pal).clicked() {
                 acts.push(Act::ShellSplit(p.id, true));
@@ -3027,10 +3066,10 @@ impl Draw<'_> {
         l.set_clip_rect(left.intersect(ui.clip_rect()));
         l.spacing_mut().item_spacing.x = 4.0;
         l.spacing_mut().item_spacing.x = 0.0;
-        if t.tool == Some(Tool::Git) && let Some(root) = m.git.data.root.clone().filter(|_| shown) {
+        if tool == Tool::Git && let Some(root) = m.git.data.root.clone().filter(|_| shown) {
             gitui::tabs(&mut l, &m.git.data, self.v.git.entry(root).or_default(), &pal);
         }
-        if t.tool == Some(Tool::Terminal) {
+        if tool == Tool::Terminal {
             // more tabs than fit scroll, the shown one brought into view; the + stays
             let (id, now) = (egui::Id::unique(("shell tabs", t.id)), (t.shells.sel, t.shells.groups.len()));
             let moved = l.data(|d| d.get_temp(id)) != Some(now);
@@ -3072,21 +3111,6 @@ impl Draw<'_> {
         }
     }
 
-    /// The stripe at the window's right edge: opens the tools, and hides the open one.
-    fn stripe(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        let (pal, m) = (self.m.pal, self.m);
-        let Some(t) = self.v.sel.and_then(|s| m.tabs.get(s)) else { return };
-        ui.painter().vline(ui.max_rect().left() + 0.5, ui.max_rect().y_range(), Stroke::new(1.0, pal.border));
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ui.add_space(4.0);
-        for (tool, glyph, name, tip) in TOOLS {
-            let on = t.tool == Some(tool);
-            if toolwin::stripe(ui, glyph, name, &k(tip), on, &pal).clicked() {
-                acts.push(Act::Tool(t.id, (!on).then_some(tool)));
-            }
-        }
-    }
-
     /// The Git window under its header.
     fn git_window(&mut self, ui: &mut egui::Ui, area: Rect, acts: &mut Vec<Act>) {
         let m = self.m;
@@ -3111,8 +3135,8 @@ impl Draw<'_> {
                     }
                 }
                 self.v.drop_panes();
-                if t.tool_max {
-                    acts.push(Act::ToolMax(t.id)); // it is shown above
+                if t.tools.max.is_some() {
+                    acts.push(Act::ToolMax(t.id, Tool::Git)); // it is shown beside it
                 }
                 ui.memory_mut(|m| m.stop_text_input()); // Claude's terminal isn't drawn: Esc is the diff's
             }
@@ -3135,6 +3159,19 @@ impl Draw<'_> {
         let (at, done) = toolwin::bar(ui, egui::Id::unique("tool edge"), line, false, &self.m.pal);
         if let Some(x) = at {
             self.v.ui.tool_w = toolwin::width((area.right() - x).max(1.0), area.width());
+            ui.ctx().request_repaint();
+        }
+        if done {
+            self.v.save_ui();
+        }
+    }
+
+    /// The line between Git and the shells under it, to drag (their shares are kept).
+    fn tools_edge(&mut self, ui: &mut egui::Ui, area: Rect, y: f32) {
+        let line = Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), y + 1.0));
+        let (at, done) = toolwin::bar(ui, egui::Id::unique("tools edge"), line, true, &self.m.pal);
+        if let Some(y) = at {
+            self.v.ui.git_share = ((y - area.top()) / area.height()).clamp(0.01, 0.99);
             ui.ctx().request_repaint();
         }
         if done {
@@ -3167,7 +3204,18 @@ impl Draw<'_> {
                 if let Some(t) = self.v.sel.map(|s| &self.m.tabs[s]).filter(|t| t.id == self.m.git.data.tab)
                     && gitui::status(ui, &self.m.git.data, &pal)
                 {
-                    acts.push(Act::Tool(t.id, (t.tool != Some(Tool::Git)).then_some(Tool::Git)));
+                    acts.push(Act::Tool(t.id, Tool::Git, !t.tools.shown(Tool::Git)));
+                }
+                if let Some(t) = self.v.sel.map(|s| &self.m.tabs[s]) {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (tool, glyph, name, tip) in TOOLS.into_iter().rev() {
+                        let on = t.tools.shown(tool);
+                        if toolwin::chip(ui, glyph, name, &k(tip), on, &pal).clicked() {
+                            acts.push(Act::Tool(t.id, tool, !on));
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.x = 16.0;
                 }
                 ui.label(t(format!("{} sessions", self.m.sessions.len()), pal.fg_muted));
                 if self.m.update_ready {
@@ -3673,7 +3721,7 @@ const MAC: bool = cfg!(target_os = "macos");
 const LIGHTS_W: f32 = 78.0;
 const LIGHTS_H: f32 = 28.0;
 
-/// The tools of the tool window: icon, name, tooltip.
+/// The tool windows: icon, name, tooltip.
 const TOOLS: [(Tool, Glyph, &str, &str); 2] = [
     (Tool::Terminal, Glyph::Terminal, "Terminal", "The session's own shells, in the folder Claude works in (Ctrl+`)"),
     (Tool::Git, Glyph::Branch, "Git", "Log, diff and commit of the repo Claude works in (Ctrl+Shift+G)"),
@@ -3788,6 +3836,7 @@ impl App {
                 drafts: HashMap::new(),
                 patch_dir: None,
                 tool_w: std::env::var("CSA_TOOL_W").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                git_share: 0.0,
                 tree_hidden: std::env::var("CSA_TREE").as_deref() == Ok("hidden"),
                 machine_folded: std::env::var("CSA_MACHINE").as_deref() == Ok("folded"),
                 // CSA_FOLD=open,recent folds those sections
@@ -3830,14 +3879,15 @@ impl App {
                 app.v.sel = Some(i);
                 app.v.open_log(&app.m, i, &cc.egui_ctx);
             }
-            // screenshots of the tool window: CSA_TOOL=terminal|git, CSA_SPLIT=N (N more shells: right, down, right…), CSA_TOOL_MAX=1
-            let tool = match std::env::var("CSA_TOOL").as_deref() {
-                Ok("terminal") => Some(Tool::Terminal),
-                Ok("git") => Some(Tool::Git),
-                _ => None,
+            // screenshots of the tool window: CSA_TOOL=terminal|git|both, CSA_SPLIT=N (N more shells: right, down, right…), CSA_TOOL_MAX=1
+            let tools = match std::env::var("CSA_TOOL").as_deref() {
+                Ok("terminal") => &[Tool::Terminal][..],
+                Ok("git") => &[Tool::Git],
+                Ok("both") => &[Tool::Git, Tool::Terminal],
+                _ => &[],
             };
-            if let Some(id) = app.v.sel.and_then(|s| app.m.tabs.get(s)).map(|t| t.id).filter(|_| tool.is_some()) {
-                app.apply(&cc.egui_ctx, vec![Act::Tool(id, tool)]);
+            if let Some(id) = app.v.sel.and_then(|s| app.m.tabs.get(s)).map(|t| t.id).filter(|_| !tools.is_empty()) {
+                app.apply(&cc.egui_ctx, tools.iter().map(|&t| Act::Tool(id, t, true)).collect());
                 for n in 0..std::env::var("CSA_SPLIT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) {
                     let last = app.m.tabs.iter().find(|t| t.id == id).and_then(|t| t.shells.focused()).map(|p| p.id);
                     app.apply(&cc.egui_ctx, last.map(|p| Act::ShellSplit(p, n % 2 == 1)).into_iter().collect());
@@ -3863,7 +3913,7 @@ impl App {
                     }
                 }
                 if std::env::var_os("CSA_TOOL_MAX").is_some() {
-                    app.apply(&cc.egui_ctx, vec![Act::ToolMax(id)]);
+                    app.apply(&cc.egui_ctx, vec![Act::ToolMax(id, tools[0])]);
                 }
             }
             if let (Ok(q), Some(t)) = (std::env::var("CSA_PICK"), app.m.tabs.first()) {
@@ -4031,7 +4081,7 @@ impl App {
 
     fn save_tabs(&self) {
         let Some(path) = &self.m.out.tabs_file else { return };
-        let saved: Vec<Saved> = self.m.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid, seen: t.claude_seen, account: t.account.clone(), started_with: t.started_with.clone(), started_key: t.started_key.clone(), window: SavedWindow { shells: t.shells.saved(|p| Some((p.sid?, p.cwd.clone()))), tool: t.tool, tool_max: t.tool_max, git_pick: t.git_pick.clone() } }).collect();
+        let saved: Vec<Saved> = self.m.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid, seen: t.claude_seen, account: t.account.clone(), started_with: t.started_with.clone(), started_key: t.started_key.clone(), window: SavedWindow { shells: t.shells.saved(|p| Some((p.sid?, p.cwd.clone()))), tools: t.tools, git_pick: t.git_pick.clone(), ..Default::default() } }).collect();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         if let Ok(b) = serde_json::to_vec_pretty(&saved) {
             let _ = std::fs::write(path, b);
@@ -4078,7 +4128,7 @@ impl App {
         match self.spawn_tab(ctx, id, &cwd, &cmd) {
             Ok((term, sid)) => {
                 let opened = term::clock();
-                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, failed: false, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, changed_ms: 0, started_key: self.m.tokens.key_of(&shown), account: shown, started_with: Some(label), reopening: None, shells: Shells::default(), tool: None, tool_max: false, in_shell: false, git_pick: None, git_at: None });
+                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, failed: false, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, changed_ms: 0, started_key: self.m.tokens.key_of(&shown), account: shown, started_with: Some(label), reopening: None, shells: Shells::default(), tools: Tools::default(), in_shell: false, git_pick: None, git_at: None });
                 if select || self.v.sel.is_none() {
                     self.v.sel = Some(self.m.tabs.len() - 1);
                 }
@@ -4128,7 +4178,7 @@ impl App {
             cwd: t.cwd.clone(),
             others: others.cloned().collect(),
             pick,
-            open: t.tool == Some(Tool::Git) || diff.is_some(),
+            open: t.tools.shown(Tool::Git) || diff.is_some(),
             commit: view.and_then(GitView::wants_commit),
             diff: diff.map(|x| x.of.clone()),
             page: diff.is_some_and(DiffView::wants_page),
@@ -4242,7 +4292,7 @@ impl App {
         if let Some(p) = self.new_shell(ctx, dir) {
             let t = &mut self.m.tabs[i];
             t.shells.add(p);
-            t.tool = Some(Tool::Terminal);
+            t.tools.set(Tool::Terminal, true);
             t.in_shell = true;
         }
     }
@@ -4252,8 +4302,8 @@ impl App {
         let Some((i, _)) = self.m.shell(id) else { return };
         let t = &mut self.m.tabs[i];
         let Some(p) = t.shells.remove(id) else { return };
-        if t.shells.is_empty() && t.tool == Some(Tool::Terminal) {
-            (t.tool, t.tool_max) = (None, false);
+        if t.shells.is_empty() {
+            t.tools.set(Tool::Terminal, false);
         }
         // the keyboard goes on to the next one, or to Claude; one that ends elsewhere leaves it where it is
         if self.v.shell_focus == Some(id) {
@@ -4263,10 +4313,10 @@ impl App {
         self.save_tabs();
     }
 
-    /// Tab `i`'s maximized tool window back to its height: what is asked for is shown above it.
+    /// Tab `i`'s maximized tool window back to its place: what is asked for is shown beside it.
     fn shrink_tool(&mut self, i: usize) {
         if let Some(t) = self.m.tabs.get_mut(i) {
-            t.tool_max = false;
+            t.tools.max = None;
         }
     }
 
@@ -4334,8 +4384,8 @@ impl App {
                     let started_key = self.m.tokens.key_of(&shown);
                     // its shells go on: only its claude started again
                     let old_tab = &mut self.m.tabs[i];
-                    let (shells, tool, tool_max, git_pick) = (std::mem::take(&mut old_tab.shells), old_tab.tool, old_tab.tool_max, old_tab.git_pick.take());
-                    let mut tab = Tab { id, sid, cwd, session, term, state: State::Idle, attention: false, notified: false, demo_title: None, failed: false, started: false, claude_seen: false, opened: term::clock(), loaded: false, bg: vec![], crons: 0, changed_ms: 0, account: shown, started_with: Some(label), started_key, reopening: None, shells, tool, tool_max, in_shell: false, git_pick, git_at: None };
+                    let (shells, tools, git_pick) = (std::mem::take(&mut old_tab.shells), old_tab.tools, old_tab.git_pick.take());
+                    let mut tab = Tab { id, sid, cwd, session, term, state: State::Idle, attention: false, notified: false, demo_title: None, failed: false, started: false, claude_seen: false, opened: term::clock(), loaded: false, bg: vec![], crons: 0, changed_ms: 0, account: shown, started_with: Some(label), started_key, reopening: None, shells, tools, in_shell: false, git_pick, git_at: None };
                     tab.term.focus_next = self.v.sel == Some(i);
                     self.m.tabs[i] = tab;
                     self.save_tabs();
@@ -4580,8 +4630,7 @@ impl App {
             started_key,
             reopening: None,
             shells: Shells::default(),
-            tool: None,
-            tool_max: false,
+            tools: Tools::default(),
             in_shell: false,
             git_pick: None,
             git_at: None,
@@ -4606,8 +4655,14 @@ impl App {
             }
         });
         let t = &mut self.m.tabs[i];
-        t.tool = window.tool.filter(|t| *t != Tool::Terminal || !shells.is_empty());
-        t.tool_max = window.tool_max && t.tool.is_some();
+        t.tools = window.tools;
+        if let Some(old) = window.tool {
+            t.tools.set(old, true);
+            t.tools.max = window.tool_max.then_some(old);
+        }
+        if shells.is_empty() {
+            t.tools.set(Tool::Terminal, false);
+        }
         t.git_pick = window.git_pick;
         t.shells = shells;
     }
@@ -4793,7 +4848,7 @@ impl App {
                         if let Some(d) = self.v.diffs.get_mut(&self.m.tabs[i].id) {
                             d.front = false; // it stays in its tab beside Claude's
                         }
-                        if self.m.tabs[i].tool_max {
+                        if self.m.tabs[i].tools.max.is_some() {
                             self.v.refocus_terminal(); // Claude's isn't shown
                         } else {
                             self.m.tabs[i].term.focus_next = true;
@@ -4948,27 +5003,26 @@ impl App {
                 Act::SwitchMachine(name) => self.start_switch(ctx, name),
                 Act::ReopenStale => self.reopen_stale(ctx),
                 Act::AddToken(name, token) => self.add_token(ctx, name, token),
-                Act::Tool(id, tool) => {
+                Act::Tool(id, tool, on) => {
                     let Some(i) = self.m.tabs.iter().position(|t| t.id == id) else { continue };
                     let t = &mut self.m.tabs[i];
-                    if t.tool != Some(Tool::Git) {
+                    if !t.tools.git {
                         t.git_at = None; // opened anew: on the repo Claude works in now
                     }
-                    t.tool = tool;
-                    t.in_shell = tool == Some(Tool::Terminal);
-                    if tool.is_none() {
-                        t.tool_max = false;
-                    }
-                    if tool == Some(Tool::Terminal) && t.shells.is_empty() {
-                        t.tool = None; // until a shell has started
-                        self.add_shell(ctx, i);
+                    t.tools.set(tool, on);
+                    if tool == Tool::Terminal {
+                        t.in_shell = on;
+                        if on && t.shells.is_empty() {
+                            t.tools.set(tool, false); // until a shell has started
+                            self.add_shell(ctx, i);
+                        }
                     }
                     self.v.refocus_terminal();
                     self.save_tabs();
                 }
-                Act::ToolMax(id) => {
-                    if let Some(t) = self.m.tabs.iter_mut().find(|t| t.id == id && t.tool.is_some()) {
-                        t.tool_max = !t.tool_max;
+                Act::ToolMax(id, tool) => {
+                    if let Some(t) = self.m.tabs.iter_mut().find(|t| t.id == id && t.tools.on(tool)) {
+                        t.tools.max = (t.tools.max != Some(tool)).then_some(tool);
                         self.v.refocus_terminal();
                         self.save_tabs();
                     }
@@ -5138,7 +5192,7 @@ impl App {
                 };
                 // CSA_REOPENING=1: the first tab waiting for its claude to end, on the login account
                 let reopening = (k == 0 && std::env::var_os("CSA_REOPENING").is_some()).then(|| Reopening { account: Account::Login, since: term::clock(), told: false });
-                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, failed: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, changed_ms: 0, account, started_with, started_key, reopening, shells: Shells::default(), tool: None, tool_max: false, in_shell: false, git_pick: None, git_at: None });
+                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, failed: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, changed_ms: 0, account, started_with, started_key, reopening, shells: Shells::default(), tools: Tools::default(), in_shell: false, git_pick: None, git_at: None });
             }
         }
         // screenshots of another tab's details: CSA_SEL=N (from 0)
@@ -5941,11 +5995,33 @@ impl App {
         }
     }
 
-    /// The tool window of the selected tab: its header, and the tool.
-    fn tool_window(&mut self, ui: &mut egui::Ui, tool: Tool, acts: &mut Vec<Act>) {
-        let rect = ui.max_rect();
+    /// What the selected tab has open beside Claude: Git, its shells, or the one over the other.
+    fn tool_windows(&mut self, ui: &mut egui::Ui, tools: Tools, acts: &mut Vec<Act>) {
+        let area = ui.max_rect();
+        let both = tools.shown(Tool::Git) && tools.shown(Tool::Terminal);
+        let y = area.top() + toolwin::upper(self.v.ui.git_share, area.height());
+        for tool in [Tool::Git, Tool::Terminal].into_iter().filter(|t| tools.shown(*t)) {
+            let rect = match tool {
+                _ if !both => area,
+                Tool::Git => Rect::from_min_max(area.min, pos2(area.right(), y)),
+                Tool::Terminal => Rect::from_min_max(pos2(area.left(), y + 1.0), area.max),
+            };
+            // ids of its own: what is typed or scrolled in one stays as the other opens and goes
+            let place = egui::UiBuilder::new().max_rect(rect).scope_id(egui::Id::unique(("tool", tool)));
+            ui.scope_builder(place, |ui| {
+                ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                self.tool_window(ui, rect, tool, acts);
+            });
+        }
+        if both {
+            self.d().tools_edge(ui, area, y);
+        }
+    }
+
+    /// One of them: its header, and the tool.
+    fn tool_window(&mut self, ui: &mut egui::Ui, rect: Rect, tool: Tool, acts: &mut Vec<Act>) {
         let head = Rect::from_min_size(rect.min, vec2(rect.width(), toolwin::HEADER));
-        self.d().tool_header(ui, head, acts);
+        self.d().tool_header(ui, head, tool, acts);
         let mut body = Rect::from_min_max(pos2(rect.left(), head.bottom()), rect.max);
         match tool {
             Tool::Terminal => self.shells_panel(ui, body, acts),
@@ -6007,7 +6083,7 @@ impl App {
         let Some(s) = self.v.sel.filter(|&s| s < self.m.tabs.len()) else { return };
         let covered = self.v.covered(&self.m, s);
         let t = &mut self.m.tabs[s];
-        let shell = t.shells.focused().map(|p| p.id).filter(|_| t.tool == Some(Tool::Terminal) && (t.in_shell || covered));
+        let shell = t.shells.focused().map(|p| p.id).filter(|_| t.tools.shown(Tool::Terminal) && (t.in_shell || covered));
         let term = match shell.and_then(|id| t.shells.get_mut(id)) {
             Some(p) => &mut p.term,
             None if covered => return,
@@ -6030,7 +6106,7 @@ impl App {
     fn pass_refocus(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.v.refocus) && let Some(t) = self.v.sel.and_then(|s| self.m.tabs.get_mut(s)) {
             // the shell of the tool window when the keyboard was there last (or nothing else is shown), else Claude's terminal
-            let shell = t.shells.focused().map(|p| p.id()).filter(|_| t.tool == Some(Tool::Terminal) && (t.in_shell || t.tool_max));
+            let shell = t.shells.focused().map(|p| p.id()).filter(|_| t.tools.shown(Tool::Terminal) && (t.in_shell || t.tools.max.is_some()));
             let shell = shell.and_then(|id| t.shells.get_mut(id));
             t.term.focus_next = shell.is_none(); // one of the two: both would leave it to the one drawn last
             if let Some(p) = shell {
@@ -6218,8 +6294,8 @@ impl App {
         let covered_tab = self.v.log_view.as_ref().map(|v| v.tab).or(self.v.task_view.as_ref().map(|v| v.tab));
         for (i, t) in self.m.tabs.iter_mut().enumerate() {
             t.term.drain_events(ctx, &self.m.tpal);
-            t.term.set_shown(window_shown && self.v.sel == Some(i) && covered_tab != Some(t.id) && !(t.tool_max && t.tool.is_some()) && !self.v.diffs.get(&t.id).is_some_and(|d| d.front));
-            let shells = window_shown && self.v.sel == Some(i) && t.tool == Some(Tool::Terminal);
+            t.term.set_shown(window_shown && self.v.sel == Some(i) && covered_tab != Some(t.id) && t.tools.max.is_none() && !self.v.diffs.get(&t.id).is_some_and(|d| d.front));
+            let shells = window_shown && self.v.sel == Some(i) && t.tools.shown(Tool::Terminal);
             let front: Vec<u64> = t.shells.shown().filter(|_| shells).map(|g| g.root.panes().iter().map(|p| p.id).collect()).unwrap_or_default();
             for p in t.shells.panes_mut() {
                 p.term.drain_events(ctx, &self.m.tpal);
@@ -6257,7 +6333,7 @@ impl App {
         self.m.git.poll();
         self.v.diffs.retain(|id, _| self.m.tabs.iter().any(|t| t.id == *id));
         let shown = self.v.sel.filter(|&s| window_shown && s < self.m.tabs.len());
-        if let Some(s) = shown.filter(|&s| self.m.tabs[s].tool == Some(Tool::Git) && self.m.tabs[s].git_at.is_none()) {
+        if let Some(s) = shown.filter(|&s| self.m.tabs[s].tools.git && self.m.tabs[s].git_at.is_none()) {
             self.m.tabs[s].git_at = self.m.opens_on(s);
         }
         let want = shown.map(|s| self.git_want(s));
@@ -6358,16 +6434,13 @@ impl App {
                 .show(ui, |ui| self.d().tree(ui, &mut acts));
         }
         (self.v.shell_focus, self.v.claude_focus) = (None, false); // shells_panel and term_panel say again
-        if self.v.sel.is_some() {
-            egui::Panel::right("stripe").exact_size(toolwin::STRIPE).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(pal.bg_side)).show(ui, |ui| self.d().stripe(ui, &mut acts));
-        }
         let area = ui.available_rect_before_wrap();
-        let tool = self.v.sel.and_then(|s| self.m.tabs.get(s)).and_then(|t| Some((t.tool?, t.tool_max)));
-        if let Some((tool, max)) = tool {
-            let w = if max { area.width() } else { toolwin::width(self.v.ui.tool_w, area.width()) };
-            egui::Panel::right("tool").exact_size(w).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(pal.bg_main)).show(ui, |ui| self.tool_window(ui, tool, &mut acts));
+        let tools = self.v.sel.and_then(|s| self.m.tabs.get(s)).map(|t| t.tools).filter(|t| t.git || t.terminal);
+        if let Some(tools) = tools {
+            let w = if tools.max.is_some() { area.width() } else { toolwin::width(self.v.ui.tool_w, area.width()) };
+            egui::Panel::right("tool").exact_size(w).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(pal.bg_main)).show(ui, |ui| self.tool_windows(ui, tools, &mut acts));
         }
-        let beside = !tool.is_some_and(|(_, max)| max);
+        let beside = tools.is_none_or(|t| t.max.is_none());
         self.v.log_follow(&self.m, &ctx);
         self.v.task_follow(&self.m);
         // log_follow keeps the log on the selected tab
@@ -6430,7 +6503,7 @@ impl App {
                 None => self.term_panel(ui, &pal),
             }
         }
-        if beside && tool.is_some() {
+        if beside && tools.is_some() {
             // over what is beside it: half of the strip that takes the pointer is there
             let left = area.right() - toolwin::width(self.v.ui.tool_w, area.width());
             self.d().tool_edge(ui, area, left);
@@ -6608,7 +6681,7 @@ mod rule_tests {
             "Draw holds the model shared (m: &'a Model), so the compiler stops drawing that changes it"
         );
         let draw = blocks(&src, "impl Draw<'_> {");
-        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "tool_header", "tool_edge", "stripe", "git_repo", "git_window", "processes", "token_chip", "token_menu", "add_dialog"] {
+        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "tool_header", "tool_edge", "tools_edge", "git_repo", "git_window", "processes", "token_chip", "token_menu", "add_dialog"] {
             assert!(draw.iter().any(|(_, l)| l.starts_with(&format!("    fn {f}("))), "{f} isn't drawn in impl Draw any more");
         }
         // App's methods: from "    fn name" to the next "    }" (impl blocks are indented 4)
@@ -7850,34 +7923,45 @@ mod act_tests {
         assert_eq!(saved[0].started_key, None, "an old file: unknown");
     }
 
+    /// Tab `i`'s tool windows: Git, Terminal, and the maximized one.
+    fn open(t: &T, i: usize) -> (bool, bool, Option<Tool>) {
+        let w = t.app.m.tabs[i].tools;
+        (w.git, w.terminal, w.max)
+    }
+
     #[test]
     fn act_tool() {
         let mut t = t("tool");
         let i = t.tab(Some("s-alpha"));
         let id = t.app.m.tabs[i].id;
         // the first Terminal starts a shell in the session's folder, and gets the keyboard
-        t.apply(vec![Act::Tool(id, Some(Tool::Terminal))]);
+        t.apply(vec![Act::Tool(id, Tool::Terminal, true)]);
         assert_eq!(t.started().last().unwrap(), &format!("shell: {}", t.work()));
-        assert_eq!((t.app.m.tabs[i].tool, t.app.m.tabs[i].shells.panes().len()), (Some(Tool::Terminal), 1));
+        assert_eq!((open(&t, i), t.app.m.tabs[i].shells.panes().len()), ((false, true, None), 1));
         t.app.m.tabs[i].shells.panes_mut()[0].term.focus_next = false;
         t.app.m.tabs[i].term.focus_next = false;
         t.app.pass_refocus(&t.ctx);
         assert!(t.app.m.tabs[i].shells.panes()[0].term.focus_next && !t.app.m.tabs[i].term.focus_next);
         // hidden and shown again: the same shell
         let n = t.started().len();
-        t.apply(vec![Act::ToolMax(id), Act::Tool(id, None)]);
-        assert_eq!((t.app.m.tabs[i].tool, t.app.m.tabs[i].tool_max, t.app.m.tabs[i].shells.panes().len()), (None, false, 1));
+        t.apply(vec![Act::ToolMax(id, Tool::Terminal), Act::Tool(id, Tool::Terminal, false)]);
+        assert_eq!((open(&t, i), t.app.m.tabs[i].shells.panes().len()), ((false, false, None), 1));
         t.app.pass_refocus(&t.ctx);
         assert!(t.app.m.tabs[i].term.focus_next, "hidden: the keyboard is Claude's again");
-        t.apply(vec![Act::Tool(id, Some(Tool::Git)), Act::Tool(id, Some(Tool::Terminal))]);
+        t.apply(vec![Act::Tool(id, Tool::Git, true), Act::Tool(id, Tool::Terminal, true)]);
         assert_eq!((t.started().len(), t.app.m.tabs[i].shells.panes().len()), (n, 1));
+        // both at once; each is hidden on its own
+        assert_eq!(open(&t, i), (true, true, None));
+        t.apply(vec![Act::Tool(id, Tool::Git, false)]);
+        assert_eq!(open(&t, i), (false, true, None));
+        assert!(t.app.m.tabs[i].in_shell, "the keyboard stays in the shell");
         // another session has its own
         let b = t.tab(None);
-        assert_eq!((t.app.m.tabs[b].tool, t.app.m.tabs[b].shells.is_empty()), (None, true));
+        assert_eq!((open(&t, b), t.app.m.tabs[b].shells.is_empty()), ((false, false, None), true));
         // a shell that can't start: said, and no empty window
         t.app.m.out.broken_shell = true;
-        t.apply(vec![Act::Tool(t.app.m.tabs[b].id, Some(Tool::Terminal)), Act::Tool(77, Some(Tool::Git))]);
-        assert_eq!(t.app.m.tabs[b].tool, None);
+        t.apply(vec![Act::Tool(t.app.m.tabs[b].id, Tool::Terminal, true), Act::Tool(77, Tool::Git, true)]);
+        assert_eq!(open(&t, b), (false, false, None));
         assert!(t.toast().starts_with("couldn't start a shell"), "{}", t.toast());
     }
 
@@ -7904,13 +7988,21 @@ mod act_tests {
         let mut t = t("tool-max");
         let i = t.tab(None);
         let id = t.app.m.tabs[i].id;
-        t.apply(vec![Act::ToolMax(id)]);
-        assert!(!t.app.m.tabs[i].tool_max, "nothing to maximize");
-        t.apply(vec![Act::Tool(id, Some(Tool::Git)), Act::ToolMax(id)]);
-        assert!(t.app.m.tabs[i].tool_max);
+        t.apply(vec![Act::ToolMax(id, Tool::Git)]);
+        assert_eq!(open(&t, i), (false, false, None), "nothing to maximize");
+        t.apply(vec![Act::Tool(id, Tool::Git, true), Act::ToolMax(id, Tool::Git)]);
+        assert_eq!(open(&t, i), (true, false, Some(Tool::Git)));
         assert!(t.app.v.covered(&t.app.m, i), "Claude's terminal is hidden: what it says still counts as unseen");
-        t.apply(vec![Act::ToolMax(id)]);
-        assert!(!t.app.m.tabs[i].tool_max && !t.app.v.covered(&t.app.m, i));
+        t.apply(vec![Act::ToolMax(id, Tool::Git)]);
+        assert!(t.app.m.tabs[i].tools.max.is_none() && !t.app.v.covered(&t.app.m, i));
+        // the other one asked for: both, and Claude; it maximized, then hidden: the first one is there again
+        t.apply(vec![Act::ToolMax(id, Tool::Git), Act::Tool(id, Tool::Terminal, true)]);
+        assert_eq!(open(&t, i), (true, true, None));
+        t.apply(vec![Act::ToolMax(id, Tool::Terminal)]);
+        let tools = t.app.m.tabs[i].tools;
+        assert!(tools.shown(Tool::Terminal) && !tools.shown(Tool::Git));
+        t.apply(vec![Act::Tool(id, Tool::Terminal, false)]);
+        assert_eq!(open(&t, i), (true, false, None));
     }
 
     use crate::git::tests::{Repo, file, repo};
@@ -7925,7 +8017,7 @@ mod act_tests {
         r.commit("second");
         let i = t.tab(Some("s-alpha"));
         let id = t.app.m.tabs[i].id;
-        t.apply(vec![Act::Tool(id, Some(Tool::Git))]);
+        t.apply(vec![Act::Tool(id, Tool::Git, true)]);
         let root = r.root();
         let log = crate::git::tests::on(move |b| git::log(b, &root).unwrap());
         t.app.m.git.data = Data { tab: id, repos: vec![r.root()], root: Some(r.root()), branch: log.branch.clone(), log: Some(std::sync::Arc::new(log)), ..Default::default() };
@@ -7958,7 +8050,7 @@ mod act_tests {
         assert_eq!((&t.app.m.tabs[i].git_pick, t.app.git_want(i).pick, &t.app.git_want(i).repos[0]), (&None, None, &"/r/new".to_string()));
         // opened anew: on the newest
         t.app.m.tabs[i].git_at = Some("/r/old".into());
-        t.apply(vec![Act::Tool(id, None), Act::Tool(id, Some(Tool::Git))]);
+        t.apply(vec![Act::Tool(id, Tool::Git, false), Act::Tool(id, Tool::Git, true)]);
         assert_eq!(t.app.m.tabs[i].git_at, None);
     }
 
@@ -8129,7 +8221,7 @@ mod act_tests {
         assert_eq!((&t.app.m.tabs[i].git_pick, t.app.git_want(i).pick.as_deref()), (&None, Some("/r/old")));
         // opened anew: where Claude works now
         t.app.m.watch.repos.insert(path.clone(), vec!["/r/new".into()]);
-        t.apply(vec![Act::Tool(id, None), Act::Tool(id, Some(Tool::Git))]);
+        t.apply(vec![Act::Tool(id, Tool::Git, false), Act::Tool(id, Tool::Git, true)]);
         t.tick();
         assert_eq!(t.app.git_want(i).pick.as_deref(), Some("/r/new"));
         // a session that worked in no repo: its folder's, once the reader says which
@@ -8197,9 +8289,9 @@ mod act_tests {
         t.ctx.memory_mut(|m| m.stop_text_input());
         t.frame(&[]);
         t.frame(&[(APP, Key::W)]);
-        assert_eq!((t.app.m.tabs.len(), t.app.m.tabs[i].tool, t.app.v.close_ask), (1, None, None));
+        assert_eq!((t.app.m.tabs.len(), open(&t, i), t.app.v.close_ask), (1, (false, false, None), None));
         // Claude's: the session, as ever
-        t.apply(vec![Act::Tool(t.app.m.tabs[i].id, Some(Tool::Git))]);
+        t.apply(vec![Act::Tool(t.app.m.tabs[i].id, Tool::Git, true)]);
         t.frame(&[]);
         t.frame(&[]);
         t.frame(&[(APP, Key::W)]);
@@ -8289,7 +8381,7 @@ mod act_tests {
     fn shells(t: &mut T, n: usize) -> (usize, Vec<u64>) {
         let i = t.tab(Some("s-alpha"));
         let id = t.app.m.tabs[i].id;
-        t.apply(vec![Act::Tool(id, Some(Tool::Terminal))]);
+        t.apply(vec![Act::Tool(id, Tool::Terminal, true)]);
         for _ in 1..n {
             let last = t.app.m.tabs[i].shells.panes().last().unwrap().id;
             t.apply(vec![Act::ShellSplit(last, false)]);
@@ -8357,9 +8449,9 @@ mod act_tests {
         t.apply(vec![Act::ShellCloseNow(vec![ids[1]])]);
         t.app.pass_refocus(&t.ctx);
         assert!(t.app.m.tabs[i].shells.get(ids[0]).unwrap().term.focus_next, "the keyboard goes to the other one");
-        assert_eq!(t.app.m.tabs[i].tool, Some(Tool::Terminal));
+        assert_eq!(open(&t, i), (false, true, None));
         t.apply(vec![Act::ShellCloseNow(vec![ids[0], ids[0]])]);
-        assert_eq!((t.app.m.tabs[i].tool, t.app.m.tabs.len()), (None, 1), "no shell left: no window, and the session stays");
+        assert_eq!((open(&t, i), t.app.m.tabs.len()), ((false, false, None), 1), "no shell left: no window, and the session stays");
     }
 
     #[test]
@@ -8421,7 +8513,7 @@ mod act_tests {
         *t.app.m.keeper.get() = Some(unsafe { &*first });
         let (i, ids) = shells(&mut t, 2);
         let id = t.app.m.tabs[i].id;
-        t.apply(vec![Act::ShellNew(id), Act::ToolMax(id)]);
+        t.apply(vec![Act::ShellNew(id), Act::Tool(id, Tool::Git, true), Act::ToolMax(id, Tool::Terminal)]);
         let term = |t: &mut T, id: u64| -> String { t.app.m.tabs[0].shells.get(id).unwrap().term.screen_text() };
         t.app.m.tabs[i].shells.get_mut(ids[1]).unwrap().term.write("X=kept; echo $X-1\r");
         assert!(eventually(|| term(&mut t, ids[1]).contains("kept-1")));
@@ -8452,7 +8544,7 @@ mod act_tests {
         t.app.take_back(&ctx, a, Some(s), &mut kept);
         assert!(kept.is_empty());
         let tab = &t.app.m.tabs[0];
-        assert_eq!((tab.shells.groups.len(), tab.shells.panes().len(), tab.tool, tab.tool_max), (2, 3, Some(Tool::Terminal), true));
+        assert_eq!((tab.shells.groups.len(), tab.shells.panes().len(), tab.tools), (2, 3, Tools { git: true, terminal: true, max: Some(Tool::Terminal) }));
         assert_eq!(tab.git_pick.as_deref(), Some("/r/picked"));
         assert_eq!(tab.shells.groups[0].root.panes().iter().map(|p| p.id).collect::<Vec<_>>(), ids);
         t.app.m.tabs[0].shells.get_mut(ids[1]).unwrap().term.write("echo $X-2\r");
@@ -8479,7 +8571,7 @@ mod act_tests {
         let whole = size(&t);
         // Ctrl+`: shown at its right, and typed in; Claude's terminal gives the room, and keeps its height
         t.frame(&[(Modifiers::CTRL, Key::Backtick)]);
-        assert_eq!(t.app.m.tabs[i].tool, Some(Tool::Terminal));
+        assert_eq!(open(&t, i), (false, true, None));
         t.frame(&[]);
         let first = t.app.m.tabs[i].shells.panes()[0].id;
         assert_eq!(t.app.v.shell_focus, Some(first));
@@ -8507,54 +8599,99 @@ mod act_tests {
         assert_eq!((t.app.v.shell_focus, t.app.m.tabs[i].in_shell), (None, false));
         t.frame(&[(Modifiers::CTRL, Key::Backtick)]);
         t.frame(&[]);
-        assert_eq!((t.app.v.shell_focus, t.app.m.tabs[i].tool), (Some(second), Some(Tool::Terminal)));
+        assert_eq!((t.app.v.shell_focus, open(&t, i)), (Some(second), (false, true, None)));
         t.frame(&[(Modifiers::CTRL, Key::Backtick)]);
         t.frame(&[]);
-        assert_eq!((t.app.v.shell_focus, t.app.m.tabs[i].tool), (None, None));
+        assert_eq!((t.app.v.shell_focus, open(&t, i)), (None, (false, false, None)));
         assert_eq!(size(&t), whole);
         // Git, on and off
         t.frame(&[(APP, Key::G)]);
-        assert_eq!(t.app.m.tabs[i].tool, Some(Tool::Git));
+        assert_eq!(open(&t, i), (true, false, None));
         t.frame(&[(APP, Key::D)]);
         assert_eq!(t.app.m.tabs[i].shells.panes().len(), 2, "no split while the shells aren't shown");
         t.frame(&[(APP, Key::G)]);
-        assert_eq!(t.app.m.tabs[i].tool, None);
+        assert_eq!(open(&t, i), (false, false, None));
     }
 
-    /// The stripe at the window's right edge opens a tool beside Claude, goes to the other one, and hides it.
+    /// The buttons at the right of the status bar open Git and the shells beside Claude, the one over the other, and hide
+    /// them; the lines around them drag.
     #[test]
-    fn the_stripe_opens_and_hides_the_tools() {
-        let mut t = t("stripe");
+    fn the_status_bar_opens_both_tools() {
+        let mut t = t("tools");
         let i = t.tab(Some("s-alpha"));
-        let tool = |t: &T| t.app.m.tabs[i].tool;
-        let click = |t: &mut T, pos: egui::Pos2| {
-            for events in [vec![egui::Event::PointerMoved(pos)], vec![button(pos, true)], vec![button(pos, false)], vec![]] {
-                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))), events, focused: true, ..Default::default() };
-                t.ctx.clone().run_ui(input, |ui| t.app.draw(ui)).textures_delta.clear();
+        fn draw(t: &mut T, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+            fn texts(s: &egui::Shape, to: &mut Vec<(String, Rect)>) {
+                match s {
+                    egui::Shape::Text(t) => to.push((t.galley.job.text.to_string(), t.visual_bounding_rect())),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, to)),
+                    _ => {}
+                }
             }
-        };
-        fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))), events, focused: true, ..Default::default() };
+            let mut out = t.ctx.clone().run_ui(input, |ui| t.app.draw(ui));
+            out.textures_delta.clear();
+            let mut all = vec![];
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut all));
+            all
+        }
+        // the lowest of that name: the status bar's
+        fn at(t: &mut T, name: &str) -> egui::Pos2 {
+            let all = draw(t, vec![]);
+            all.iter().filter(|x| x.0 == name).map(|x| x.1.center()).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or_else(|| panic!("{name} isn't drawn"))
+        }
+        fn drag(t: &mut T, from: egui::Pos2, to: egui::Pos2) {
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            for e in [vec![egui::Event::PointerMoved(from)], vec![button(from, true)], vec![egui::Event::PointerMoved(to)], vec![button(to, false)], vec![]] {
+                draw(t, e);
+            }
         }
         t.frame(&[]);
-        let (terminal, git) = (pos2(1200.0 - 26.0, 29.0), pos2(1200.0 - 26.0, 79.0));
-        click(&mut t, terminal);
-        assert_eq!(tool(&t), Some(Tool::Terminal));
-        click(&mut t, git);
-        assert_eq!(tool(&t), Some(Tool::Git));
-        // maximized, the stripe is still there
-        t.apply(vec![Act::ToolMax(t.app.m.tabs[i].id)]);
-        click(&mut t, git);
-        assert_eq!((tool(&t), t.app.m.tabs[i].tool_max), (None, false));
-        // its edge drags: the width, kept
-        click(&mut t, terminal);
-        let at = |w: f32| pos2(1200.0 - toolwin::STRIPE - w, 500.0);
-        let from = toolwin::width(0.0, 1200.0 - toolwin::STRIPE - 340.0); // the tree is 340 px wide
-        for events in [vec![egui::Event::PointerMoved(at(from))], vec![button(at(from), true)], vec![egui::Event::PointerMoved(at(350.0))], vec![button(at(350.0), false)]] {
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))), events, focused: true, ..Default::default() };
-            t.ctx.clone().run_ui(input, |ui| t.app.draw(ui)).textures_delta.clear();
-        }
-        assert_eq!(t.app.v.ui.tool_w, 350.0);
+        let (terminal, git) = (at(&mut t, "Terminal"), at(&mut t, "Git"));
+        assert!(terminal.y > 870.0 && terminal.x > 600.0 && git.x > terminal.x, "at the right of the status bar: {terminal} {git}");
+        drag(&mut t, terminal, terminal);
+        assert_eq!(open(&t, i), (false, true, None));
+        let rows = |t: &T| t.app.m.tabs[i].shells.panes()[0].term.snapshot().1;
+        draw(&mut t, vec![]);
+        let alone = rows(&t);
+        drag(&mut t, git, git);
+        assert_eq!(open(&t, i), (true, true, None), "one more, not the other instead");
+        draw(&mut t, vec![]);
+        let under = rows(&t);
+        assert!(under < alone, "Git took the upper part: {under} of {alone} rows");
+        // the line between them: dragged up, the shells under it get the room
+        let (x, area) = (1000.0, 900.0 - 26.0);
+        let y = toolwin::upper(0.0, area);
+        drag(&mut t, pos2(x, y), pos2(x, 300.0));
+        let share = t.app.v.ui.git_share;
+        assert!((share - 300.0 / area).abs() < 0.01, "{share}");
+        draw(&mut t, vec![]);
+        assert!(rows(&t) > under);
+        // and the one at their left
+        let w = toolwin::width(0.0, 1200.0 - 340.0); // the tree is 340 px wide
+        drag(&mut t, pos2(1200.0 - w, 500.0), pos2(1200.0 - 330.0, 500.0));
+        assert_eq!(t.app.v.ui.tool_w, 330.0);
+        // each is hidden by its own button; maximized, they are still there
+        drag(&mut t, terminal, terminal);
+        t.apply(vec![Act::ToolMax(t.app.m.tabs[i].id, Tool::Git)]);
+        assert_eq!(open(&t, i), (true, false, Some(Tool::Git)));
+        drag(&mut t, git, git);
+        assert_eq!(open(&t, i), (false, false, None));
+    }
+
+    /// What the first build with a tool window saved: one tool, and whether it was maximized.
+    #[test]
+    fn the_window_an_older_build_saved_comes_back() {
+        let mut t = t("tools-old");
+        let i = t.tab(None);
+        let ctx = t.ctx.clone();
+        let mut back = |json: &str| {
+            t.app.window_back(&ctx, i, serde_json::from_str(json).unwrap(), &mut vec![]);
+            open(&t, i)
+        };
+        assert_eq!(back(r#"{"tool":"Git","tool_max":true,"git_pick":"/r"}"#), (true, false, Some(Tool::Git)));
+        assert_eq!(back(r#"{"tool":"Terminal","tool_max":true}"#), (false, false, None), "its shells are gone");
+        assert_eq!(back(r#"{"tools":{"git":true,"terminal":true,"max":"Terminal"}}"#), (true, false, None));
+        assert_eq!(back("{}"), (false, false, None));
     }
 
     /// The keyboard goes back where it was typed in last, once a dialog or the log is gone.
@@ -8570,13 +8707,13 @@ mod act_tests {
         t.frame(&[]);
         assert_eq!(t.app.v.shell_focus, None);
         // maximized: only the shell is there
-        t.apply(vec![Act::ToolMax(t.app.m.tabs[i].id)]);
+        t.apply(vec![Act::ToolMax(t.app.m.tabs[i].id, Tool::Terminal)]);
         t.frame(&[]);
         t.frame(&[]);
         assert_eq!(t.app.v.shell_focus, Some(ids[0]));
         // the log asked for: shown above it
         t.apply(vec![Act::Log(i)]);
-        assert!(!t.app.m.tabs[i].tool_max);
+        assert!(t.app.m.tabs[i].tools.max.is_none());
     }
 
     /// Each Act has its test here, `act_` and its name in snake case.
