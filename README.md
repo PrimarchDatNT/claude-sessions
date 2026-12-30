@@ -96,7 +96,7 @@ flowchart TB
 | `src/gitui/` · `git.rs` · `diff.rs` · `graph.rs` | the Git window · git itself · a patch as two sides · the commit graph |
 | `src/page.rs` · `md.rs` · `beside.rs` | a Markdown file as it reads · Markdown · what opens beside Claude |
 | `src/toolwin.rs` · `shells.rs` · `widgets.rs` | the tool windows' frame · how their shells are laid out · parts the views share |
-| `src/term.rs` | the terminal: drawing, selection, keys, mouse |
+| `src/term/` | the terminal: its program (`mod`), pointer and keyboard (`input`, `keys`), drawing (`paint`), colours and font (`look`), links, the screen kept over a restart (`snapshot`) |
 | `src/ptyd.rs` | the keeper and its protocol |
 | `src/hooks.rs` | the Claude Code hook and the file it writes |
 | `src/subtasks.rs`, `src/reader.rs` | sub tasks, and files followed on a thread |

@@ -77,8 +77,9 @@ fn blocks<'a>(files: &'a [(String, String)], head: &str) -> Vec<(&'a str, usize,
     out
 }
 
+/// A file, or (`src/term/`) those of a folder.
 fn file(path: &str) -> Vec<(String, String)> {
-    let all: Vec<_> = sources().into_iter().filter(|(p, _)| p == path).collect();
+    let all: Vec<_> = sources().into_iter().filter(|(p, _)| p == path || path.ends_with('/') && p.starts_with(path)).collect();
     assert!(!all.is_empty(), "no {path}: update this test");
     all
 }
@@ -249,7 +250,7 @@ fn the_model_changes_only_through_mut() {
     // the &self methods (pub: src/app calls them) of the types the model holds that hold handles
     let reads: [(&str, &str, &[&str]); 6] = [
         ("src/git.rs", "impl Git {", &[]),
-        ("src/term.rs", "impl Terminal {", &["snapshot", "composing", "has_text", "screen_text", "has_child", "alt_screen", "display_offset", "job", "cwd"]),
+        ("src/term/", "impl Terminal {", &["snapshot", "composing", "has_text", "screen_text", "has_child", "alt_screen", "display_offset", "job", "cwd"]),
         ("src/sysmon.rs", "impl Monitor {", &["latest"]),
         // uri, for_session, candidates and all_names fill caches as they're asked
         ("src/icons.rs", "impl Icons {", &["themes", "uri", "for_session", "candidates", "pinned", "all_names"]),
@@ -257,8 +258,10 @@ fn the_model_changes_only_through_mut() {
         ("src/subtasks.rs", "impl Watch {", &[]),
     ];
     for (file, head, ok) in reads {
-        for (_, n, l) in blocks(&self::file(file), head) {
-            let Some(rest) = l.strip_prefix("    pub fn ") else { continue };
+        for (file, n, l) in blocks(&self::file(file), head) {
+            // what its own module alone may call isn't the app's to call
+            let seen = l.starts_with("    pub") && !l.starts_with("    pub(super) ");
+            let Some(rest) = bare(l).strip_prefix("fn ").filter(|_| seen) else { continue };
             let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
             let shared_self = rest[name.len()..].trim_start_matches(|c| c != '(').starts_with("(&self");
             if shared_self && !ok.contains(&name.as_str()) {

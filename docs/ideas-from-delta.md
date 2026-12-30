@@ -56,7 +56,7 @@ Here:
 - Marked rows get an amber mark in the Log (`log_row`, src/app/log.rs); a "Marks" list (a section in the tree or a
   popup like View more) lists every marked request across sessions, newest first; a click opens that session's
   tab with its Log scrolled to the row.
-- "Send note to Claude": paste the note into the tab's prompt (`Terminal::paste`, src/term.rs), never pressing
+- "Send note to Claude": paste the note into the tab's prompt (`Terminal::paste`, src/term/mod.rs), never pressing
   Enter for the person.
 
 Small and self-contained: start here if one evening is all there is.

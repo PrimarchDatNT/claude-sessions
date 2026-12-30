@@ -1,6 +1,6 @@
 # Updating the app without losing running sessions
 
-Status: option A3 (below) is implemented: `src/ptyd.rs`, wired in `src/term.rs` and `src/app/` (`tabs.rs`, `quit.rs`). The other options
+Status: option A3 (below) is implemented: `src/ptyd.rs`, wired in `src/term/mod.rs` and `src/app/` (`tabs.rs`, `quit.rs`). The other options
 are kept as the reasoning behind the choice. Written 2026-12-07.
 
 ## What was built (A3)
@@ -82,7 +82,7 @@ are kept as the reasoning behind the choice. Written 2026-12-07.
 ## Today
 
 One process does everything. Each tab is an alacritty_terminal `Term` (the parsed screen and scrollback)
-fed by an `EventLoop` thread that reads the tab's PTY (`term.rs`, `Terminal::spawn` → `tty::new`). The UI
+fed by an `EventLoop` thread that reads the tab's PTY (`term/mod.rs`, `Terminal::spawn` → `tty::new`). The UI
 draws straight from the `Term` under its mutex. Hooks are already decoupled: `claude-sessions hook` appends
 to `$XDG_RUNTIME_DIR/claude-sessions/events.jsonl` and the app tails that file, so they survive a restart.
 
