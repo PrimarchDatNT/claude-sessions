@@ -1,19 +1,20 @@
-//! The tool window under a session's terminal, as Android Studio's: its header's switches, tabs and buttons, and the
-//! line icons they and the Git window (src/gitui.rs) use. What it shows is the app's: the session's shells
+//! The tool window at the right of a session's terminal, as Android Studio's: the stripe that opens it, its header's tabs
+//! and buttons, and the line icons they and the Git window (src/gitui.rs) use. What it shows is the app's: the session's shells
 //! (App::shells_panel) or Git.
 use crate::theme::{Palette, alpha};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 
 /// the header's height, px
 pub const HEADER: f32 = 38.0;
-/// its height until dragged, and the least of it and of what is above it
-const HEIGHT: f32 = 300.0;
-const LEAST: f32 = 120.0;
+/// the stripe's width, px
+pub const STRIPE: f32 = 52.0;
+/// the least of its width, and of what is beside it
+const LEAST: f32 = 300.0;
 
-/// The tool window's height in an area this high, for the height kept (0: never dragged).
-pub fn height(kept: f32, area: f32) -> f32 {
+/// The tool window's width in an area this wide, for the width kept (0: never dragged).
+pub fn width(kept: f32, area: f32) -> f32 {
     let least = LEAST.min(area / 2.0);
-    (if kept > 0.0 { kept } else { HEIGHT }).clamp(least, (area - least).max(least))
+    (if kept > 0.0 { kept } else { (area * 0.42).min(720.0) }).clamp(least, (area - least).max(least))
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -97,16 +98,29 @@ pub fn button(ui: &mut egui::Ui, g: Glyph, tip: &str, enabled: bool, on: bool, p
     r.on_hover_text(tip)
 }
 
-/// The tool's switch: icon and name in a pill, filled while it is the one shown.
-pub fn switch(ui: &mut egui::Ui, g: Glyph, name: &str, tip: &str, on: bool, height: f32, pal: &Palette) -> egui::Response {
-    let font = FontId::proportional(if height < 24.0 { 11.5 } else { 13.0 });
+/// A tool in the stripe at the window's right edge: its icon over its name, filled while it is open.
+pub fn stripe(ui: &mut egui::Ui, g: Glyph, name: &str, tip: &str, on: bool, pal: &Palette) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(STRIPE, 50.0), Sense::click());
+    if on || r.hovered() {
+        ui.painter().rect_filled(rect.shrink2(vec2(3.0, 2.0)), 6.0, if on { pal.sel_off } else { alpha(pal.fg_strong, 0.07) });
+    }
+    let c = if on || r.hovered() { pal.fg_strong } else { pal.fg_muted };
+    paint(ui.painter(), g, rect.center() - vec2(0.0, 8.0), 17.0, c);
+    ui.painter().text(rect.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, name, FontId::proportional(10.5), c);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+    r.on_hover_text(tip)
+}
+
+/// A button with its name: icon and text in a pill.
+pub fn switch(ui: &mut egui::Ui, g: Glyph, name: &str, tip: &str, on: bool, pal: &Palette) -> egui::Response {
+    let font = FontId::proportional(13.0);
     let w = ui.painter().layout_no_wrap(name.into(), font.clone(), pal.fg).size().x;
-    let (rect, r) = ui.allocate_exact_size(vec2(w + 38.0, height), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(w + 38.0, 26.0), Sense::click());
     if on || r.hovered() {
         ui.painter().rect_filled(rect, 5.0, if on { pal.bg_input } else { alpha(pal.fg_strong, 0.05) });
     }
     let c = if on { pal.fg_strong } else { pal.fg_muted };
-    paint(ui.painter(), g, pos2(rect.left() + 15.0, rect.center().y), if height < 24.0 { 12.0 } else { 13.0 }, c);
+    paint(ui.painter(), g, pos2(rect.left() + 15.0, rect.center().y), 13.0, c);
     ui.painter().text(pos2(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, name, font, c);
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
     r.on_hover_text(tip)
@@ -159,7 +173,7 @@ pub fn gap(ui: &mut egui::Ui, pal: &Palette) {
     ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0, pal.border_input));
 }
 
-/// A line to drag (between panes, columns, the tool window's top edge): a hairline, green under the pointer. Where the
+/// A line to drag (between panes, columns, the tool window's edge): a hairline, green under the pointer. Where the
 /// pointer has dragged it, along its axis; and whether the drag ended.
 pub fn bar(ui: &mut egui::Ui, id: egui::Id, line: Rect, down: bool, pal: &Palette) -> (Option<f32>, bool) {
     let r = ui.interact(line.expand2(if down { vec2(0.0, 3.0) } else { vec2(3.0, 0.0) }), id, Sense::drag());
@@ -177,11 +191,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_height_leaves_room_above() {
-        assert_eq!(height(0.0, 900.0), 300.0);
-        assert_eq!(height(860.0, 900.0), 780.0, "120 px left for Claude");
-        assert_eq!(height(20.0, 900.0), 120.0);
-        assert_eq!(height(500.0, 100.0), 50.0, "a tiny window: half each");
-        assert_eq!(height(500.0, 0.0), 0.0);
+    fn the_width_leaves_room_for_claude() {
+        assert_eq!(width(0.0, 1000.0), 420.0);
+        assert_eq!(width(0.0, 2400.0), 720.0, "a wide screen: Claude has the rest");
+        assert_eq!(width(960.0, 1000.0), 700.0, "300 px left for Claude");
+        assert_eq!(width(20.0, 1000.0), 300.0);
+        assert_eq!(width(500.0, 400.0), 200.0, "a tiny window: half each");
+        assert_eq!(width(500.0, 0.0), 0.0);
     }
 }

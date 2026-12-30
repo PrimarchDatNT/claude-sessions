@@ -30,7 +30,11 @@ running dev server dies on "New build · Restart"; the UI thread waits for git; 
 
 ## Approaches
 
-1. **A tool window at the bottom, both tools in it, the diff in the upper area** (picked, from the mockup). The commit
+Changed on 30-12-2026, after use: the user asked for the tools in a column at the right, opened from a stripe there. So it
+is 2 now, and a log in a narrow column is stacked: the commits over the commit's files and message, the branches left to
+the Branch filter under 600 px. From 860 px (maximized, or dragged) it is side by side as drawn below.
+
+1. **A tool window at the bottom, both tools in it, the diff in the upper area** (picked first, from the mockup). The commit
    list and the diff are visible together, and it is the layout asked for. The terminal gets shorter while it is open.
 2. A side pane right of Claude: keeps Claude's height, but a log with graph, author and date needs the width.
 3. The Git window in place of the terminal, as the session log is: simplest, but Claude is hidden while you read a diff.
@@ -41,9 +45,9 @@ hooks, credentials and signing, and adds no dependency.
 ## Behaviour
 
 **Tool window.** Per session tab: which tool is open, and whether it fills the area, belongs to that tab and is kept
-across restarts; the height is the same for every tab. Switches: `Terminal` and `Git` at the left of the status bar
-(a click on the open one hides it), Ctrl+` for Terminal, ⌘G for Git (Ctrl+Shift+G on Linux). Its header holds the
-two switches, the tool's own tabs, then maximize and hide. The line between it and Claude drags. It stays under the
+across restarts; the width is the same for every tab. Switches: `Terminal` and `Git` in the stripe at the window's right
+edge (a click on the open one hides it), Ctrl+` for Terminal, ⌘G for Git (Ctrl+Shift+G on Linux). Its header holds the
+tool's own tabs, then maximize and hide. The line between it and Claude drags. It stays under the
 session log, a sub task or a diff when one of those is shown above.
 
 **Terminal.** Opening it on a session with no shell starts one: the login shell, in the repo Claude is working in, else

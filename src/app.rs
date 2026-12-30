@@ -258,8 +258,8 @@ struct UiPrefs {
     tree_hidden: bool,
     /// the MACHINE section (above OPEN) folded to its one-line summary
     machine_folded: bool,
-    /// the tool window's height, px (0: never dragged; toolwin::height)
-    tool_h: f32,
+    /// the tool window's width, px (0: never dragged; toolwin::width)
+    tool_w: f32,
     /// the Git window's columns
     git: gitui::Cols,
     /// the folder the last patch file was put in
@@ -3005,19 +3005,13 @@ impl Draw<'_> {
         if toolwin::button(&mut r, Glyph::Minus, "Hide", true, false, &pal).clicked() {
             acts.push(Act::Tool(t.id, None));
         }
-        let (glyph, tip) = if t.tool_max { (Glyph::Restore, "Restore its height") } else { (Glyph::Maximize, "Maximize") };
+        let (glyph, tip) = if t.tool_max { (Glyph::Restore, "Restore its width") } else { (Glyph::Maximize, "Maximize") };
         if toolwin::button(&mut r, glyph, tip, true, false, &pal).clicked() {
             acts.push(Act::ToolMax(t.id));
         }
         let shown = m.git.data.tab == t.id; // else another tab's, for the moment it takes to read this one's
-        if t.tool == Some(Tool::Git) && shown {
-            let view = m.git.data.root.as_ref().and_then(|r| self.v.git.get(r));
-            match gitui::repo(&mut r, &m.git.data, view, m.git_busy.as_deref(), &pal) {
-                Some(gitui::Ask::Repo(repo)) => acts.push(Act::GitRepo(t.id, Some(repo))),
-                Some(gitui::Ask::Push) => acts.extend(m.git.data.root.clone().map(Act::PushAsk)),
-                Some(gitui::Ask::Patch(of, name)) => acts.extend(m.git.data.root.clone().map(|r| Act::PatchAsk(r, of, name))),
-                _ => {}
-            }
+        if t.tool == Some(Tool::Git) && rect.width() >= gitui::SLIM {
+            self.git_repo(&mut r, acts);
         }
         if t.tool == Some(Tool::Terminal) && let Some(p) = t.shells.focused() {
             let (right, down) = if MAC { ("⌘D", "⌘⇧D") } else { ("Ctrl+Shift+D", "Ctrl+Shift+E") };
@@ -3032,31 +3026,63 @@ impl Draw<'_> {
         let mut l = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)));
         l.set_clip_rect(left.intersect(ui.clip_rect()));
         l.spacing_mut().item_spacing.x = 4.0;
-        for (tool, glyph, name, tip) in TOOLS {
-            if toolwin::switch(&mut l, glyph, name, &k(tip), t.tool == Some(tool), 26.0, &pal).clicked() && t.tool != Some(tool) {
-                acts.push(Act::Tool(t.id, Some(tool)));
-            }
-        }
-        toolwin::gap(&mut l, &pal);
         l.spacing_mut().item_spacing.x = 0.0;
         if t.tool == Some(Tool::Git) && let Some(root) = m.git.data.root.clone().filter(|_| shown) {
             gitui::tabs(&mut l, &m.git.data, self.v.git.entry(root).or_default(), &pal);
         }
         if t.tool == Some(Tool::Terminal) {
-            for (n, g) in t.shells.groups.iter().enumerate() {
-                let panes = g.root.panes();
-                let name = panes.iter().find(|p| p.id == g.focus).map(|p| p.name()).unwrap_or_default();
-                let more = if panes.len() > 1 { panes.len().to_string() } else { String::new() };
-                let (r, close) = l.push_id(g.focus, |ui| toolwin::tab(ui, &name, None, &more, n == t.shells.sel, true, &pal)).inner;
-                if close {
-                    acts.push(Act::ShellClose(panes.iter().map(|p| p.id).collect()));
-                } else if r.clicked() {
-                    acts.push(Act::ShellSel(t.id, n));
+            // more tabs than fit scroll, the shown one brought into view; the + stays
+            let (id, now) = (egui::Id::unique(("shell tabs", t.id)), (t.shells.sel, t.shells.groups.len()));
+            let moved = l.data(|d| d.get_temp(id)) != Some(now);
+            l.data_mut(|d| d.insert_temp(id, now));
+            let area = egui::ScrollArea::horizontal().id_salt("shell tabs").max_width((left.width() - 34.0).max(0.0)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            area.show(&mut l, |l| {
+                for (n, g) in t.shells.groups.iter().enumerate() {
+                    let panes = g.root.panes();
+                    let name = panes.iter().find(|p| p.id == g.focus).map(|p| p.name()).unwrap_or_default();
+                    let more = if panes.len() > 1 { panes.len().to_string() } else { String::new() };
+                    let (r, close) = l.push_id(g.focus, |ui| toolwin::tab(ui, &name, None, &more, n == t.shells.sel, true, &pal)).inner;
+                    if moved && n == t.shells.sel {
+                        r.scroll_to_me(None);
+                    }
+                    if close {
+                        acts.push(Act::ShellClose(panes.iter().map(|p| p.id).collect()));
+                    } else if r.clicked() {
+                        acts.push(Act::ShellSel(t.id, n));
+                    }
                 }
-            }
+            });
             l.add_space(4.0);
             if toolwin::button(&mut l, Glyph::Plus, "New shell", true, false, &pal).clicked() {
                 acts.push(Act::ShellNew(t.id));
+            }
+        }
+    }
+
+    /// The Git window's repo, Push and patch: in the header, or in a row of their own.
+    fn git_repo(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let m = self.m;
+        let Some(t) = self.v.sel.and_then(|s| m.tabs.get(s)).filter(|t| t.id == m.git.data.tab) else { return };
+        let view = m.git.data.root.as_ref().and_then(|r| self.v.git.get(r));
+        match gitui::repo(ui, &m.git.data, view, m.git_busy.as_deref(), &m.pal) {
+            Some(gitui::Ask::Repo(repo)) => acts.push(Act::GitRepo(t.id, Some(repo))),
+            Some(gitui::Ask::Push) => acts.extend(m.git.data.root.clone().map(Act::PushAsk)),
+            Some(gitui::Ask::Patch(of, name)) => acts.extend(m.git.data.root.clone().map(|r| Act::PatchAsk(r, of, name))),
+            _ => {}
+        }
+    }
+
+    /// The stripe at the window's right edge: opens the tools, and hides the open one.
+    fn stripe(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let (pal, m) = (self.m.pal, self.m);
+        let Some(t) = self.v.sel.and_then(|s| m.tabs.get(s)) else { return };
+        ui.painter().vline(ui.max_rect().left() + 0.5, ui.max_rect().y_range(), Stroke::new(1.0, pal.border));
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space(4.0);
+        for (tool, glyph, name, tip) in TOOLS {
+            let on = t.tool == Some(tool);
+            if toolwin::stripe(ui, glyph, name, &k(tip), on, &pal).clicked() {
+                acts.push(Act::Tool(t.id, (!on).then_some(tool)));
             }
         }
     }
@@ -3103,12 +3129,12 @@ impl Draw<'_> {
         }
     }
 
-    /// The tool window's top edge, to drag its height (kept).
-    fn tool_edge(&mut self, ui: &mut egui::Ui, area: Rect, top: f32) {
-        let line = Rect::from_min_max(pos2(area.left(), top), pos2(area.right(), top + 1.0));
-        let (at, done) = toolwin::bar(ui, egui::Id::unique("tool edge"), line, true, &self.m.pal);
-        if let Some(y) = at {
-            self.v.ui.tool_h = toolwin::height((area.bottom() - y).max(1.0), area.height());
+    /// The tool window's left edge, to drag its width (kept).
+    fn tool_edge(&mut self, ui: &mut egui::Ui, area: Rect, left: f32) {
+        let line = Rect::from_min_max(pos2(left, area.top()), pos2(left + 1.0, area.bottom()));
+        let (at, done) = toolwin::bar(ui, egui::Id::unique("tool edge"), line, false, &self.m.pal);
+        if let Some(x) = at {
+            self.v.ui.tool_w = toolwin::width((area.right() - x).max(1.0), area.width());
             ui.ctx().request_repaint();
         }
         if done {
@@ -3122,16 +3148,6 @@ impl Draw<'_> {
         let mut restart = false;
         ui.horizontal_centered(|ui| {
             ui.add_space(6.0);
-            if let Some(t) = self.v.sel.map(|s| &self.m.tabs[s]) {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (tool, glyph, name, tip) in TOOLS {
-                    let on = t.tool == Some(tool);
-                    if toolwin::switch(ui, glyph, name, &k(tip), on, 20.0, &pal).clicked() {
-                        acts.push(Act::Tool(t.id, (!on).then_some(tool)));
-                    }
-                }
-                ui.add_space(4.0);
-            }
             ui.spacing_mut().item_spacing.x = 16.0;
             let t = |s: String, c: Color32| egui::RichText::new(s).size(11.5).color(c);
             ui.label(t(format!("{} terminal", self.m.tabs.len()), pal.fg_muted));
@@ -3771,7 +3787,7 @@ impl App {
                 git: gitui::Cols::default(),
                 drafts: HashMap::new(),
                 patch_dir: None,
-                tool_h: std::env::var("CSA_TOOL_H").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+                tool_w: std::env::var("CSA_TOOL_W").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
                 tree_hidden: std::env::var("CSA_TREE").as_deref() == Ok("hidden"),
                 machine_folded: std::env::var("CSA_MACHINE").as_deref() == Ok("folded"),
                 // CSA_FOLD=open,recent folds those sections
@@ -5930,10 +5946,19 @@ impl App {
         let rect = ui.max_rect();
         let head = Rect::from_min_size(rect.min, vec2(rect.width(), toolwin::HEADER));
         self.d().tool_header(ui, head, acts);
-        let body = Rect::from_min_max(pos2(rect.left(), head.bottom()), rect.max);
+        let mut body = Rect::from_min_max(pos2(rect.left(), head.bottom()), rect.max);
         match tool {
             Tool::Terminal => self.shells_panel(ui, body, acts),
-            Tool::Git => self.d().git_window(ui, body, acts),
+            Tool::Git => {
+                if rect.width() < gitui::SLIM {
+                    let row = Rect::from_min_size(body.min, vec2(body.width(), toolwin::HEADER));
+                    ui.painter().hline(row.x_range(), row.bottom() - 0.5, Stroke::new(1.0, self.m.pal.border));
+                    let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    self.d().git_repo(&mut row_ui, acts);
+                    body.min.y = row.bottom();
+                }
+                self.d().git_window(ui, body, acts)
+            }
         }
     }
 
@@ -6333,13 +6358,16 @@ impl App {
                 .show(ui, |ui| self.d().tree(ui, &mut acts));
         }
         (self.v.shell_focus, self.v.claude_focus) = (None, false); // shells_panel and term_panel say again
+        if self.v.sel.is_some() {
+            egui::Panel::right("stripe").exact_size(toolwin::STRIPE).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(pal.bg_side)).show(ui, |ui| self.d().stripe(ui, &mut acts));
+        }
         let area = ui.available_rect_before_wrap();
         let tool = self.v.sel.and_then(|s| self.m.tabs.get(s)).and_then(|t| Some((t.tool?, t.tool_max)));
         if let Some((tool, max)) = tool {
-            let h = if max { area.height() } else { toolwin::height(self.v.ui.tool_h, area.height()) };
-            egui::Panel::bottom("tool").exact_size(h).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(pal.bg_main)).show(ui, |ui| self.tool_window(ui, tool, &mut acts));
+            let w = if max { area.width() } else { toolwin::width(self.v.ui.tool_w, area.width()) };
+            egui::Panel::right("tool").exact_size(w).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(pal.bg_main)).show(ui, |ui| self.tool_window(ui, tool, &mut acts));
         }
-        let above = !tool.is_some_and(|(_, max)| max);
+        let beside = !tool.is_some_and(|(_, max)| max);
         self.v.log_follow(&self.m, &ctx);
         self.v.task_follow(&self.m);
         // log_follow keeps the log on the selected tab
@@ -6353,7 +6381,7 @@ impl App {
             });
             (self.m.tab_title(&self.m.tabs[s]), found)
         });
-        if !above {
+        if !beside {
             // the maximized tool window takes the place of all of it
         } else if let (Some(v), Some((title, found))) = (self.v.task_view.as_mut(), task_tab) {
             let mut close = false;
@@ -6402,10 +6430,10 @@ impl App {
                 None => self.term_panel(ui, &pal),
             }
         }
-        if above && tool.is_some() {
-            // over what is above it: half of the strip that takes the pointer is there
-            let top = area.bottom() - toolwin::height(self.v.ui.tool_h, area.height());
-            self.d().tool_edge(ui, area, top);
+        if beside && tool.is_some() {
+            // over what is beside it: half of the strip that takes the pointer is there
+            let left = area.right() - toolwin::width(self.v.ui.tool_w, area.width());
+            self.d().tool_edge(ui, area, left);
         }
         self.file_drops(ui, area, &pal);
         self.d().new_dialog(&ctx, &mut acts);
@@ -6580,7 +6608,7 @@ mod rule_tests {
             "Draw holds the model shared (m: &'a Model), so the compiler stops drawing that changes it"
         );
         let draw = blocks(&src, "impl Draw<'_> {");
-        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "tool_header", "tool_edge", "git_window", "processes", "token_chip", "token_menu", "add_dialog"] {
+        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "tool_header", "tool_edge", "stripe", "git_repo", "git_window", "processes", "token_chip", "token_menu", "add_dialog"] {
             assert!(draw.iter().any(|(_, l)| l.starts_with(&format!("    fn {f}("))), "{f} isn't drawn in impl Draw any more");
         }
         // App's methods: from "    fn name" to the next "    }" (impl blocks are indented 4)
@@ -8444,14 +8472,18 @@ mod act_tests {
         let mut t = t("tool-keys");
         let i = t.tab(Some("s-alpha"));
         t.frame(&[]);
-        let whole = t.app.m.tabs[i].term.screen_text().lines().count();
-        // Ctrl+`: shown, and typed in; Claude's terminal gives the room
+        let size = |t: &T| {
+            let (cols, rows, _) = t.app.m.tabs[i].term.snapshot();
+            (cols, rows)
+        };
+        let whole = size(&t);
+        // Ctrl+`: shown at its right, and typed in; Claude's terminal gives the room, and keeps its height
         t.frame(&[(Modifiers::CTRL, Key::Backtick)]);
         assert_eq!(t.app.m.tabs[i].tool, Some(Tool::Terminal));
         t.frame(&[]);
         let first = t.app.m.tabs[i].shells.panes()[0].id;
         assert_eq!(t.app.v.shell_focus, Some(first));
-        assert!(t.app.m.tabs[i].term.screen_text().lines().count() < whole, "Claude's terminal kept its lines");
+        assert!(size(&t).0 < whole.0 && size(&t).1 == whole.1, "{:?} of {whole:?}", size(&t));
         // split, and the new one is typed in
         t.frame(&[(APP, Key::D)]);
         t.frame(&[]);
@@ -8479,7 +8511,7 @@ mod act_tests {
         t.frame(&[(Modifiers::CTRL, Key::Backtick)]);
         t.frame(&[]);
         assert_eq!((t.app.v.shell_focus, t.app.m.tabs[i].tool), (None, None));
-        assert_eq!(t.app.m.tabs[i].term.screen_text().lines().count(), whole);
+        assert_eq!(size(&t), whole);
         // Git, on and off
         t.frame(&[(APP, Key::G)]);
         assert_eq!(t.app.m.tabs[i].tool, Some(Tool::Git));
@@ -8487,6 +8519,42 @@ mod act_tests {
         assert_eq!(t.app.m.tabs[i].shells.panes().len(), 2, "no split while the shells aren't shown");
         t.frame(&[(APP, Key::G)]);
         assert_eq!(t.app.m.tabs[i].tool, None);
+    }
+
+    /// The stripe at the window's right edge opens a tool beside Claude, goes to the other one, and hides it.
+    #[test]
+    fn the_stripe_opens_and_hides_the_tools() {
+        let mut t = t("stripe");
+        let i = t.tab(Some("s-alpha"));
+        let tool = |t: &T| t.app.m.tabs[i].tool;
+        let click = |t: &mut T, pos: egui::Pos2| {
+            for events in [vec![egui::Event::PointerMoved(pos)], vec![button(pos, true)], vec![button(pos, false)], vec![]] {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))), events, focused: true, ..Default::default() };
+                t.ctx.clone().run_ui(input, |ui| t.app.draw(ui)).textures_delta.clear();
+            }
+        };
+        fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+        }
+        t.frame(&[]);
+        let (terminal, git) = (pos2(1200.0 - 26.0, 29.0), pos2(1200.0 - 26.0, 79.0));
+        click(&mut t, terminal);
+        assert_eq!(tool(&t), Some(Tool::Terminal));
+        click(&mut t, git);
+        assert_eq!(tool(&t), Some(Tool::Git));
+        // maximized, the stripe is still there
+        t.apply(vec![Act::ToolMax(t.app.m.tabs[i].id)]);
+        click(&mut t, git);
+        assert_eq!((tool(&t), t.app.m.tabs[i].tool_max), (None, false));
+        // its edge drags: the width, kept
+        click(&mut t, terminal);
+        let at = |w: f32| pos2(1200.0 - toolwin::STRIPE - w, 500.0);
+        let from = toolwin::width(0.0, 1200.0 - toolwin::STRIPE - 340.0); // the tree is 340 px wide
+        for events in [vec![egui::Event::PointerMoved(at(from))], vec![button(at(from), true)], vec![egui::Event::PointerMoved(at(350.0))], vec![button(at(350.0), false)]] {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))), events, focused: true, ..Default::default() };
+            t.ctx.clone().run_ui(input, |ui| t.app.draw(ui)).textures_delta.clear();
+        }
+        assert_eq!(t.app.v.ui.tool_w, 350.0);
     }
 
     /// The keyboard goes back where it was typed in last, once a dialog or the log is gone.

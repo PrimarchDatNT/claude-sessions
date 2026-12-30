@@ -40,14 +40,21 @@ pub enum Ask {
     Repo(String),
 }
 
-/// The widths of the window's columns, px (0: never dragged).
+/// The widths of the window's columns, and in a narrow window the heights of its lower part, px (0: never dragged).
 #[derive(Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Cols {
     branches: f32,
     files: f32,
     message: f32,
+    files_h: f32,
+    message_h: f32,
 }
+
+/// From this width on the window has its parts side by side; under it, one above the other.
+const WIDE: f32 = 860.0;
+/// Under this one the list of branches is left out (the Branch filter has them), and the repo's row is under the tabs.
+pub const SLIM: f32 = 600.0;
 
 /// The commits of one branch only.
 #[derive(Clone, PartialEq, Debug)]
@@ -591,7 +598,8 @@ pub fn what(of: &PatchOf) -> String {
     }
 }
 
-/// The repo shown, to pick another; Push; and a patch file. At the right end of the header, drawn from right to left.
+/// The repo shown, to pick another; Push; and a patch file. At the right end of the header, drawn from right to left; in
+/// a narrow window in a row of their own, from the left.
 pub fn repo(ui: &mut egui::Ui, d: &Data, v: Option<&GitView>, busy: Option<&str>, pal: &Palette) -> Option<Ask> {
     let name = |r: &str| r.rsplit('/').next().unwrap_or(r).to_string();
     let mut ask = None;
@@ -618,7 +626,7 @@ pub fn repo(ui: &mut egui::Ui, d: &Data, v: Option<&GitView>, busy: Option<&str>
     let can = busy.is_none() && d.log.as_ref().is_some_and(|l| l.head.is_some());
     let push = match ahead {
         0 => toolwin::button(ui, Glyph::Up, "Push…", can, false, pal),
-        n => ui.add_enabled_ui(can, |ui| toolwin::switch(ui, Glyph::Up, &format!("Push {n}"), &format!("Push {n} commit{}…", s(n as usize)), false, 26.0, pal)).inner,
+        n => ui.add_enabled_ui(can, |ui| toolwin::switch(ui, Glyph::Up, &format!("Push {n}"), &format!("Push {n} commit{}…", s(n as usize)), false, pal)).inner,
     };
     if push.clicked() {
         ask = Some(Ask::Push);
@@ -641,6 +649,11 @@ pub fn repo(ui: &mut egui::Ui, d: &Data, v: Option<&GitView>, busy: Option<&str>
 /// A column's width: as dragged, within what the window has.
 fn width(kept: f32, usual: f32, area: f32) -> f32 {
     (if kept > 0.0 { kept } else { usual }).clamp(90.0_f32.min(area * 0.2), (area * 0.42).max(1.0))
+}
+
+/// The height of a lower part: as dragged, within what the window has.
+fn height(kept: f32, usual: f32, area: f32) -> f32 {
+    (if kept > 0.0 { kept } else { usual }).clamp(120.0_f32.min(area * 0.3), (area * 0.75).max(1.0))
 }
 
 /// What the window draws with beside its view.
@@ -678,20 +691,44 @@ pub fn window(ui: &mut egui::Ui, area: Rect, l: &Look, v: &mut GitView, cols: &m
 fn history(ui: &mut egui::Ui, area: Rect, l: &Look, log: &Arc<Log>, v: &mut GitView, cols: &mut Cols) -> (Option<Ask>, bool) {
     let pal = l.pal;
     v.show(log, l.d);
-    let (left, right) = (area.left() + width(cols.branches, 210.0, area.width()), area.right() - width(cols.files, 350.0, area.width()));
-    let split = |a: f32, b: f32| Rect::from_min_max(pos2(a, area.top()), pos2(b, area.bottom()));
-    branches(&mut part(ui, split(area.left(), left), "branches"), log, v, pal);
-    let made = commits(&mut part(ui, split(left + 1.0, right), "commits"), l, v);
-    let ask = details(&mut part(ui, split(right + 1.0, area.right()), "details"), l, v).or(made);
-    let (a, a_done) = toolwin::bar(ui, egui::Id::unique("git branches"), split(left, left + 1.0), false, pal);
-    let (b, b_done) = toolwin::bar(ui, egui::Id::unique("git files"), split(right, right + 1.0), false, pal);
-    if let Some(x) = a {
-        cols.branches = width((x - area.left()).max(1.0), 0.0, area.width());
+    let wide = area.width() >= WIDE;
+    // the commits' part, with the branches at its left; the commit's own part is right of it, or under it
+    let mut upper = area;
+    let lower = if wide {
+        upper.max.x -= width(cols.files, 350.0, area.width());
+        Rect::from_min_max(pos2(upper.right() + 1.0, area.top()), area.max)
+    } else {
+        upper.max.y -= height(cols.files_h, area.height() * 0.42, area.height());
+        Rect::from_min_max(pos2(area.left(), upper.bottom() + 1.0), area.max)
+    };
+    let mut done = false;
+    let mut list = upper;
+    if area.width() >= SLIM {
+        list.min.x += width(cols.branches, if wide { 210.0 } else { 170.0 }, area.width()) + 1.0;
+        let edge = list.left() - 1.0;
+        branches(&mut part(ui, Rect::from_min_max(upper.min, pos2(edge, upper.bottom())), "branches"), log, v, pal);
+        let (x, dropped) = toolwin::bar(ui, egui::Id::unique("git branches"), Rect::from_min_max(pos2(edge, upper.top()), pos2(edge + 1.0, upper.bottom())), false, pal);
+        if let Some(x) = x {
+            cols.branches = width((x - area.left()).max(1.0), 0.0, area.width());
+        }
+        done |= dropped;
     }
-    if let Some(x) = b {
-        cols.files = width((area.right() - x).max(1.0), 0.0, area.width());
+    let made = commits(&mut part(ui, list, "commits"), l, v);
+    let ask = details(&mut part(ui, lower, "details"), l, v).or(made);
+    if wide {
+        let (x, dropped) = toolwin::bar(ui, egui::Id::unique("git files"), Rect::from_min_max(pos2(upper.right(), area.top()), pos2(upper.right() + 1.0, area.bottom())), false, pal);
+        if let Some(x) = x {
+            cols.files = width((area.right() - x).max(1.0), 0.0, area.width());
+        }
+        done |= dropped;
+    } else {
+        let (y, dropped) = toolwin::bar(ui, egui::Id::unique("git files under"), Rect::from_min_max(pos2(area.left(), upper.bottom()), pos2(area.right(), upper.bottom() + 1.0)), true, pal);
+        if let Some(y) = y {
+            cols.files_h = height((area.bottom() - y).max(1.0), 0.0, area.height());
+        }
+        done |= dropped;
     }
-    (ask, a_done || b_done)
+    (ask, done)
 }
 
 /// The bar over a column, and the rest of it.
@@ -1023,13 +1060,22 @@ fn details(ui: &mut egui::Ui, l: &Look, v: &mut GitView) -> Option<Ask> {
     let i = log.commits.iter().position(|c| Some(&c.hash) == v.commit.as_ref())?;
     let c = &log.commits[i];
     let r = ui.max_rect();
-    let mid = r.top() + (r.height() * 0.55).round();
+    // the files over the message, or beside it where it is low
+    let (files_at, about_at) = if r.width() >= 520.0 && r.width() > r.height() {
+        let mid = r.left() + (r.width() * 0.5).round();
+        ui.painter().vline(mid, r.y_range(), Stroke::new(1.0, pal.border));
+        (Rect::from_min_max(r.min, pos2(mid, r.bottom())), Rect::from_min_max(pos2(mid + 1.0, r.top()), r.max))
+    } else {
+        let mid = r.top() + (r.height() * 0.55).round();
+        ui.painter().hline(r.x_range(), mid, Stroke::new(1.0, pal.border));
+        (Rect::from_min_max(r.min, pos2(r.right(), mid)), Rect::from_min_max(pos2(r.left(), mid + 1.0), r.max))
+    };
     let mut ask = None;
-    let mut top = part(ui, Rect::from_min_max(r.min, pos2(r.right(), mid)), "files");
+    let mut top = part(ui, files_at, "files");
     if let Some((_, files)) = l.d.files.as_ref().filter(|(h, _)| *h == c.hash) {
-        let (head, _) = top.allocate_exact_size(vec2(r.width(), 28.0), Sense::hover());
+        let (head, _) = top.allocate_exact_size(vec2(files_at.width(), 28.0), Sense::hover());
         let n = files.len();
-        cut(top.painter(), pos2(head.left() + 10.0, head.center().y + 2.0), Align2::LEFT_CENTER, &format!("{n} file{} changed", s(n)), FontId::proportional(13.0), pal.fg_muted, r.width() - 20.0);
+        cut(top.painter(), pos2(head.left() + 10.0, head.center().y + 2.0), Align2::LEFT_CENTER, &format!("{n} file{} changed", s(n)), FontId::proportional(13.0), pal.fg_muted, files_at.width() - 20.0);
         let open = l.open.and_then(|o| matches!(o, DiffOf::Commit { hash, .. } if *hash == c.hash).then(|| o.file().path.as_str()));
         let nodes = tree(files.iter(), 0, "", &v.closed);
         match file_rows(&mut top, "commit files", &nodes, &v.closed, open, None, pal) {
@@ -1039,8 +1085,7 @@ fn details(ui: &mut egui::Ui, l: &Look, v: &mut GitView) -> Option<Ask> {
             _ => {}
         }
     }
-    ui.painter().hline(r.x_range(), mid, Stroke::new(1.0, pal.border));
-    let mut low = part(ui, Rect::from_min_max(pos2(r.left(), mid + 1.0), r.max), "about");
+    let mut low = part(ui, about_at, "about");
     egui::ScrollArea::vertical().id_salt(("about", &c.hash)).auto_shrink([false, false]).show(&mut low, |ui| {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1144,9 +1189,18 @@ fn local(ui: &mut egui::Ui, area: Rect, l: &Look, log: &Log, v: &mut GitView, co
         }
         _ => {}
     }
-    let right = area.right() - width(cols.message, (area.width() * 0.38).max(320.0), area.width());
+    // the message is right of the files, or under them
+    let wide = area.width() >= WIDE;
+    let (list, edge, side) = if wide {
+        let x = area.right() - width(cols.message, (area.width() * 0.38).max(320.0), area.width());
+        (Rect::from_min_max(area.min, pos2(x, area.bottom())), Rect::from_min_max(pos2(x, area.top()), pos2(x + 1.0, area.bottom())), Rect::from_min_max(pos2(x + 1.0, area.top()), area.max))
+    } else {
+        // room for what git said, when a commit failed
+        let y = area.bottom() - height(cols.message_h, if v.failed.is_some() { 300.0 } else { 200.0 }, area.height());
+        (Rect::from_min_max(area.min, pos2(area.right(), y)), Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), y + 1.0)), Rect::from_min_max(pos2(area.left(), y + 1.0), area.max))
+    };
     let mut ask = None;
-    let mut files = part(ui, Rect::from_min_max(area.min, pos2(right, area.bottom())), "local files");
+    let mut files = part(ui, list, "local files");
     if now.files.is_empty() {
         empty(&mut files, "Nothing has changed since the last commit", pal);
     } else {
@@ -1177,13 +1231,15 @@ fn local(ui: &mut egui::Ui, area: Rect, l: &Look, log: &Log, v: &mut GitView, co
             None => {}
         }
     }
-    let side = Rect::from_min_max(pos2(right + 1.0, area.top()), area.max).shrink2(vec2(12.0, 10.0));
+    let side = side.shrink2(vec2(12.0, 10.0));
     let mut m = part(ui, side.expand(2.0), "message");
     let (commit, written) = message(&mut m, side, l, log, now, v);
     ask = commit.or(ask);
-    let (x, done) = toolwin::bar(ui, egui::Id::unique("git message"), Rect::from_min_max(pos2(right, area.top()), pos2(right + 1.0, area.bottom())), false, pal);
-    if let Some(x) = x {
-        cols.message = width((area.right() - x).max(1.0), 0.0, area.width());
+    let (at, done) = toolwin::bar(ui, egui::Id::unique(("git message", wide)), edge, !wide, pal);
+    match at {
+        Some(x) if wide => cols.message = width((area.right() - x).max(1.0), 0.0, area.width()),
+        Some(y) => cols.message_h = height((area.bottom() - y).max(1.0), 0.0, area.height()),
+        None => {}
     }
     (ask, done || written)
 }
@@ -1427,7 +1483,7 @@ pub fn diff_pane(ui: &mut egui::Ui, v: &mut DiffView, d: &Data, pal: &Palette, f
         let mut left = r.left() + 4.0;
         if md::is_page(&f.path) {
             let tip = if v.page { "Show its differences" } else { "Show it as it reads" };
-            if toolwin::switch(ui, Glyph::File, "Preview", tip, v.page, 26.0, pal).clicked() {
+            if toolwin::switch(ui, Glyph::File, "Preview", tip, v.page, pal).clicked() {
                 turn = true;
             }
             left = ui.min_rect().right() + 10.0;
@@ -1689,20 +1745,21 @@ mod tests {
         cols: Cols,
         texts: Vec<(String, Rect)>,
         time: f64,
+        size: egui::Vec2,
     }
 
     impl Screen {
         fn new(d: Data) -> Screen {
             let ctx = egui::Context::default();
             theme::install_fonts(&ctx, None);
-            let mut s = Screen { ctx, d, v: GitView::default(), cols: Cols::default(), texts: vec![], time: 0.0 };
+            let mut s = Screen { ctx, d, v: GitView::default(), cols: Cols::default(), texts: vec![], time: 0.0, size: vec2(1400.0, 600.0) };
             s.frame(vec![]);
             s.frame(vec![]);
             s
         }
 
         fn draw(&mut self, events: Vec<Event>, f: &mut dyn FnMut(&mut egui::Ui, &Data, &mut GitView, &mut Cols)) {
-            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 600.0));
+            let screen = Rect::from_min_size(Pos2::ZERO, self.size);
             self.time += 1.0 / 60.0;
             let input = egui::RawInput { screen_rect: Some(screen), time: Some(self.time), events, focused: true, ..Default::default() };
             let mut out = self.ctx.clone().run_ui(input, |ui| f(ui, &self.d, &mut self.v, &mut self.cols));
@@ -1915,6 +1972,41 @@ mod tests {
         s.d.local = changes(vec![file("b.rs", Change::Modified)], true, "Merge branch 'x'");
         s.frame(vec![]);
         assert_eq!(s.v.message, "");
+    }
+
+    /// The column at the right of Claude: one part above the other, everything still there to click.
+    #[test]
+    fn a_narrow_window_has_its_parts_one_above_the_other() {
+        let mut s = Screen::new(data());
+        let resize = |s: &mut Screen, w: f32| {
+            s.size = vec2(w, 800.0);
+            for _ in 0..3 {
+                s.frame(vec![]);
+            }
+        };
+        let (commit, file_) = (s.at("First"), s.at("new.rs"));
+        assert!(s.has("Remote") && file_.x > commit.x && file_.y < 300.0, "wide: side by side");
+        resize(&mut s, 440.0);
+        let (commit, file_) = (s.at("First"), s.at("new.rs"));
+        assert!(!s.has("Remote") && commit.x < 220.0 && file_.x < 220.0 && file_.y > 400.0, "{commit} {file_}");
+        assert_eq!(s.click(file_), Some(Ask::Open(DiffOf::Commit { hash: "aaaa1111".into(), file: file("src/new.rs", Change::Added) })));
+        resize(&mut s, 700.0);
+        assert!(s.has("Remote") && s.at("new.rs").y > 400.0, "room for the branches too");
+        // the line between them drags, and is kept
+        let y = 800.0 - 800.0 * 0.42;
+        let button = |y: f32, pressed| Event::PointerButton { pos: pos2(300.0, y), button: PointerButton::Primary, pressed, modifiers: M::NONE };
+        s.frame(vec![Event::PointerMoved(pos2(300.0, y))]);
+        s.frame(vec![button(y, true)]);
+        s.frame(vec![Event::PointerMoved(pos2(300.0, 600.0))]);
+        s.frame(vec![button(600.0, false)]);
+        assert_eq!((s.cols.files_h, s.cols.files), (200.0, 0.0));
+        // local changes: the message is under the files
+        s.v.local = true;
+        s.d.local = changes(vec![file("a.rs", Change::Modified)], false, "");
+        resize(&mut s, 440.0);
+        let (file_, button) = (s.at("a.rs"), s.at("Commit"));
+        assert!(file_.y < 200.0 && button.y > 760.0 && button.x < 100.0, "{file_} {button}");
+        assert!(s.has("Commit and Push…"));
     }
 
     #[test]

@@ -161,9 +161,10 @@ ones, the old kept as icons.toml.v1).
 
 ## Terminal and Git windows
 
-Each session has a tool window under its terminal, as Android Studio does: **Terminal** and **Git**, opened from the left
-of the status bar or with Ctrl+` and Ctrl+Shift+G (⌘G). What is open belongs to the tab and comes back after a restart; the
-height is every tab's. The line above it drags, ⤢ gives it all the room, – hides it.
+Each session has a tool window at the right of its terminal: **Terminal** and **Git**, one at a time, opened from the
+stripe at the window's right edge or with Ctrl+` and Ctrl+Shift+G (⌘G); a click on the open one hides it. What is open
+belongs to the tab and comes back after a restart; the width is every tab's. The line at its left drags, ⤢ gives it all the
+room, – hides it.
 
 **Terminal**: login shells of that session, started in the repo Claude is working in, else in the session's folder.
 
@@ -178,7 +179,8 @@ height is every tab's. The line above it drags, ⤢ gives it all the room, – h
 folders it changed to. It stays on that one while it is open; the list at the right has the session's other repos, then the
 other sessions'. Everything is read with `git` itself, again every 2 s, and never takes a lock Claude's git may want.
 
-- **Log**: branches at the left (a click: only its commits), the graph, a commit's files and details at the right. Filter by
+- **Log**: branches at the left (a click: only its commits), the graph, a commit's files and details under it. Where the
+  window is narrow the branches are in the Branch filter only; where it is wide (⤢) the files are at the right. Filter by
   text or hash, branch, user, date, and path (Enter). ↑/↓ move, Enter or a double click opens the first file. A right click
   on a file: "Show history". The newest 5000 commits are listed.
 - **Diff**: a click on a file opens it over Claude's terminal, in a tab beside it. F7 / ⇧F7 go to the next / previous
