@@ -1,5 +1,5 @@
 //! Rules in CLAUDE.md that the compiler doesn't check, read from the sources.
-use crate::app::{drop_idle_preedits, whole_notches};
+use crate::app::keys::{drop_idle_preedits, whole_notches};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

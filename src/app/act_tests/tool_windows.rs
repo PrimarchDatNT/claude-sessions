@@ -1,6 +1,9 @@
 //! The tool windows and their shells.
-use crate::app::{Act, MAC, Saved, Tool, Tools};
+use crate::app::Act;
 use crate::app::act_tests::{APP, T, drag, draw, eventually, lowest, open, shells, t};
+use crate::app::keys::MAC;
+use crate::app::saved::Saved;
+use crate::app::tab::{Tool, Tools};
 use crate::tokens::Account;
 use crate::toolwin;
 use eframe::egui::{Key, Modifiers, pos2};

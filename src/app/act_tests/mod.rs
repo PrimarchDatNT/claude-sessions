@@ -5,7 +5,13 @@ mod pages;
 mod sessions;
 mod tool_windows;
 
-use crate::app::{Act, App, MAC, Model, Outside, Tool, UiPrefs, View};
+use crate::app::{Act, App};
+use crate::app::keys::MAC;
+use crate::app::model::Model;
+use crate::app::outside::Outside;
+use crate::app::saved::UiPrefs;
+use crate::app::tab::Tool;
+use crate::app::view::View;
 use crate::git;
 use crate::theme;
 use cs::Info;

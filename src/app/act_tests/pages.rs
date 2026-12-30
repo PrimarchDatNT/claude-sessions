@@ -1,6 +1,8 @@
 //! What opens beside Claude: a diff, a .md file clicked in a terminal.
-use crate::app::{Act, MAC, Tool};
+use crate::app::Act;
 use crate::app::act_tests::{T, eventually, git_tab, press, shells, t};
+use crate::app::keys::MAC;
+use crate::app::tab::Tool;
 use crate::beside::{Beside, What};
 use crate::git::{Change, Data, DiffOf, Log};
 use crate::git::tests::file;
