@@ -2,7 +2,7 @@
 //! local changes with a commit message, and a file's diff in place of the session's terminal. It draws what the reader
 //! left (git::Data) and says what the person asked for (`Ask`); the app does it.
 use crate::diff::{self, Diff, Kind, Lang, Line, Tint};
-use crate::git::{Change, Commit, Data, DiffOf, File, Local, Log, Patch, RefKind, ToCommit};
+use crate::git::{Change, Commit, Data, DiffOf, File, Local, Log, Patch, PatchOf, RefKind, ToCommit};
 use crate::graph;
 use crate::md::{self, Md};
 use crate::theme::{self, Palette, alpha, hex};
@@ -34,6 +34,8 @@ pub enum Ask {
     /// and whether a push follows
     Commit(ToCommit, bool),
     Push,
+    /// a patch file of this, named after these words
+    Patch(PatchOf, String),
     /// another repo picked
     Repo(String),
 }
@@ -93,6 +95,9 @@ pub struct GitView {
     branch_query: String,
     closed: HashSet<String>,
     commit: Option<String>,
+    /// the other commits picked with it (⌘ or ⇧ click), and where a ⇧ click goes from
+    picked: HashSet<String>,
+    anchor: Option<String>,
     /// the log was the last thing clicked: ↑ and ↓ are its
     keys: bool,
     scroll_to: bool,
@@ -114,6 +119,11 @@ impl GitView {
         GitView { local, open_first, ..Default::default() }
     }
 
+    /// With these commits picked, the first one shown.
+    pub fn picking(hashes: &[String]) -> GitView {
+        GitView { commit: hashes.first().cloned(), picked: hashes.iter().cloned().collect(), ..Default::default() }
+    }
+
     /// With a commit message begun earlier, before the app was restarted.
     pub fn with(message: String) -> GitView {
         GitView { message, ..Default::default() }
@@ -127,6 +137,48 @@ impl GitView {
     /// The commit whose files are shown.
     pub fn wants_commit(&self) -> Option<String> {
         if self.local { None } else { self.commit.clone() }
+    }
+
+    /// What a patch would be made of now, and what it is called after: the commits picked, or the files ticked.
+    pub fn patch_of(&self, d: &Data) -> Option<(PatchOf, String)> {
+        if self.local {
+            let files: Vec<File> = d.local.as_ref()?.files.iter().filter(|f| self.ticked(f)).cloned().collect();
+            let repo = d.root.as_deref()?.rsplit('/').next()?;
+            return (!files.is_empty()).then(|| (PatchOf::Local(files), format!("{repo} changes")));
+        }
+        // a merge has no patch of its own: its commits have
+        let commits: Vec<&Commit> = d.log.as_ref()?.commits.iter().filter(|c| c.parents.len() < 2 && (self.commit.as_ref() == Some(&c.hash) || self.picked.contains(&c.hash))).collect();
+        let name = match commits[..] {
+            [] => return None,
+            [c] => c.subject.clone(),
+            [c, ..] => format!("{} commits {}", commits.len(), c.subject),
+        };
+        Some((PatchOf::Commits(commits.iter().map(|c| c.hash.clone()).collect()), name))
+    }
+
+    /// Commit `n` of `list` clicked in the log: it alone, with those picked (`more`), or all from the last one clicked
+    /// (`to`).
+    fn pick(&mut self, list: &[&str], n: usize, more: bool, to: bool) {
+        let hash = list[n].to_string();
+        let place = |h: &Option<String>| h.as_ref().and_then(|h| list.iter().position(|x| x == h));
+        if to && let Some(from) = place(&self.anchor).or(place(&self.commit)) {
+            self.anchor = Some(list[from].to_string());
+            self.picked = list[from.min(n)..=from.max(n)].iter().map(|h| h.to_string()).collect();
+        } else if more {
+            self.picked.extend(self.commit.take());
+            if self.picked.len() > 1 && self.picked.remove(&hash) {
+                // let go: another one is shown
+                self.anchor = None;
+                self.commit = list.iter().find(|h| self.picked.contains(**h)).map(|h| h.to_string());
+                return;
+            }
+            self.picked.insert(hash.clone());
+            self.anchor = Some(hash.clone());
+        } else {
+            self.picked.clear();
+            self.anchor = Some(hash.clone());
+        }
+        self.commit = Some(hash);
     }
 
     /// The path the log is filtered by.
@@ -169,6 +221,10 @@ impl GitView {
         let same = |s: &Shown| Arc::ptr_eq(&s.log, log) && s.filter == self.filter && s.paths.as_ref().map(Arc::as_ptr) == paths.as_ref().map(Arc::as_ptr);
         if self.shown.as_ref().is_some_and(same) {
             return;
+        }
+        if self.shown.as_ref().is_some_and(|s| s.filter != self.filter) {
+            self.picked.clear(); // nothing out of sight goes into a patch
+            self.anchor = None;
         }
         let f = &self.filter;
         let by = graph::index(&log.commits);
@@ -428,6 +484,8 @@ enum Hit<'a> {
     Fold(String),
     Tick(Vec<&'a File>, bool),
     History(String),
+    /// a patch of the files ticked
+    Patch,
 }
 
 fn file_rows<'a>(ui: &mut egui::Ui, id: &str, nodes: &[Node<'a>], closed: &HashSet<String>, open: Option<&str>, tick: Option<&dyn Fn(&File) -> Tick>, pal: &Palette) -> Option<Hit<'a>> {
@@ -448,10 +506,14 @@ fn file_rows<'a>(ui: &mut egui::Ui, id: &str, nodes: &[Node<'a>], closed: &HashS
                     } else if r.clicked() {
                         hit = Some(Hit::Fold(id.clone()));
                     }
-                    if !root && tick.is_none() {
+                    if !root || tick.is_some() {
                         r.context_menu(|ui| {
-                            if ui.button("Show history").clicked() {
+                            if tick.is_none() && ui.button("Show history").clicked() {
                                 hit = Some(Hit::History(id.rsplit(':').next().unwrap_or(id).to_string()));
+                                ui.close();
+                            }
+                            if tick.is_some() && ui.button("Create Patch from Ticked Files…").clicked() {
+                                hit = Some(Hit::Patch);
                                 ui.close();
                             }
                         });
@@ -480,6 +542,10 @@ fn file_rows<'a>(ui: &mut egui::Ui, id: &str, nodes: &[Node<'a>], closed: &HashS
                         }
                         if ui.button("Copy path").clicked() {
                             ui.ctx().copy_text(file.path.clone());
+                            ui.close();
+                        }
+                        if tick.is_some() && ui.button("Create Patch from Ticked Files…").clicked() {
+                            hit = Some(Hit::Patch);
                             ui.close();
                         }
                     });
@@ -517,8 +583,16 @@ pub fn tabs(ui: &mut egui::Ui, d: &Data, v: &mut GitView, pal: &Palette) {
     }
 }
 
-/// The repo shown, to pick another; and Push. At the right end of the header, drawn from right to left.
-pub fn repo(ui: &mut egui::Ui, d: &Data, busy: Option<&str>, pal: &Palette) -> Option<Ask> {
+/// "3 commits", "1 changed file"
+pub fn what(of: &PatchOf) -> String {
+    match of {
+        PatchOf::Commits(c) => format!("{} commit{}", c.len(), s(c.len())),
+        PatchOf::Local(f) => format!("{} changed file{}", f.len(), s(f.len())),
+    }
+}
+
+/// The repo shown, to pick another; Push; and a patch file. At the right end of the header, drawn from right to left.
+pub fn repo(ui: &mut egui::Ui, d: &Data, v: Option<&GitView>, busy: Option<&str>, pal: &Palette) -> Option<Ask> {
     let name = |r: &str| r.rsplit('/').next().unwrap_or(r).to_string();
     let mut ask = None;
     let root = d.root.clone().unwrap_or_default();
@@ -548,6 +622,14 @@ pub fn repo(ui: &mut egui::Ui, d: &Data, busy: Option<&str>, pal: &Palette) -> O
     };
     if push.clicked() {
         ask = Some(Ask::Push);
+    }
+    let of = v.and_then(|v| v.patch_of(d));
+    let tip = match &of {
+        Some((of, _)) => format!("Create patch file of {}…", what(of)),
+        None => "Create patch file: pick commits (⌘ or ⇧ click for several), or tick files".replace('⌘', if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" }),
+    };
+    if toolwin::button(ui, Glyph::Patch, &tip, busy.is_none() && of.is_some(), false, pal).clicked() {
+        ask = of.map(|(of, name)| Ask::Patch(of, name));
     }
     if let Some(b) = busy {
         ui.add(egui::Spinner::new().size(13.0).color(pal.accent));
@@ -599,8 +681,8 @@ fn history(ui: &mut egui::Ui, area: Rect, l: &Look, log: &Arc<Log>, v: &mut GitV
     let (left, right) = (area.left() + width(cols.branches, 210.0, area.width()), area.right() - width(cols.files, 350.0, area.width()));
     let split = |a: f32, b: f32| Rect::from_min_max(pos2(a, area.top()), pos2(b, area.bottom()));
     branches(&mut part(ui, split(area.left(), left), "branches"), log, v, pal);
-    commits(&mut part(ui, split(left + 1.0, right), "commits"), l, v);
-    let ask = details(&mut part(ui, split(right + 1.0, area.right()), "details"), l, v);
+    let made = commits(&mut part(ui, split(left + 1.0, right), "commits"), l, v);
+    let ask = details(&mut part(ui, split(right + 1.0, area.right()), "details"), l, v).or(made);
     let (a, a_done) = toolwin::bar(ui, egui::Id::unique("git branches"), split(left, left + 1.0), false, pal);
     let (b, b_done) = toolwin::bar(ui, egui::Id::unique("git files"), split(right, right + 1.0), false, pal);
     if let Some(x) = a {
@@ -717,9 +799,9 @@ fn pick<T: Clone + PartialEq>(ui: &mut egui::Ui, name: &str, now: &mut Option<T>
     *now != before
 }
 
-fn commits(ui: &mut egui::Ui, l: &Look, v: &mut GitView) {
+fn commits(ui: &mut egui::Ui, l: &Look, v: &mut GitView) -> Option<Ask> {
     let pal = l.pal;
-    let Some(log) = l.d.log.as_ref() else { return };
+    let log = l.d.log.as_ref()?;
     let mut changed = false;
     let body = head(ui, pal, |ui| egui::ScrollArea::horizontal().id_salt("filters").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).auto_shrink([false, false]).show(ui, |ui| {
         let w = ui.max_rect().width();
@@ -739,14 +821,15 @@ fn commits(ui: &mut egui::Ui, l: &Look, v: &mut GitView) {
         v.scroll_to = true;
         v.show(log, l.d);
     }
-    let Some(shown) = &v.shown else { return };
+    let shown = v.shown.as_ref()?;
     // the selected one, else the first
     let mut sel = v.commit.as_ref().and_then(|h| shown.list.iter().position(|&i| log.commits[i].hash == *h)).unwrap_or(0);
     let mut ui = part(ui, body, "rows");
     if shown.list.is_empty() {
         v.commit = None;
         let reading = !v.filter.path.is_empty() && shown.paths.is_none();
-        return empty(&mut ui, if reading { "Reading…" } else if log.commits.is_empty() { "No commit yet" } else { "No commits match these filters" }, pal);
+        empty(&mut ui, if reading { "Reading…" } else if log.commits.is_empty() { "No commit yet" } else { "No commits match these filters" }, pal);
+        return None;
     }
     let mut moved = false;
     if l.keys && v.keys {
@@ -778,6 +861,8 @@ fn commits(ui: &mut egui::Ui, l: &Look, v: &mut GitView) {
     // the columns, those there is room for
     let (hash_w, date_w, author_w) = (if w > 560.0 { 74.0 } else { 0.0 }, if w > 380.0 { 128.0 } else { 0.0 }, if w > 470.0 { 128.0 } else { 0.0 });
     let mut clicked = None;
+    let mut ask = None;
+    let of = v.patch_of(l.d);
     let out = area.show_rows(&mut ui, ROW, shown.list.len() + usize::from(log.more), |ui, range| {
         for n in range {
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
@@ -787,7 +872,7 @@ fn commits(ui: &mut egui::Ui, l: &Look, v: &mut GitView) {
                 continue;
             };
             let c = &log.commits[i];
-            let on = n == sel;
+            let on = n == sel || v.picked.contains(&c.hash);
             if on || r.hovered() {
                 ui.painter().rect_filled(rect, 0.0, if on { SELECTED } else { alpha(pal.fg_strong, 0.04) });
             }
@@ -849,8 +934,9 @@ fn commits(ui: &mut egui::Ui, l: &Look, v: &mut GitView) {
                 cut(ui.painter(), pos2(rect.right() - hash_w + 6.0, y), Align2::LEFT_CENTER, short(&c.hash), theme::mono(12.0), pal.fg_dim, hash_w);
             }
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, on, &c.subject));
-            if r.clicked() || r.secondary_clicked() {
-                clicked = Some(n);
+            // a right click on one of those picked is about them all
+            if r.clicked() || (r.secondary_clicked() && !on) {
+                clicked = Some((n, r.clicked()));
                 v.open_first = r.double_clicked();
             }
             r.context_menu(|ui| {
@@ -862,23 +948,40 @@ fn commits(ui: &mut egui::Ui, l: &Look, v: &mut GitView) {
                     ui.ctx().copy_text(format!("{}\n\n{}", c.subject, c.body).trim_end().to_string());
                     ui.close();
                 }
+                let label = match &of {
+                    Some((of @ PatchOf::Commits(list), _)) if list.len() > 1 => format!("Create Patch from {}…", what(of)),
+                    _ => "Create Patch…".into(),
+                };
+                if ui.add_enabled(of.is_some() && l.busy.is_none(), egui::Button::new(label)).on_disabled_hover_text("A merge has no patch of its own: pick its commits").clicked() {
+                    ask = of.clone().map(|(of, name)| Ask::Patch(of, name));
+                    ui.close();
+                }
             });
         }
     });
     let id = ui.make_persistent_id(egui::Id::unique("commits at"));
     ui.data_mut(|d| d.insert_temp(id, out.state.clamped_offset().y));
-    if let Some(n) = clicked {
-        sel = n;
+    if moved {
+        v.picked.clear();
+        v.anchor = None;
+    }
+    let list: Vec<&str> = shown.list.iter().map(|&i| log.commits[i].hash.as_str()).collect();
+    let first = list[sel].to_string();
+    if let Some((n, left)) = clicked {
+        let m = ui.input(|i| i.modifiers);
+        v.commit = Some(first);
+        v.pick(&list, n, left && m.command, left && m.shift);
+        ui.ctx().request_repaint(); // the reader is told by the next frame's tick
         v.keys = true;
         ui.memory_mut(|m| m.stop_text_input()); // the terminal lets the arrows go
     } else if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !body.contains(p))) {
         v.keys = false;
     }
-    let hash = &log.commits[shown.list[sel]].hash;
-    if v.commit.as_ref() != Some(hash) {
-        v.commit = Some(hash.clone());
-        ui.ctx().request_repaint(); // the reader is told by the next frame's tick
+    if clicked.is_none() && v.commit.as_deref() != Some(list[sel]) {
+        v.commit = Some(list[sel].to_string());
+        ui.ctx().request_repaint();
     }
+    ask
 }
 
 fn short(hash: &str) -> &str {
@@ -1070,6 +1173,7 @@ fn local(ui: &mut egui::Ui, area: Rect, l: &Look, log: &Log, v: &mut GitView, co
             Some(Hit::Fold(id)) => fold(&mut v.closed, id),
             Some(Hit::Tick(files, on)) => v.ticks.extend(files.into_iter().filter(|f| f.change != Change::Conflict).map(|f| (f.path.clone(), on))),
             Some(Hit::History(p)) => filter_path(v, p),
+            Some(Hit::Patch) => ask = v.patch_of(l.d).map(|(of, name)| Ask::Patch(of, name)),
             None => {}
         }
     }
@@ -1811,6 +1915,44 @@ mod tests {
         s.d.local = changes(vec![file("b.rs", Change::Modified)], true, "Merge branch 'x'");
         s.frame(vec![]);
         assert_eq!(s.v.message, "");
+    }
+
+    #[test]
+    fn picks_commits_for_a_patch() {
+        let mut s = Screen::new(data());
+        let of = |s: &Screen| match s.v.patch_of(&s.d) {
+            Some((PatchOf::Commits(c), name)) => (c.iter().map(|h| h[..4].to_string()).collect::<Vec<_>>().join(" "), name),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(s.v.patch_of(&s.d), None, "a merge has no patch of its own");
+        let click = |s: &mut Screen, text: &str, modifiers: M| {
+            let pos = s.at(text);
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+            for e in [vec![Event::PointerMoved(pos)], vec![Event::ModifiersChanged(modifiers), button(true)], vec![button(false)], vec![Event::ModifiersChanged(M::NONE)]] {
+                s.frame(e);
+            }
+        };
+        click(&mut s, "Fix the parser", M::NONE);
+        assert_eq!(of(&s), ("cccc".into(), "Fix the parser".into()));
+        click(&mut s, "First", M::COMMAND);
+        assert_eq!(of(&s), ("cccc dddd".into(), "2 commits Fix the parser".into()), "newest first");
+        assert_eq!(s.v.wants_commit().as_deref(), Some("dddd1111"), "the last one clicked is shown");
+        click(&mut s, "First", M::COMMAND);
+        assert_eq!(of(&s).0, "cccc", "let go");
+        // ⇧: all of them from the last one clicked; the merge is left out
+        click(&mut s, "Merge side", M::NONE);
+        click(&mut s, "Add a test", M::SHIFT);
+        assert_eq!(of(&s).0, "cccc bbbb");
+        click(&mut s, "First", M::SHIFT);
+        assert_eq!(of(&s).0, "cccc bbbb dddd", "from the same one");
+        click(&mut s, "First", M::NONE);
+        assert_eq!(of(&s).0, "dddd", "it alone");
+        // local changes: what is ticked
+        s.v.local = true;
+        s.d.local = changes(vec![file("a.rs", Change::Modified), file("new.rs", Change::Untracked), file("clash", Change::Conflict)], false, "");
+        assert_eq!(s.v.patch_of(&s.d), Some((PatchOf::Local(vec![file("a.rs", Change::Modified)]), "app changes".into())));
+        s.v.ticks.insert("a.rs".into(), false);
+        assert_eq!(s.v.patch_of(&s.d), None);
     }
 
     #[test]

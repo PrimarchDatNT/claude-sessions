@@ -11,7 +11,8 @@
 //!   its last step in the View more popup]. CSA_TASKS=real: the demo tabs' real sub tasks, read from their transcripts.
 //!   CSA_SUB_MORE=N: the selected tab's sub tasks unfolded, N of the earlier ones listed too.
 //!   CSA_TOOL=terminal|git [CSA_SPLIT=N] [CSA_TOOL_MAX=1] [CSA_TOOL_H=400]: the selected demo tab's tool window [N more shells beside the
-//!   first; maximized]. For Git: [CSA_REPO=path] [CSA_GIT=local] [CSA_DIFF=1: the first file's diff].
+//!   first; maximized]. For Git: [CSA_REPO=path] [CSA_GIT=local] [CSA_DIFF=1: the first file's diff; =page: a .md file's
+//!   Preview] [CSA_PATCH="hash hash": these commits picked; CSA_PATCH_ASK=1: with the Create Patch dialog].
 //!   CSA_PICK="query" [CSA_PICK_TAB=all [CSA_PICK_CAT=apps|folders|devices|files|status]]: the first tab's Change icon
 //!   dialog with that typed [on its All icons tab, one category].
 

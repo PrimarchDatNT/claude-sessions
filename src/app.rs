@@ -262,6 +262,8 @@ struct UiPrefs {
     tool_h: f32,
     /// the Git window's columns
     git: gitui::Cols,
+    /// the folder the last patch file was put in
+    patch_dir: Option<String>,
     /// repo → the commit message being written in it
     drafts: HashMap<String, String>,
 }
@@ -293,6 +295,17 @@ struct Cleanup {
 
 /// How long the Undo of a delete stays on screen, s
 const UNDO_SECS: f64 = 10.0;
+
+/// The Create Patch dialog
+struct PatchDlg {
+    root: String,
+    of: git::PatchOf,
+    /// the file, as typed (`~` form)
+    path: String,
+    /// why the last try made none
+    why: String,
+    browse: Option<std::sync::mpsc::Receiver<Picked>>,
+}
 
 /// "Kill this process?" asked; force: it didn't quit when asked, SIGKILL
 struct KillAsk {
@@ -423,11 +436,12 @@ enum Picked {
 /// sends back what was picked: macOS `choose folder` (osascript); elsewhere tre-filemanager's when it's
 /// installed, else the desktop portal's (the dialog of Plasma, GNOME, or of the session's portal.conf), else
 /// kdialog or zenity.
-fn pick_folder(start: String, ctx: egui::Context) -> std::sync::mpsc::Receiver<Picked> {
+/// `prompt`: what it is for.
+fn pick_folder(prompt: &'static str, start: String, ctx: egui::Context) -> std::sync::mpsc::Receiver<Picked> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         #[cfg(not(target_os = "macos"))]
-        if let Some(picked) = tre_filemanager_pick(&start).or_else(|| portal::pick_folder(&start)) {
+        if let Some(picked) = tre_filemanager_pick(prompt, &start).or_else(|| portal::pick_folder(prompt, &start)) {
             let _ = tx.send(picked);
             ctx.request_repaint();
             return;
@@ -435,7 +449,7 @@ fn pick_folder(start: String, ctx: egui::Context) -> std::sync::mpsc::Receiver<P
         let run = |cmd: &str, args: &[String]| std::process::Command::new(cmd).args(args).output();
         let out = if cfg!(target_os = "macos") {
             let start = start.replace('\\', "\\\\").replace('"', "\\\"");
-            let script = format!("POSIX path of (choose folder with prompt \"Folder for the new Claude session\" default location (POSIX file \"{start}\"))");
+            let script = format!("POSIX path of (choose folder with prompt \"{prompt}\" default location (POSIX file \"{start}\"))");
             run("osascript", &["-e".into(), script])
         } else {
             run("kdialog", &["--getexistingdirectory".into(), start.clone()])
@@ -458,17 +472,17 @@ fn pick_folder(start: String, ctx: egui::Context) -> std::sync::mpsc::Receiver<P
 /// tre-filemanager's folder picker (`--pick-folder`), when it's on PATH and has one. None: no such picker, or it
 /// failed (no display…), so the next one is tried.
 #[cfg(not(target_os = "macos"))]
-fn tre_filemanager_pick(start: &str) -> Option<Picked> {
+fn tre_filemanager_pick(prompt: &str, start: &str) -> Option<Picked> {
     let path = std::env::var_os("PATH")?;
     let exe = std::env::split_paths(&path).map(|d| d.join("tre-filemanager")).find(|p| p.is_file())?;
-    pick_with_tre_filemanager(&exe, start)
+    pick_with_tre_filemanager(&exe, prompt, start)
 }
 
 /// `exe --pick-folder`: it prints the folder chosen and exits 0, or exits 1 when cancelled. A build from before
 /// the picker would take the flag for a folder to open and stay up as a File Manager window, so the binary is
 /// looked through for the flag first (its `--help` text holds it; tre-filemanager's tests/cli.rs checks).
 #[cfg(not(target_os = "macos"))]
-fn pick_with_tre_filemanager(exe: &Path, start: &str) -> Option<Picked> {
+fn pick_with_tre_filemanager(exe: &Path, prompt: &str, start: &str) -> Option<Picked> {
     const FLAG: &str = "--pick-folder";
     let file = std::fs::File::open(exe).ok()?;
     // SAFETY: read only; an update replaces the binary with a new file (install.sh renames over it)
@@ -477,7 +491,7 @@ fn pick_with_tre_filemanager(exe: &Path, start: &str) -> Option<Picked> {
         return None;
     }
     drop(map);
-    let out = std::process::Command::new(exe).args([FLAG, "--title", "Folder for the new Claude session", start]).output().ok()?;
+    let out = std::process::Command::new(exe).args([FLAG, "--title", prompt, start]).output().ok()?;
     let printed = String::from_utf8_lossy(&out.stdout);
     let folder = printed.strip_suffix('\n').unwrap_or(&printed);
     match out.status.code() {
@@ -497,7 +511,7 @@ mod portal {
     const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 
     /// None when there is no portal to ask (or it failed before showing anything): the caller tries kdialog and zenity
-    pub fn pick_folder(start: &str) -> Option<Picked> {
+    pub fn pick_folder(prompt: &str, start: &str) -> Option<Picked> {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let bus = zbus::blocking::Connection::session().ok()?;
         // the Request's path follows from our bus name and the token: listen on it before asking, or a fast
@@ -524,7 +538,7 @@ mod portal {
             ("current_folder", Value::from(folder)),
         ]);
         let chooser = proxy("/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser")?;
-        let _: OwnedObjectPath = chooser.call("OpenFile", &("", "Folder for the new Claude session", options)).ok()?;
+        let _: OwnedObjectPath = chooser.call("OpenFile", &("", prompt, options)).ok()?;
         let (code, results): (u32, HashMap<String, OwnedValue>) = responses.next()?.body().deserialize().ok()?;
         match code {
             0 => {
@@ -581,7 +595,7 @@ mod portal {
                 std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
                 p
             };
-            let picks = |p: &std::path::Path| super::super::pick_with_tre_filemanager(p, "/tmp");
+            let picks = |p: &std::path::Path| super::super::pick_with_tre_filemanager(p, "Pick", "/tmp");
             // the start folder is the last argument
             let chosen = fake("chosen", r#"[ "$1" = --pick-folder ] && [ "$4" = /tmp ] && echo "/home/me/Dự án " && exit 0; exit 2"#);
             assert!(matches!(picks(&chosen), Some(super::Picked::Folder(f)) if f == "/home/me/Dự án "));
@@ -687,6 +701,10 @@ enum Act {
     PushAsk(String),
     /// the same, confirmed
     PushNow(String, Push),
+    /// where a patch file of this goes is asked; it is named after these words
+    PatchAsk(String, git::PatchOf, String),
+    /// it is made: a new file at this path (as typed), or (None) onto the clipboard
+    PatchMake(String, git::PatchOf, Option<String>),
 }
 
 pub struct App {
@@ -719,6 +737,8 @@ struct Outside {
     settings_file: PathBuf,
     /// what a token check and the writes after it do
     switch: SwitchBy,
+    /// where a patch file is put, until another folder is chosen
+    patches: PathBuf,
     /// what Claude's hooks append to
     events: PathBuf,
     /// whether the session list is read again as the app runs (tests keep the one they made)
@@ -754,6 +774,7 @@ impl Outside {
             settings_file: std::env::var_os("CSA_SETTINGS").map(PathBuf::from).unwrap_or_else(|| {
                 std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(home()).join(".claude")).join("settings.json")
             }),
+            patches: Some(cs::home().join("Downloads")).filter(|d| d.is_dir()).unwrap_or_else(|| cs::home().to_path_buf()),
             events: crate::hooks::events_path(),
             scans: true,
             switch: if demo { SwitchBy::Never } else { SwitchBy::Run },
@@ -766,8 +787,8 @@ impl Outside {
     #[cfg(test)]
     fn test(places: cs::trash::Places) -> Outside {
         let (tokens_dir, settings_file) = (places.claude.with_file_name("tokens"), places.claude.join("settings.json"));
-        let events = places.claude.with_file_name("events.jsonl");
-        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]), own_look_file: None, tokens_dir, settings_file, switch: SwitchBy::List, events, scans: false, broken_shell: false }
+        let (events, patches) = (places.claude.with_file_name("events.jsonl"), places.claude.with_file_name("work"));
+        Outside { places, tabs_file: None, write_icons: false, started: Some(vec![]), own_look_file: None, tokens_dir, settings_file, switch: SwitchBy::List, patches, events, scans: false, broken_shell: false }
     }
 
     /// The saved tokens and the machine's, read now; None when nothing changed since `stamp`.
@@ -1001,6 +1022,7 @@ struct GitJob {
 
 /// Git busy with nothing that changes a repo
 const READING: &str = "Reading…";
+const PATCHING: &str = "Making the patch…";
 
 enum GitDone {
     /// not pushed: this branch has moved since the push was shown, and what one sends now
@@ -1008,6 +1030,8 @@ enum GitDone {
     /// its message; the new commit; and, when it was to be pushed, what that sends
     Commit(git::ToCommit, Result<String, String>, Option<Result<Push, String>>),
     Plan(Result<Push, String>),
+    /// saved there, or (None) for the clipboard
+    Patch(git::PatchOf, Option<PathBuf>, Result<Vec<u8>, String>),
     Push(Push, Result<(), String>),
 }
 
@@ -1058,6 +1082,7 @@ struct View {
     diffs: HashMap<u64, DiffView>,
     /// "Push 3 commits to origin/main?" asked for this repo
     push_ask: Option<(String, Push)>,
+    patch_dlg: Option<PatchDlg>,
     /// Esc pressed in the Git window: on its release the keyboard goes back to Claude
     git_esc: bool,
     /// the shell that had the keyboard when the last frame ended: ⌘W closes it rather than the session
@@ -1266,7 +1291,7 @@ impl Model {
 
     /// Git is changing a repo: what it is at ("Committing…").
     fn git_writes(&self) -> Option<&str> {
-        self.git_busy.as_deref().filter(|b| *b != READING)
+        self.git_busy.as_deref().filter(|b| ![READING, PATCHING].contains(b))
     }
 
     /// Tab `i`'s sub tasks, and its session's transcript they were read from
@@ -1369,6 +1394,7 @@ impl View {
         git,
         diffs: HashMap::new(),
         push_ask: None,
+        patch_dlg: None,
         git_esc: false,
         demo,
         procs: None,
@@ -1431,6 +1457,7 @@ impl View {
             || self.close_ask.is_some()
             || self.shell_ask.is_some()
             || self.push_ask.is_some()
+            || self.patch_dlg.is_some()
             || self.delete_ask.is_some()
             || self.cleanup.is_some()
             || self.kill_ask.is_some()
@@ -1825,6 +1852,83 @@ impl Draw<'_> {
                 None => self.v.reopen_ask = Some((id, account)),
             }
         }
+    }
+
+    /// The Create Patch dialog: where the file goes, or the clipboard. It stays until the patch is made.
+    fn patch_dialog(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
+        let Some(mut d) = self.v.patch_dlg.take() else { return };
+        let (pal, busy) = (self.m.pal, self.m.git_busy.is_some());
+        let (mut make, mut cancel) = (None, false);
+        let ready = !busy && !d.path.trim().is_empty();
+        let resp = egui::Modal::new(egui::Id::unique("patch")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.label(egui::RichText::new(format!("Create patch file of {}", gitui::what(&d.of))).size(15.0).color(pal.fg_strong));
+            ui.add_space(4.0);
+            let about = match &d.of {
+                git::PatchOf::Commits(_) => "With authors and messages: `git am` makes the same commits elsewhere, `git apply` or an IDE takes the changes alone.",
+                git::PatchOf::Local(_) => "The ticked files as they are on disk, against the last commit; for `git apply` or an IDE.",
+            };
+            ui.label(egui::RichText::new(about).size(12.0).color(pal.fg_muted));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let wide = ui.available_width() - 96.0;
+                let t = ui.add(egui::TextEdit::singleline(&mut d.path).id(egui::Id::unique("patch path")).hint_text("File").desired_width(wide));
+                if t.changed() {
+                    d.why.clear();
+                }
+                // Enter in the field makes it
+                if t.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && ready {
+                    make = Some(Some(d.path.clone()));
+                } else if !t.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                    t.request_focus();
+                }
+                if ui.add_enabled(d.browse.is_none(), plain(&pal, "Browse…").min_size(vec2(80.0, 26.0))).on_hover_text("Another folder").clicked() {
+                    let at = PathBuf::from(cs::folders::expand(&d.path, &cs::home()));
+                    let start = at.parent().filter(|p| p.is_dir()).map(Path::to_path_buf).unwrap_or_else(|| cs::home().to_path_buf());
+                    d.browse = Some(pick_folder("Folder for the patch file", start.to_string_lossy().into_owned(), ctx.clone()));
+                }
+            });
+            if !d.why.is_empty() {
+                ui.label(egui::RichText::new(&d.why).size(12.0).color(pal.danger));
+            }
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let go = cta(ui, &pal, "Create").min_size(vec2(72.0, 26.0));
+                if ui.add_enabled(ready, go).clicked() {
+                    make = Some(Some(d.path.clone()));
+                }
+                if ui.add_enabled(!busy, plain(&pal, "Copy to clipboard").min_size(vec2(72.0, 26.0))).clicked() {
+                    make = Some(None);
+                }
+                cancel = ui.add(plain(&pal, "Cancel").min_size(vec2(72.0, 26.0))).clicked();
+                if busy {
+                    ui.add(egui::Spinner::new().size(13.0).color(pal.accent));
+                }
+            });
+        });
+        if let Some(rx) = &d.browse {
+            match rx.try_recv() {
+                Ok(Picked::Folder(p)) => {
+                    let name = Path::new(&d.path).file_name().map_or("changes.patch".into(), |n| n.to_string_lossy().into_owned());
+                    d.path = cs::tilde(&Path::new(&p).join(name).to_string_lossy());
+                    d.why.clear();
+                    d.browse = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Ok(Picked::Unavailable) => {
+                    d.browse = None;
+                    d.why = "No folder picker here: write the path".into();
+                }
+                _ => d.browse = None,
+            }
+        }
+        if let Some(to) = make {
+            acts.push(Act::PatchMake(d.root.clone(), d.of.clone(), to));
+        } else if cancel || resp.should_close() {
+            self.v.refocus_terminal();
+            return;
+        }
+        self.v.patch_dlg = Some(d);
     }
 
     /// The Add token dialog: a name and the token (masked). Add hands both to `add_token` (an Act); the dialog
@@ -2415,7 +2519,7 @@ impl Draw<'_> {
                         .into_iter()
                         .find(|p| p.is_absolute() && p.is_dir())
                         .unwrap_or(home);
-                    dlg.browse = Some(pick_folder(start.to_string_lossy().into_owned(), ctx.clone()));
+                    dlg.browse = Some(pick_folder("Folder for the new Claude session", start.to_string_lossy().into_owned(), ctx.clone()));
                 }
                 let hint = if dlg.browse.is_some() { "Picking a folder…" } else { "Tab: go inside · ↑↓: pick · Enter: open" };
                 ui.label(egui::RichText::new(hint).size(11.0).color(self.m.pal.header));
@@ -2907,9 +3011,11 @@ impl Draw<'_> {
         }
         let shown = m.git.data.tab == t.id; // else another tab's, for the moment it takes to read this one's
         if t.tool == Some(Tool::Git) && shown {
-            match gitui::repo(&mut r, &m.git.data, m.git_busy.as_deref(), &pal) {
+            let view = m.git.data.root.as_ref().and_then(|r| self.v.git.get(r));
+            match gitui::repo(&mut r, &m.git.data, view, m.git_busy.as_deref(), &pal) {
                 Some(gitui::Ask::Repo(repo)) => acts.push(Act::GitRepo(t.id, Some(repo))),
                 Some(gitui::Ask::Push) => acts.extend(m.git.data.root.clone().map(Act::PushAsk)),
+                Some(gitui::Ask::Patch(of, name)) => acts.extend(m.git.data.root.clone().map(|r| Act::PatchAsk(r, of, name))),
                 _ => {}
             }
         }
@@ -2986,6 +3092,7 @@ impl Draw<'_> {
             }
             Some(gitui::Ask::Commit(what, push)) => acts.push(Act::Commit(root, what, push)),
             Some(gitui::Ask::Push) => acts.push(Act::PushAsk(root)),
+            Some(gitui::Ask::Patch(of, name)) => acts.push(Act::PatchAsk(root, of, name)),
             Some(gitui::Ask::Repo(r)) => acts.push(Act::GitRepo(t.id, Some(r))),
             None => {}
         }
@@ -3663,6 +3770,7 @@ impl App {
             app.v.ui = UiPrefs {
                 git: gitui::Cols::default(),
                 drafts: HashMap::new(),
+                patch_dir: None,
                 tool_h: std::env::var("CSA_TOOL_H").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
                 tree_hidden: std::env::var("CSA_TREE").as_deref() == Ok("hidden"),
                 machine_folded: std::env::var("CSA_MACHINE").as_deref() == Ok("folded"),
@@ -3728,7 +3836,15 @@ impl App {
                         d.page = true;
                         app.v.diffs.insert(id, d);
                     }
-                    t.git_pick = Some(r);
+                    t.git_pick = Some(r.clone());
+                    // CSA_PATCH="hash hash": these commits picked, CSA_PATCH_ASK=1: with the Create Patch dialog
+                    if let Ok(list) = std::env::var("CSA_PATCH") {
+                        let list: Vec<String> = list.split_whitespace().map(str::to_string).collect();
+                        app.v.git.insert(r.clone(), GitView::picking(&list));
+                        if std::env::var_os("CSA_PATCH_ASK").is_some() {
+                            app.apply(&cc.egui_ctx, vec![Act::PatchAsk(r, git::PatchOf::Commits(list), "demo".into())]);
+                        }
+                    }
                 }
                 if std::env::var_os("CSA_TOOL_MAX").is_some() {
                     app.apply(&cc.egui_ctx, vec![Act::ToolMax(id)]);
@@ -4054,6 +4170,28 @@ impl App {
             Some(GitDone::Push(_, Err(e))) => {
                 said = Some("The push didn't go through: the Git window says why".into());
                 v.failed(e);
+            }
+            Some(GitDone::Patch(of, to, made)) => {
+                let made = match (made, &to) {
+                    (Ok(p), None) => String::from_utf8(p).map(|p| ctx.copy_text(p)).map_err(|_| "Not all of it is UTF-8 text: save it to a file".to_string()),
+                    (made, _) => made.map(|_| ()),
+                };
+                match (made, self.v.patch_dlg.as_mut()) {
+                    (Ok(()), _) => {
+                        said = Some(match &to {
+                            Some(p) => format!("Saved {}", cs::tilde(&p.to_string_lossy())),
+                            None => format!("Copied the patch of {}", gitui::what(&of)),
+                        });
+                        if let Some(dir) = to.as_ref().and_then(|p| p.parent()) {
+                            self.v.ui.patch_dir = Some(dir.to_string_lossy().into());
+                            self.v.save_ui();
+                        }
+                        self.v.patch_dlg = None;
+                        self.v.refocus_terminal();
+                    }
+                    (Err(e), Some(d)) => d.why = e,
+                    (Err(e), None) => said = Some(format!("No patch was made: {e}")),
+                }
             }
             None => said = Some("Git ended without an answer".into()),
         }
@@ -4885,6 +5023,33 @@ impl App {
                         }
                         let done = git::push(b, &r, &plan);
                         GitDone::Push(plan, done)
+                    });
+                }
+                Act::PatchAsk(root, of, name) => {
+                    let kept = self.v.ui.patch_dir.as_ref().map(PathBuf::from).filter(|d| d.is_dir());
+                    let dir = kept.unwrap_or_else(|| self.m.out.patches.clone());
+                    let name = git::patch_name(&name);
+                    // a name that is free
+                    let free = (1..).map(|n| dir.join(if n == 1 { name.clone() } else { name.replace(".patch", &format!("-{n}.patch")) })).find(|p| !p.exists());
+                    let path = cs::tilde(&free.unwrap_or(dir).to_string_lossy());
+                    self.v.patch_dlg = Some(PatchDlg { root, of, path, why: String::new(), browse: None });
+                }
+                Act::PatchMake(root, of, to) => {
+                    let to = to.map(|t| PathBuf::from(cs::folders::expand(t.trim(), &cs::home())));
+                    if let Some(d) = &mut self.v.patch_dlg {
+                        d.why.clear();
+                        if to.as_ref().is_some_and(|p| !p.is_absolute() || p.file_name().is_none()) {
+                            d.why = "Write the file's whole path: ~/Downloads/fix.patch".into();
+                            continue;
+                        }
+                    }
+                    let r = root.clone();
+                    self.git_run(ctx, PATCHING, root, move |b| {
+                        let made = git::patch_set(b, &r, &of).and_then(|p| match &to {
+                            Some(path) => git::save_new(b, path, &p).map(|_| p),
+                            None => Ok(p),
+                        });
+                        GitDone::Patch(of, to, made)
                     });
                 }
                 Act::ShellBar(id, path, at) => {
@@ -6248,6 +6413,7 @@ impl App {
         self.d().cleanup_dialog(&ctx, &mut acts);
         self.d().confirm_dialogs(&ctx, &mut acts);
         self.d().add_dialog(&ctx, &mut acts);
+        self.d().patch_dialog(&ctx, &mut acts);
         // the Undo of the last delete, with the toast above it when both show
         let undo_shown = self.v.undo.as_ref().is_some_and(|(_, t)| now - t < UNDO_SECS);
         if let Some((entries, _)) = self.v.undo.as_ref().filter(|_| undo_shown) {
@@ -6514,6 +6680,8 @@ mod rule_tests {
             ("last_scan =", "push Act::Rescan"),
             ("git::commit(", "push Act::Commit"),
             ("git::push(", "push Act::PushAsk (asks first)"),
+            ("git::patch_set(", "push Act::PatchAsk"),
+            ("git::save_new(", "push Act::PatchAsk"),
             ("ptyd::", "the keeper is the model's (Model::keeper): push an Act"),
         ];
         let mut found = vec![];
@@ -7804,6 +7972,73 @@ mod act_tests {
         assert_eq!((root, p.to.as_str(), p.new, p.commits.len(), t.app.v.dialog_open()), (r.root(), "main", true, 2, true));
         assert_eq!(r.git(&["ls-remote", "origin"]), "", "nothing is sent before it is confirmed");
         t.frame(&[]); // the dialog draws
+    }
+
+    #[test]
+    fn act_patch_ask() {
+        let mut t = t("patch-ask");
+        let (_, r) = git_tab(&mut t, "act-patch-ask");
+        let of = crate::git::PatchOf::Commits(vec![r.git(&["rev-parse", "HEAD"])]);
+        let ask = || Act::PatchAsk(r.root(), of.clone(), "Fix: the parser".into());
+        t.apply(vec![ask()]);
+        let work = PathBuf::from(t.work());
+        let path = |t: &T| PathBuf::from(cs::folders::expand(&t.app.v.patch_dlg.as_ref().unwrap().path, &cs::home()));
+        assert_eq!(path(&t), work.join("Fix_the_parser.patch"));
+        assert!(t.app.v.dialog_open() && !path(&t).exists(), "nothing is written before it is said where");
+        // a name that is taken; and the folder used last
+        std::fs::write(path(&t), "mine").unwrap();
+        t.apply(vec![ask()]);
+        assert_eq!(path(&t), work.join("Fix_the_parser-2.patch"));
+        t.app.v.ui.patch_dir = Some(t.root.to_string_lossy().into());
+        t.apply(vec![ask()]);
+        assert_eq!(path(&t), t.root.join("Fix_the_parser.patch"));
+        // Esc: nothing
+        for _ in 0..3 {
+            t.frame(&[]);
+        }
+        press(&mut t, Key::Escape);
+        assert!(t.app.v.patch_dlg.is_none() && t.app.m.git_busy.is_none());
+    }
+
+    #[test]
+    fn act_patch_make() {
+        let mut t = t("patch-make");
+        let (_, r) = git_tab(&mut t, "act-patch-make");
+        let of = crate::git::PatchOf::Commits(vec![r.git(&["rev-parse", "HEAD"])]);
+        t.apply(vec![Act::PatchAsk(r.root(), of.clone(), "second".into())]);
+        let file = PathBuf::from(t.work()).join("second.patch");
+        // Enter in the dialog
+        for _ in 0..3 {
+            t.frame(&[]);
+        }
+        press(&mut t, Key::Enter);
+        assert_eq!(t.app.running(), 0, "it changes nothing: quitting needn't wait for it");
+        git_ends(&mut t);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Subject: [PATCH] second"));
+        assert!(t.toast().starts_with("Saved ") && t.toast().ends_with("second.patch") && t.app.v.patch_dlg.is_none(), "{}", t.toast());
+        assert_eq!(t.app.v.ui.patch_dir, Some(t.work()));
+        // a file that is there is never replaced, and the dialog says so
+        t.apply(vec![Act::PatchAsk(r.root(), of.clone(), "second".into())]);
+        std::fs::write(&file, "mine").unwrap();
+        t.apply(vec![Act::PatchMake(r.root(), of.clone(), Some(file.to_string_lossy().into()))]);
+        git_ends(&mut t);
+        assert!(t.app.v.patch_dlg.as_ref().unwrap().why.contains("already"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+        t.apply(vec![Act::PatchMake(r.root(), of.clone(), Some("fix.patch".into()))]);
+        assert!(t.app.m.git_busy.is_none() && t.app.v.patch_dlg.as_ref().unwrap().why.contains("whole path"));
+        // the clipboard
+        t.apply(vec![Act::PatchMake(r.root(), of, None)]);
+        let mut copied: Vec<String> = vec![];
+        assert!(eventually(|| {
+            t.ctx.begin_pass(egui::RawInput::default());
+            t.app.git_done(&t.ctx);
+            let mut out = t.ctx.end_pass();
+            out.textures_delta.clear();
+            copied.extend(out.platform_output.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None }));
+            t.app.m.git_busy.is_none()
+        }));
+        assert!(copied.len() == 1 && copied[0].contains("Subject: [PATCH] second"));
+        assert_eq!((t.toast().as_str(), t.app.v.patch_dlg.is_none()), ("Copied the patch of 1 commit", true));
     }
 
     #[test]

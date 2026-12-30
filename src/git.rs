@@ -598,6 +598,111 @@ fn write(_: &Blocking, root: &str, args: &[&str], input: Option<&[u8]>) -> Resul
     Err(if why.is_empty() { format!("git failed ({st})") } else { why })
 }
 
+// ---------------------------------------------------------------- patch files
+
+/// What a patch file is made of.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PatchOf {
+    /// these commits, newest first
+    Commits(Vec<String>),
+    /// these files as they are on disk, against HEAD
+    Local(Vec<File>),
+}
+
+/// The patches in one text. Commits: a mail each, oldest first, which `git am` commits again under their authors and
+/// messages (`git apply`, `patch` and an IDE take the changes alone); a merge has none. Whatever the person's git config
+/// says of prefixes, covers and attachments, it comes out the same.
+pub fn patch_set(b: &Blocking, root: &str, of: &PatchOf) -> Result<Vec<u8>, String> {
+    const MOST: usize = 128 << 20;
+    let shape = ["--binary", "--full-index", "-M", "--src-prefix=a/", "--dst-prefix=b/", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short"];
+    let made = match of {
+        PatchOf::Commits(list) => {
+            let mail = ["format-patch", "--stdout", "--no-attach", "--no-cover-letter", "--no-signature", "--no-to", "--no-cc", "--no-thread", "--no-base", "--no-notes"];
+            // each on its own: `-1 <merge>` would go on to the commit before it, and one commit without --root is
+            // read as "all since it"
+            let mut args = [&mail[..], &shape[..], &["--root", "--no-walk=unsorted"]].concat();
+            args.extend(list.iter().map(String::as_str));
+            args.push("--");
+            output(b, git(root, &args), None, MOST)?
+        }
+        PatchOf::Local(files) => {
+            // new files are in no index: they go into a copy of it, never into the repo's own
+            let index = Index::now(b, root)?;
+            let copy = Scratch::new();
+            if let Some((bytes, at)) = &index.was {
+                let put = std::fs::File::create(&copy.0).and_then(|mut f| f.write_all(bytes).and_then(|_| f.set_modified(*at)));
+                put.map_err(|e| format!("{}: {e}", copy.0.display()))?;
+            }
+            let on_copy = |args: &[&str]| {
+                let mut c = git(root, args);
+                c.env("GIT_INDEX_FILE", &copy.0);
+                c
+            };
+            let new: Vec<u8> = files.iter().filter(|f| f.change == Change::Untracked).flat_map(|f| f.path.bytes().chain([0])).collect();
+            if !new.is_empty() {
+                output(b, on_copy(&["add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"]), Some(&new), MOST)?;
+            }
+            let from = head(b, root).unwrap_or(empty_tree(b, root)?);
+            let mut args = [&["diff"][..], &shape[..], &[from.as_str(), "--"]].concat();
+            args.extend(files.iter().flat_map(|f| f.old.as_deref().into_iter().chain([f.path.as_str()])));
+            if files.is_empty() { Some(vec![]) } else { output(b, on_copy(&args), None, MOST)? }
+        }
+    };
+    match made {
+        None => Err("Too large for one patch file (over 128 MB)".into()),
+        Some(p) if p.is_empty() => Err("There is no change in it to make a patch of".into()),
+        Some(p) => Ok(p),
+    }
+}
+
+/// A file of our own in the temp folder, gone when done with (and git's lock of it).
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Scratch {
+        static N: AtomicU64 = AtomicU64::new(0);
+        Scratch(std::env::temp_dir().join(format!("claude-sessions-index-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("lock"));
+    }
+}
+
+/// Writes a new file; one that is there already is never replaced.
+pub fn save_new(_: &Blocking, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let say = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => "There is a file of that name already: give it another".to_string(),
+        std::io::ErrorKind::NotFound => "There is no such folder".into(),
+        _ => e.to_string(),
+    };
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(say)?;
+    f.write_all(bytes).map_err(|e| {
+        let _ = std::fs::remove_file(path); // half of it
+        say(e)
+    })
+}
+
+/// "Fix_the_parser.patch", as a file is named after a commit's subject.
+pub fn patch_name(words: &str) -> String {
+    let mut name = String::new();
+    for c in words.chars() {
+        if c.is_alphanumeric() || c == '-' || (c == '.' && !name.is_empty()) {
+            name.push(c);
+        } else if !name.is_empty() && !name.ends_with('_') {
+            name.push('_');
+        }
+        if name.chars().count() >= 60 {
+            break;
+        }
+    }
+    let name = name.trim_end_matches(['_', '.', '-']);
+    format!("{}.patch", if name.is_empty() { "changes" } else { name })
+}
+
 /// The index as it is before a commit stages anything, to put back when the commit isn't made.
 struct Index {
     path: PathBuf,
@@ -1179,6 +1284,105 @@ pub(crate) mod tests {
         assert_eq!(page(DiffOf::Local { file: file("docs/a b.md", Change::Modified) }), Ok(Patch::Text("# now\n".into())));
         assert!(page(DiffOf::Local { file: file("no.md", Change::Untracked) }).is_err());
         assert!(page(DiffOf::Local { file: file("docs/", Change::Untracked) }).is_err());
+    }
+
+    fn made(r: &Repo, of: PatchOf) -> Result<Vec<u8>, String> {
+        let root = r.root();
+        on(move |b| patch_set(b, &root, &of))
+    }
+
+    /// Another repo at this one's first commit; the patch put on it with `git <how>`.
+    fn put_on(r: &Repo, name: &str, patch: &[u8], how: &[&str]) -> Repo {
+        let there = repo(name);
+        there.git(&["fetch", "-q", &r.root(), "main"]);
+        there.git(&["reset", "-q", "--hard", &r.git(&["rev-list", "--max-parents=0", "main"])]);
+        std::fs::write(there.0.join("p.patch"), patch).unwrap();
+        there.git(&[how, &["../p.patch"]].concat());
+        there
+    }
+
+    #[test]
+    fn a_patch_set_makes_the_same_commits_elsewhere() {
+        let r = repo("patch-set");
+        r.write("a b.txt", "1\n2\n3\n");
+        r.write("Tiến độ.md", "một\n");
+        let first = r.commit("first");
+        r.git(&["mv", "a b.txt", "c.txt"]);
+        r.write("Tiến độ.md", "hai\n");
+        let second = r.commit("Sửa tiến độ\n\nWith a body");
+        std::fs::write(r.0.join("r/bin"), [0u8, 1, 2, 255, 0, 9]).unwrap();
+        std::fs::remove_file(r.0.join("r/c.txt")).unwrap();
+        r.git(&["config", "user.name", "Bình"]);
+        let third = r.commit("binary, and a deletion");
+        // the person's own settings change nothing in it
+        for (k, v) in [("diff.noprefix", "true"), ("format.noprefix", "true"), ("format.attach", "x"), ("format.coverLetter", "true"), ("format.signature", "me"), ("diff.mnemonicPrefix", "true"), ("diff.external", "false")] {
+            r.git(&["config", k, v]);
+        }
+        let p = made(&r, PatchOf::Commits(vec![third.clone(), second.clone()])).unwrap();
+        let said = String::from_utf8_lossy(&p);
+        assert!(said.find("PATCH 1/2").unwrap() < said.find("PATCH 2/2").unwrap(), "oldest first");
+        let there = put_on(&r, "patch-set-there", &p, &["am", "-q"]);
+        let log = |r: &Repo| r.git(&["log", "--format=%T %an %ad %B"]);
+        assert_eq!(log(&there), log(&r));
+        // one alone: it, not those since; the first too; and a merge, which has none
+        for (hash, subject) in [(&first, "[PATCH] first"), (&second, "[PATCH] =?UTF-8?"), (&third, "[PATCH] binary, and a deletion")] {
+            let p = made(&r, PatchOf::Commits(vec![hash.clone()])).unwrap();
+            let said = String::from_utf8_lossy(&p);
+            assert!(said.matches("\nSubject: ").count() == 1 && said.contains(&format!("Subject: {subject}")), "{said}");
+        }
+        r.git(&["switch", "-q", "-c", "side", &second]);
+        r.write("side", "x\n");
+        r.commit("side");
+        r.git(&["switch", "-q", "main"]);
+        r.git(&["merge", "-q", "--no-ff", "-m", "merged", "side"]);
+        let merge = r.git(&["rev-parse", "HEAD"]);
+        assert!(made(&r, PatchOf::Commits(vec![merge.clone()])).unwrap_err().contains("no change"));
+        let p = made(&r, PatchOf::Commits(vec![merge, third])).unwrap();
+        assert_eq!(String::from_utf8_lossy(&p).matches("Subject: ").count(), 1);
+    }
+
+    #[test]
+    fn a_patch_of_the_ticked_changes() {
+        let r = repo("patch-local");
+        for n in ["a", "gone", "kept", "secret"] {
+            r.write(n, &format!("{n} 1\n"));
+        }
+        r.commit("first");
+        r.write("a", "a 2\n");
+        r.write("kept", "not ticked\n");
+        r.write("new dir/:new", "new\n");
+        r.write("other", "not ticked\n");
+        std::fs::remove_file(r.0.join("r/gone")).unwrap();
+        r.git(&["rm", "-q", "--cached", "secret"]);
+        r.write("secret", "SECRET\n");
+        let before = (r.git(&["ls-files", "--stage"]), r.git(&["status", "--porcelain"]));
+        let files = vec![file("a", Change::Modified), file("gone", Change::Deleted), file("new dir/:new", Change::Untracked), file("secret", Change::Deleted)];
+        let p = made(&r, PatchOf::Local(files)).unwrap();
+        assert!(!String::from_utf8_lossy(&p).contains("SECRET"), "taken out of git: as gone, not as it is on disk");
+        assert_eq!((r.git(&["ls-files", "--stage"]), r.git(&["status", "--porcelain"])), before, "the index is left alone");
+        let there = put_on(&r, "patch-local-there", &p, &["apply"]);
+        let now = |n: &str| std::fs::read_to_string(there.0.join("r").join(n)).ok();
+        assert_eq!((now("a").as_deref(), now("gone"), now("secret"), now("new dir/:new").as_deref(), now("kept").as_deref(), now("other")), (Some("a 2\n"), None, None, Some("new\n"), Some("kept 1\n"), None));
+        assert!(made(&r, PatchOf::Local(vec![])).is_err());
+        assert!(made(&r, PatchOf::Local(vec![file("no such", Change::Untracked)])).is_err());
+        // before any commit
+        let empty = repo("patch-empty");
+        empty.write("a", "1\n");
+        assert!(String::from_utf8_lossy(&made(&empty, PatchOf::Local(vec![file("a", Change::Untracked)])).unwrap()).contains("new file mode"));
+    }
+
+    #[test]
+    fn a_patch_file_never_replaces_another() {
+        assert_eq!(patch_name("Fix: the /parser/ (again)…"), "Fix_the_parser_again.patch");
+        assert_eq!((patch_name("../../etc"), patch_name("…"), patch_name("Sửa lỗi v1.2")), ("etc.patch".into(), "changes.patch".into(), "Sửa_lỗi_v1.2.patch".into()));
+        assert!(patch_name(&"dài ".repeat(60)).chars().count() < 70);
+        let r = repo("save");
+        let path = r.0.join("x.patch");
+        let save = |path: PathBuf| on(move |b| save_new(b, &path, b"one"));
+        assert_eq!(save(path.clone()), Ok(()));
+        assert!(save(path.clone()).unwrap_err().contains("already"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        assert!(save(r.0.join("no/x.patch")).unwrap_err().contains("no such folder"));
     }
 
     #[test]

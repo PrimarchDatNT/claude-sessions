@@ -193,6 +193,12 @@ other sessions'. Everything is read with `git` itself, again every 2 s, and neve
 - **Push** (the ↑, or Commit and Push…) first shows the commits and where they go, and sends those: a commit made meanwhile, and
   it is shown again. Never a force push. A branch that follows none, or one of another name, goes to a branch of its own
   name.
+- **Create Patch…** makes one `.patch` file of a set of commits: ⌘ click (Ctrl elsewhere) or ⇧ click picks several in the
+  Log, then a right click on them, or the button beside Push. They go in oldest first, with authors and messages: `git am`
+  makes the same commits elsewhere, `git apply` or an IDE takes the changes alone. A merge has no patch of its own: pick
+  its commits. In Local Changes it takes the ticked files as they are on disk, new ones too, and leaves the index alone.
+  It is saved where you say (Downloads at first, then the folder used last), never over a file that is there; or it is
+  copied to the clipboard.
 - Rollback, reset, checkout and rebase aren't here on purpose: Claude edits the same files. The Terminal beside it has them.
 
 ## Keys

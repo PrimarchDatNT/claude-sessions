@@ -13,7 +13,7 @@ terminal running its session. Rust, egui and `alacritty_terminal`; Linux (Waylan
 - **How full the context is**, against the session's own auto-compact window.
 - **Sub tasks**: the agents, shells, monitors and workflows a session started, live, one click from their output.
 - **A Terminal and a Git window in each session**, laid out as Android Studio's: shells in tabs and splits, the commit
-  graph, side-by-side diffs, commit and push, on the repo Claude is working in.
+  graph, side-by-side diffs, commit, push and patch files, on the repo Claude is working in.
 - **Markdown as it reads**: Claude's replies in the log and in a sub task, and a repo's .md files.
 - **Tabs survive a restart**: install a new build, or crash, and Claude goes on mid-turn.
 - **Accounts**: the whole machine, or a single tab, on another saved token.
