@@ -149,7 +149,9 @@ ones, the old kept as icons.toml.v1).
 - **Selecting**: drag (double-click a word, triple-click a line); it is copied when the mouse is released. Dragged past the
   top or bottom, the view scrolls through the scrollback and the selection follows, faster the farther the pointer is.
 - **The wheel**: a mouse's notch is three lines, a few more when turned fast on macOS (which says how fast rather than
-  counting the notches); a trackpad moves the text with the finger.
+  counting the notches); a program that takes the wheel, as Claude does, gets three steps a notch whatever the speed and
+  speeds up by itself. A trackpad moves the text with the finger. The text slides to its place in about 0.1 s, in
+  Claude's view too, where the rows that moved are found by comparing the screens (`src/glide.rs`); output doesn't slide.
 - **Claude's full-screen view** (the alternate screen, with drag reports on: Claude's default mouse mode) has no scrollback
   here: its conversation scrolls inside Claude. There the left button goes to Claude (press, drag, release; past the top or
   bottom reported as the first or last row), which selects, keeps scrolling the conversation while the drag stays at the top

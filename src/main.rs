@@ -21,6 +21,7 @@ mod app;
 mod diff;
 mod git;
 mod gitui;
+mod glide;
 mod graph;
 mod hooks;
 mod icon_grid;

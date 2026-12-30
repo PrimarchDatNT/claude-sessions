@@ -52,6 +52,10 @@ impl EventListener for Listener {
 /// quiet moment (a typed key's echo) is drawn at once.
 const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(8);
 
+/// Rows that move this soon (s) after the wheel turned are its doing, and slide (src/glide.rs). Claude answers in 3 to
+/// 5 ms, a busy machine later.
+const WHEEL_ANSWER: f64 = 0.3;
+
 /// A selection dragged past the top or bottom scrolls the view this often (s): one line, plus one per cell
 /// height the pointer is beyond the edge.
 const DRAG_SCROLL_EVERY: f64 = 0.03;
@@ -87,6 +91,8 @@ pub struct Terminal {
     advance: (f32, f32),
     preedit: String,
     scroll_acc: f32,
+    /// when the wheel last moved the text, or asked the program to (`clock`)
+    wheeled: f64,
     /// when a selection dragged past the top or bottom last scrolled the view
     drag_scrolled: f64,
     /// a left-button drag handed to the program (`drags_to_program`): the last cell reported (1-based col, row)
@@ -196,8 +202,11 @@ struct RowCache {
     /// the pass that last drew this terminal, and egui's glyph atlas fill after it
     pass: u64,
     fill: f32,
-    /// cells per screen row, reused every frame
+    /// cells per screen row, reused every frame, and each row's key (0: empty)
     grid: Vec<Vec<CellLook>>,
+    keys: Vec<u64>,
+    /// the rows the wheel moved, on their way
+    glide: crate::glide::Glide,
 }
 
 struct CachedRow {
@@ -414,6 +423,63 @@ mod claude_click_tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         false
+    }
+
+    /// Claude's own view slides too: its rows are found moved after (nearly) every notch, never its input box.
+    #[test]
+    #[ignore]
+    fn claude_slides_under_the_wheel() {
+        let (Ok(id), Ok(cwd)) = (std::env::var("CSA_CLICK_SESSION"), std::env::var("CSA_CLICK_CWD")) else { return };
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, None);
+        let mut t = Terminal::spawn(&ctx, "claude", &["--resume".into(), id, "--fork-session".into()], &cwd, HashMap::new()).unwrap();
+        let (font, bold, pal) = (crate::theme::mono(13.5), crate::theme::mono_bold(13.5), Palette::default());
+        let start = Instant::now();
+        let frame = |t: &mut Terminal, y: f32| {
+            let mut events = vec![egui::Event::PointerMoved(pos2(300.0, 300.0))];
+            if y != 0.0 {
+                events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, y), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE });
+            }
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), time: Some(start.elapsed().as_secs_f64()), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                    t.ui(ui, &font, &bold, &pal, false);
+                });
+            });
+            out.textures_delta.clear();
+            std::thread::sleep(Duration::from_millis(8));
+        };
+        while start.elapsed() < Duration::from_secs(10) {
+            frame(&mut t, 0.0);
+        }
+        println!("{}", t.screen_text());
+        let (mut slid, mut parts) = (0, vec![]);
+        for k in 0..30 {
+            frame(&mut t, if k < 20 { 1.0 } else { -1.0 });
+            let mut part = 0..0;
+            for _ in 0..30 {
+                frame(&mut t, 0.0);
+                if t.rows.glide.sliding() {
+                    part = t.rows.glide.part();
+                }
+            }
+            slid += usize::from(!part.is_empty());
+            parts.push(part);
+        }
+        println!("{slid} of 30 notches slid, rows {parts:?} of {}", t.size.1);
+        assert!(slid >= 27);
+        // turned fast
+        let (mut moved, mut jumped, mut most) = (0, 0, 0.0f32);
+        for k in 0..240 {
+            let was = t.rows.keys.clone();
+            frame(&mut t, if k % 2 == 1 { 0.0 } else if (k / 60) % 2 == 0 { 5.0 } else { -5.0 });
+            if was.iter().zip(&t.rows.keys).filter(|(a, b)| a != b).count() > 10 {
+                moved += 1;
+                jumped += usize::from(!t.rows.glide.sliding());
+            }
+            most = most.max(t.rows.glide.offset(t.rows.glide.part().start).abs());
+        }
+        println!("turned fast: the text moved in {moved} of 240 frames, {jumped} of them at once, {most:.1} lines behind at most");
     }
 
     #[test]
@@ -1037,6 +1103,7 @@ impl Terminal {
             advance: (8.0, 8.0),
             preedit: String::new(),
             scroll_acc: 0.0,
+            wheeled: f64::NEG_INFINITY,
             drag_scrolled: 0.0,
             app_drag: None,
             program_copy: None,
@@ -1365,20 +1432,18 @@ impl Terminal {
         }
         if resp.hovered() {
             // wheel → scrollback (or arrow keys in full-screen apps)
-            let lines: f32 = ui.input(|i| {
-                i.events.iter().map(|e| match e {
-                    egui::Event::MouseWheel { unit, delta, .. } => match unit {
-                        egui::MouseWheelUnit::Line => notch_lines(delta.y, cfg!(target_os = "macos")),
-                        egui::MouseWheelUnit::Page => delta.y * self.size.1 as f32,
-                        egui::MouseWheelUnit::Point => delta.y / self.cell.y, // a trackpad: with the finger
-                    },
-                    _ => 0.0,
-                }).sum()
-            });
+            let turned: Vec<_> = ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::MouseWheel { unit, delta, .. } = e { Some((*unit, delta.y)) } else { None }).collect());
+            let program = !turned.is_empty() && self.term.lock().mode().intersects(TermMode::MOUSE_MODE);
+            let lines: f32 = turned.into_iter().map(|(unit, y)| match unit {
+                egui::MouseWheelUnit::Line => notch_lines(y, cfg!(target_os = "macos"), program),
+                egui::MouseWheelUnit::Page => y * self.size.1 as f32,
+                egui::MouseWheelUnit::Point => y / self.cell.y, // a trackpad: with the finger
+            }).sum();
             self.scroll_acc += lines;
             let n = self.scroll_acc.trunc() as i32;
             if n != 0 {
                 self.scroll_acc -= n as f32;
+                self.wheeled = clock();
                 let mode = *self.term.lock().mode();
                 let pos = ui.input(|i| i.pointer.hover_pos()).unwrap_or(rect.center());
                 let (pt, _) = self.point_at(rect, pos, 0);
@@ -1581,25 +1646,42 @@ impl Terminal {
         // also have been emptied during passes that didn't draw this terminal (another tab on screen).
         if cache.params.as_ref() != Some(&params) || pass != cache.pass + 1 || fill < cache.fill {
             cache.rows.clear();
+            cache.glide.forget();
             cache.params = Some(params.clone());
         }
-        for (i, cells) in grid.iter().enumerate() {
+        cache.keys.clear();
+        for cells in &grid {
             if cells.is_empty() {
+                cache.keys.push(0);
                 continue;
             }
             let key = {
                 use std::hash::{Hash as _, Hasher as _};
                 let mut h = rustc_hash::FxHasher::default();
                 cells.hash(&mut h);
-                h.finish()
+                h.finish().max(1)
             };
+            cache.keys.push(key);
             if !cache.rows.get(&key).is_some_and(|r| r.cells == *cells) {
                 let shapes = row_shapes(&painter, cells, &params);
                 cache.rows.insert(key, CachedRow { cells: cells.clone(), shapes, pass });
             }
-            let Some(row) = cache.rows.get_mut(&key) else { continue };
+        }
+        let RowCache { rows, keys, glide, .. } = cache;
+        glide.step(keys, clock() - self.wheeled < WHEEL_ANSWER, ctx.input(|i| i.stable_dt).min(0.05));
+        if glide.sliding() {
+            ctx.request_repaint();
+        }
+        // (whole pixels: text between two of them is blurred)
+        let slid = |lines: f32| (lines * cell.y * ppp).round() / ppp;
+        let part = glide.part();
+        let edge = |row: usize| origin.y + row as f32 * cell.y;
+        let sliding = painter.with_clip_rect(rect.intersect(Rect::from_x_y_ranges(rect.x_range(), edge(part.start)..=edge(part.end))));
+        let still = keys.iter().enumerate().map(|(i, key)| (*key, i as f32, if part.contains(&i) { &sliding } else { &painter }, glide.offset(i)));
+        for (key, line, painter, off) in still.chain(glide.leaving().map(|(key, line)| (key, line, &sliding, 0.0))) {
+            let Some(row) = rows.get_mut(&key) else { continue };
             row.pass = pass;
-            let at = vec2(origin.x, origin.y + i as f32 * cell.y);
+            let at = vec2(origin.x, origin.y + slid(line + off));
             for s in &row.shapes {
                 painter.add(moved(s, at));
             }
@@ -1612,13 +1694,14 @@ impl Terminal {
         for p in &self.hover_link {
             let row = p.line.0 + offset;
             let x = origin.x + p.column.0 as f32 * cell.x;
-            let y = origin.y + row as f32 * cell.y + cell.y - 1.5;
+            let y = origin.y + (row as f32 + cache.glide.offset(row as usize)) * cell.y + cell.y - 1.5;
             painter.hline(x..=x + cell.x, y, egui::Stroke::new(1.0, pal.ansi[12]));
         }
 
         // cursor (Claude Code mostly hides it and draws its own) and IME preedit
         let cur = cursor;
-        let cpos = origin + vec2(cur.point.column.0 as f32 * cell.x, (cur.point.line.0 + offset) as f32 * cell.y);
+        let crow = cur.point.line.0 + offset;
+        let cpos = origin + vec2(cur.point.column.0 as f32 * cell.x, (crow as f32 + cache.glide.offset(crow as usize)) * cell.y);
         if !self.preedit.is_empty() {
             let g = painter.text(cpos, egui::Align2::LEFT_TOP, &self.preedit, font.clone(), pal.fg);
             painter.hline(g.left()..=g.right(), g.bottom() - 1.0, egui::Stroke::new(1.0, pal.fg));
@@ -2010,9 +2093,14 @@ fn left_button_bytes(mode: TermMode, ev: Button, col: usize, row: usize, alt: bo
 
 /// The lines a mouse's wheel moves the text by.
 /// `speeds_up`: the system makes more of a notch the faster they come (macOS: up to 7 or so), rather than count them;
-/// that is added to the three, not multiplied by them.
-fn notch_lines(delta: f32, speeds_up: bool) -> f32 {
-    if speeds_up && delta.abs() > 1.0 { delta + 2.0 * delta.signum() } else { delta * 3.0 }
+/// that is added to the three, not multiplied by them. `program`: one that takes the wheel gets three steps a notch, no
+/// more: Claude goes faster by itself the faster they come, and both together turned whole pages.
+fn notch_lines(delta: f32, speeds_up: bool, program: bool) -> f32 {
+    match speeds_up && delta.abs() > 1.0 {
+        true if program => 3.0 * delta.signum(),
+        true => delta + 2.0 * delta.signum(),
+        false => delta * 3.0,
+    }
 }
 
 fn wheel_bytes(mode: TermMode, n: i32, col: usize, row: usize) -> Option<Vec<u8>> {
@@ -2628,15 +2716,74 @@ mod paint_tests {
         assert_eq!(scrolled(&mut term, egui::MouseWheelUnit::Line, &[4.0]), if cfg!(target_os = "macos") { 6 } else { 12 }, "turned fast");
     }
 
+    /// A notch's three lines slide: each line goes from where it was to its place, a frame asked for after each until
+    /// it is there. Output moves at once.
+    #[test]
+    fn a_notch_slides() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, None);
+        let mut term = Terminal::spawn(&ctx, "/bin/sleep", &["60".into()], "/", HashMap::new()).unwrap();
+        let (font, bold, pal) = (crate::theme::mono(13.5), crate::theme::mono_bold(13.5), Palette::default());
+        let mut time = 0.0;
+        // where "line N" is drawn, and whether the next frame is asked for at once
+        let mut frame = |term: &mut Terminal, events: Vec<egui::Event>, line: &str| {
+            time += 1.0 / 120.0;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))), time: Some(time), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                    term.ui(ui, &font, &bold, &pal, false);
+                });
+            });
+            out.textures_delta.clear();
+            let y = out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.job.text == line => Some(t.pos.y),
+                _ => None,
+            });
+            (y, out.viewport_output.values().any(|v| v.repaint_delay.is_zero()))
+        };
+        let mut parser: Processor = Processor::new();
+        frame(&mut term, vec![], "");
+        let lines: String = (0..300).map(|i| format!("line-{i}\r\n")).collect();
+        parser.advance(&mut *term.term.lock(), lines.as_bytes());
+        for _ in 0..5 {
+            frame(&mut term, vec![egui::Event::PointerMoved(pos2(100.0, 100.0))], "");
+        }
+        let was = frame(&mut term, vec![], "line-290").0.unwrap();
+        let cell = term.cell.y;
+        let notch = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 1.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE };
+        let mut ys = vec![was];
+        let (y, more) = frame(&mut term, vec![notch], "line-290");
+        ys.push(y.unwrap());
+        assert!(more, "nothing asks for the next frame");
+        for _ in 0..40 {
+            ys.push(frame(&mut term, vec![], "line-290").0.unwrap());
+        }
+        assert!(ys[1] > was && ys[1] < was + cell * 1.5, "it starts at once, from where it was: {ys:?}");
+        assert!(ys.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < cell * 1.5), "{ys:?}");
+        assert!((ys[41] - was - cell * 3.0).abs() < 0.01, "{ys:?}");
+        assert!(ys.iter().filter(|y| **y < was + cell * 2.9).count() > 6, "over in no time: {ys:?}");
+        assert!(!frame(&mut term, vec![], "").1, "frames asked for with nothing moving");
+        // back down, then a line of output: there at once
+        term.scroll(Scroll::Bottom);
+        term.wheeled = f64::NEG_INFINITY;
+        frame(&mut term, vec![], "");
+        let was = frame(&mut term, vec![], "line-290").0.unwrap();
+        parser.advance(&mut *term.term.lock(), b"more\r\n");
+        assert!((frame(&mut term, vec![], "line-290").0.unwrap() - (was - cell)).abs() < 0.01);
+    }
+
     /// A mouse's wheel turned faster and faster, as macOS told it (30/12, a USB mouse; its first 0.1 made a 1 by
     /// `whole_notches`): from the first notch on, a little more with each. It was 0, 1, 10, 14, 17, 23 lines.
     #[test]
     fn a_notch_is_three_lines_and_a_little_more_when_fast() {
-        let lines: Vec<f32> = [1.0, 1.0, 3.2, 4.5, 5.7, 7.5].map(|d| notch_lines(d, true)).to_vec();
+        let lines: Vec<f32> = [1.0, 1.0, 3.2, 4.5, 5.7, 7.5].map(|d| notch_lines(d, true, false)).to_vec();
         assert_eq!(lines, [3.0, 3.0, 5.2, 6.5, 7.7, 9.5]);
-        assert_eq!((notch_lines(-3.2, true), notch_lines(0.0, true)), (-5.2, 0.0));
+        assert_eq!((notch_lines(-3.2, true, false), notch_lines(0.0, true, false)), (-5.2, 0.0));
+        // Claude goes faster by itself the faster they come (with these it moved up to 112 lines a notch)
+        assert_eq!([1.0, 3.2, -7.5].map(|d| notch_lines(d, true, true)), [3.0, 3.0, -3.0]);
+        assert_eq!(notch_lines(2.0, false, true), 6.0);
         // Linux counts the notches: two in one event, an eighth of one (a wheel without steps)
-        assert_eq!((notch_lines(2.0, false), notch_lines(0.125, false)), (6.0, 0.375));
+        assert_eq!((notch_lines(2.0, false, false), notch_lines(0.125, false, false)), (6.0, 0.375));
     }
 
     /// A selection dragged above the top scrolls back through the scrollback and takes the lines it passes,
