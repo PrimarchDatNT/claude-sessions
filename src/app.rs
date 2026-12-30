@@ -5,6 +5,7 @@
 use crate::hooks::{ENV_TAB, Tail};
 use crate::git::{self, Git, Push};
 use crate::gitui::{self, DiffView, GitView};
+use crate::md::Md;
 use crate::shells::{HasId, SavedShells, Shells};
 use crate::term::{self, Terminal};
 use crate::toolwin::{self, Glyph};
@@ -329,6 +330,8 @@ struct LogView {
     /// the row shown whole in the popup ("View more"), and the popup to scroll back to its top
     detail: Option<usize>,
     detail_top: bool,
+    /// Claude's reply in it, as markdown
+    md: Md,
     /// screenshots (CSA_LOG_OPEN): the last row in the popup once read
     demo_detail: bool,
     /// an Esc press was the log's: it closes on that Esc's release (log_list)
@@ -1469,7 +1472,8 @@ impl View {
         self.drop_log_view();
         self.log_view = Some(LogView {
             tab, sid, path, log: cs::log::Log::default(), loaded: false, err: None, reader,
-            to_end: true, detail: None, detail_top: false, demo_detail, esc_armed: false,
+            to_end: true, detail: None, detail_top: false,
+            md: Md::default(), demo_detail, esc_armed: false,
         });
     }
 
@@ -2968,7 +2972,10 @@ impl Draw<'_> {
                 match self.v.diffs.get_mut(&t.id).filter(|d| d.root == root && d.of == of) {
                     Some(d) => d.front = true,
                     None => {
-                        self.v.diffs.insert(t.id, DiffView::new(root, of));
+                        // the next .md file is shown as the last one was
+                        let mut d = DiffView::new(root, of);
+                        d.page = self.v.diffs.get(&t.id).is_some_and(|d| d.page);
+                        self.v.diffs.insert(t.id, d);
                     }
                 }
                 self.v.drop_panes();
@@ -3711,9 +3718,16 @@ impl App {
                     let last = app.m.tabs.iter().find(|t| t.id == id).and_then(|t| t.shells.focused()).map(|p| p.id);
                     app.apply(&cc.egui_ctx, last.map(|p| Act::ShellSplit(p, n % 2 == 1)).into_iter().collect());
                 }
-                // CSA_REPO=path: the Git window's repo; CSA_GIT=local: its Local Changes; CSA_DIFF=1: the first file's diff
+                // CSA_REPO=path: the Git window's repo; CSA_GIT=local: its Local Changes; CSA_DIFF=1: the first file's diff,
+                // =page: drawn, if it is a .md file
                 if let (Ok(r), Some(t)) = (std::env::var("CSA_REPO"), app.m.tabs.iter_mut().find(|t| t.id == id)) {
                     app.v.git.insert(r.clone(), GitView::on(std::env::var("CSA_GIT").as_deref() == Ok("local"), std::env::var_os("CSA_DIFF").is_some()));
+                    if std::env::var("CSA_DIFF").as_deref() == Ok("page") {
+                        let of = git::DiffOf::Local { file: git::File { path: String::new(), old: None, change: git::Change::Modified, lines: None } };
+                        let mut d = DiffView::new(r.clone(), of);
+                        d.page = true;
+                        app.v.diffs.insert(id, d);
+                    }
                     t.git_pick = Some(r);
                 }
                 if std::env::var_os("CSA_TOOL_MAX").is_some() {
@@ -3985,6 +3999,7 @@ impl App {
             open: t.tool == Some(Tool::Git) || diff.is_some(),
             commit: view.and_then(GitView::wants_commit),
             diff: diff.map(|x| x.of.clone()),
+            page: diff.is_some_and(DiffView::wants_page),
             path: view.map(|v| v.wants_path().to_string()).unwrap_or_default(),
         }
     }
@@ -5137,6 +5152,7 @@ fn log_detail(ctx: &egui::Context, v: &mut LogView, title: &str, pal: &Palette) 
         let mut area = egui::ScrollArea::vertical().max_height(h - 80.0).auto_shrink([false, true]);
         if top {
             area = area.vertical_scroll_offset(0.0);
+            v.md = Md::default();
         }
         area.show(ui, |ui| {
             let text = egui::RichText::new(&r.text).size(13.5).color(pal.fg_strong);
@@ -5145,13 +5161,16 @@ fn log_detail(ctx: &egui::Context, v: &mut LogView, title: &str, pal: &Palette) 
                 ui.add_space(10.0);
                 egui::Frame::new().fill(pal.bg_side).corner_radius(6).inner_margin(10).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(egui::RichText::new(full).size(12.5).color(pal.fg)).wrap().selectable(true));
+                    v.md.reply(ui, "log reply", full, 13.0, pal);
                 });
             }
         });
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             close = ui.add(plain(pal, "Close")).clicked();
+            if let Some(full) = &r.reply_full && ui.add(plain(pal, "Copy reply")).on_hover_text("As Claude wrote it, in markdown").clicked() {
+                ui.ctx().copy_text(full.clone());
+            }
         });
     });
     if close || resp.should_close() {
@@ -6653,7 +6672,8 @@ mod log_reader_tests {
         }
         let mut v = LogView {
             tab: 1, sid: "s".into(), path: path.0.to_string_lossy().into(), log: cs::log::Log::default(), loaded: false, err: None,
-            reader, to_end: true, detail: None, detail_top: false, demo_detail: false, esc_armed: false,
+            reader, to_end: true, detail: None, detail_top: false,
+            md: Md::default(), demo_detail: false, esc_armed: false,
         };
         let (ctx, pal) = (egui::Context::default(), Palette::default());
         // egui itself tells a held key's repeats: a press while the key is still down

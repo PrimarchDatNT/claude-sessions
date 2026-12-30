@@ -14,6 +14,7 @@ terminal running its session. Rust, egui and `alacritty_terminal`; Linux (Waylan
 - **Sub tasks**: the agents, shells, monitors and workflows a session started, live, one click from their output.
 - **A Terminal and a Git window in each session**, laid out as Android Studio's: shells in tabs and splits, the commit
   graph, side-by-side diffs, commit and push, on the repo Claude is working in.
+- **Markdown as it reads**: Claude's replies in the log and in a sub task, and a repo's .md files.
 - **Tabs survive a restart**: install a new build, or crash, and Claude goes on mid-turn.
 - **Accounts**: the whole machine, or a single tab, on another saved token.
 - **`cs`**, the same list in a terminal ([cs/README.md](cs/README.md)).

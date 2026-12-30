@@ -4,6 +4,7 @@
 use crate::diff::{self, Diff, Kind, Lang, Line, Tint};
 use crate::git::{Change, Commit, Data, DiffOf, File, Local, Log, Patch, RefKind, ToCommit};
 use crate::graph;
+use crate::md::{self, Md};
 use crate::theme::{self, Palette, alpha, hex};
 use crate::toolwin::{self, Glyph};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, pos2, vec2};
@@ -1171,6 +1172,9 @@ pub struct DiffView {
     pub of: DiffOf,
     pub front: bool,
     read: Option<Read>,
+    /// a .md file drawn, in place of its diff; and the text it is drawn from
+    pub page: bool,
+    drawn: Option<(Arc<Result<Patch, String>>, Md)>,
     /// scrolled sideways, px
     x: f32,
     y: f32,
@@ -1201,7 +1205,12 @@ const NUMBERS: f32 = 42.0;
 
 impl DiffView {
     pub fn new(root: String, of: DiffOf) -> DiffView {
-        DiffView { root, of, front: true, read: None, x: 0.0, y: 0.0, jump: Some(Jump::First), armed: false }
+        DiffView { root, of, front: true, read: None, page: false, drawn: None, x: 0.0, y: 0.0, jump: Some(Jump::First), armed: false }
+    }
+
+    /// The file is asked for whole: to be drawn.
+    pub fn wants_page(&self) -> bool {
+        self.page && md::is_page(&self.of.file().path)
     }
 
     /// Its tab beside Claude's: "app.rs (8873dd86)".
@@ -1230,7 +1239,7 @@ impl DiffView {
             DiffOf::Commit { hash, .. } => DiffOf::Commit { hash: hash.clone(), file },
             DiffOf::Local { .. } => DiffOf::Local { file },
         };
-        *self = DiffView { front: self.front, ..DiffView::new(std::mem::take(&mut self.root), of) };
+        *self = DiffView { front: self.front, page: self.page, ..DiffView::new(std::mem::take(&mut self.root), of) };
     }
 
     /// Takes the newest patch of its file.
@@ -1245,6 +1254,9 @@ impl DiffView {
         if let Some((of, p)) = &d.patch && same(of, &self.of) && self.read.as_ref().is_none_or(|r| !Arc::ptr_eq(&r.patch, p)) {
             let diff = if let Ok(Patch::Text(t)) = &**p { diff::parse(t) } else { Diff::default() };
             self.read = Some(Read { patch: p.clone(), diff });
+        }
+        if let Some((of, p)) = &d.page && same(of, &self.of) && self.drawn.as_ref().is_none_or(|r| !Arc::ptr_eq(&r.0, p)) {
+            self.drawn = Some((p.clone(), Md::default()));
         }
     }
 }
@@ -1274,7 +1286,7 @@ pub fn diff_pane(ui: &mut egui::Ui, v: &mut DiffView, d: &Data, pal: &Palette, f
     ui.painter().rect_filled(area, 0.0, pal.bg_main);
     let files = v.files(d);
     let at = files.iter().position(|f| f.path == v.of.file().path);
-    let (mut next, mut jump) = (None, v.jump);
+    let (mut next, mut jump, mut turn) = (None, v.jump, false);
     ui.input_mut(|i| {
         if i.consume_key(Modifiers::SHIFT, Key::F7) {
             jump = Some(Jump::Previous);
@@ -1308,8 +1320,37 @@ pub fn diff_pane(ui: &mut egui::Ui, v: &mut DiffView, d: &Data, pal: &Palette, f
         let w = cut(ui.painter(), c, Align2::RIGHT_CENTER, &if n > 0 { format!("{n} difference{}", s(n)) } else { String::new() }, FontId::proportional(13.0), pal.fg_muted, 140.0);
         let f = v.of.file();
         let path = f.old.as_ref().map_or(f.path.clone(), |o| format!("{o} → {}", f.path));
-        cut(ui.painter(), pos2(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, &path, FontId::proportional(13.0), colour(f.change, pal), r.width() - w - 16.0);
+        let mut left = r.left() + 4.0;
+        if md::is_page(&f.path) {
+            let tip = if v.page { "Show its differences" } else { "Show it as it reads" };
+            if toolwin::switch(ui, Glyph::File, "Preview", tip, v.page, 26.0, pal).clicked() {
+                turn = true;
+            }
+            left = ui.min_rect().right() + 10.0;
+        }
+        cut(ui.painter(), pos2(left, r.center().y), Align2::LEFT_CENTER, &path, FontId::proportional(13.0), colour(f.change, pal), r.right() - left - w - 12.0);
     });
+    if turn {
+        v.page = !v.page;
+    }
+    if v.wants_page() {
+        let r = Rect::from_min_max(pos2(body.left(), body.top()), body.max);
+        let mut p = part(ui, r.shrink2(vec2(24.0, 0.0)), "page");
+        let at = std::path::Path::new(&v.root).join(&v.of.file().path);
+        let dir = at.parent().unwrap_or(&at).to_path_buf();
+        match v.drawn.as_mut().map(|(t, md)| (&**t, md)) {
+            None => empty(&mut p, "Reading…", pal),
+            Some((Ok(Patch::Text(t)), md)) => md.page(&mut p, "page", t, &dir, 14.0, pal),
+            Some((Ok(Patch::Binary), _)) => empty(&mut p, "A binary file", pal),
+            Some((Ok(Patch::Large), _)) => empty(&mut p, "Too large to show (over 4 MB)", pal),
+            Some((Err(e), _)) => empty(&mut p, e, pal),
+        }
+        if let Some(f) = next {
+            v.step(f);
+            ui.ctx().request_repaint();
+        }
+        return crate::app::esc_release(ui, &mut v.armed, free);
+    }
     // what each side is
     let commit = |h: &str| d.log.as_ref().and_then(|l| l.commits.iter().find(|c| c.hash == h));
     let f = v.of.file();
@@ -1897,6 +1938,47 @@ mod tests {
             draw(&mut s, &mut v, vec![]);
             assert!(s.texts.iter().any(|t| t.0.starts_with(says)), "{says}");
         }
+    }
+
+    #[test]
+    fn a_markdown_file_is_shown_as_it_reads() {
+        let mut d = data();
+        let of = |f| DiffOf::Commit { hash: "aaaa1111".into(), file: f };
+        let (readme, code) = (of(file("README.md", Change::Modified)), of(file("src/app.rs", Change::Modified)));
+        d.patch = Some((readme.clone(), Arc::new(Ok(Patch::Text(PATCH.into())))));
+        let mut s = Screen::new(d);
+        let mut v = DiffView::new("/r/app".into(), readme.clone());
+        let draw = |s: &mut Screen, v: &mut DiffView, events: Vec<Event>| {
+            let pal = Palette::default();
+            s.draw(events, &mut |ui, d, _, _| {
+                diff_pane(ui, v, d, &pal, true);
+            });
+        };
+        for _ in 0..2 {
+            draw(&mut s, &mut v, vec![]);
+        }
+        assert!(s.has("let new = 1;") && !v.wants_page(), "its differences first");
+        let pos = s.at("Preview");
+        for pressed in [true, false] {
+            draw(&mut s, &mut v, vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: M::NONE }]);
+        }
+        draw(&mut s, &mut v, vec![]);
+        assert!(v.wants_page() && s.has("Reading…"));
+        s.d.page = Some((readme, Arc::new(Ok(Patch::Text("# The title\n\nSome **bold** words\n".into())))));
+        for _ in 0..3 {
+            draw(&mut s, &mut v, vec![]);
+        }
+        let all = s.texts.iter().map(|t| t.0.as_str()).collect::<Vec<_>>().join("|");
+        assert!(all.contains("The title") && all.contains("bold") && !all.contains("**") && !all.contains("# The"), "{all}");
+        // the next file isn't one: its diff; back on it, the page again
+        v.step(file("src/app.rs", Change::Modified));
+        s.d.patch = Some((code, Arc::new(Ok(Patch::Text(PATCH.into())))));
+        for _ in 0..2 {
+            draw(&mut s, &mut v, vec![]);
+        }
+        assert!(!v.wants_page() && !s.has("Preview") && s.has("let new = 1;"));
+        v.step(file("README.md", Change::Modified));
+        assert!(v.wants_page());
     }
 
     #[test]

@@ -476,6 +476,33 @@ pub fn patch(b: &Blocking, root: &str, of: &DiffOf) -> Result<Patch, String> {
     })
 }
 
+/// The file itself on the new side of its diff; a deleted one: as it was.
+pub fn page(b: &Blocking, root: &str, of: &DiffOf) -> Result<Patch, String> {
+    let f = of.file();
+    let gone = f.change == Change::Deleted;
+    let name = match of {
+        DiffOf::Local { .. } if !gone => {
+            let path = Path::new(root).join(&f.path);
+            let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", f.path))?;
+            return match meta.len() > PATCH as u64 {
+                _ if !meta.is_file() => Err("Not a file".into()),
+                true => Ok(Patch::Large),
+                false => std::fs::read(&path).map(as_text).map_err(|e| format!("{}: {e}", f.path)),
+            };
+        }
+        DiffOf::Local { .. } => format!("HEAD:{}", f.path),
+        DiffOf::Commit { hash, .. } => {
+            let (old, new) = sides(b, root, hash)?;
+            format!("{}:{}", if gone { old } else { new }, f.path)
+        }
+    };
+    Ok(output(b, git(root, &["cat-file", "blob", &name]), None, PATCH)?.map_or(Patch::Large, as_text))
+}
+
+fn as_text(bytes: Vec<u8>) -> Patch {
+    if bytes.iter().take(8000).any(|c| *c == 0) { Patch::Binary } else { Patch::Text(String::from_utf8_lossy(&bytes).into_owned()) }
+}
+
 // ---------------------------------------------------------------- committing and pushing
 
 /// The PATH of the person's own shell, for the hooks a commit or a push runs (an app started from Finder has only the
@@ -574,14 +601,16 @@ fn write(_: &Blocking, root: &str, args: &[&str], input: Option<&[u8]>) -> Resul
 /// The index as it is before a commit stages anything, to put back when the commit isn't made.
 struct Index {
     path: PathBuf,
-    bytes: Option<Vec<u8>>,
+    /// and when it was written: git finds a file changed in the second it was staged by it
+    was: Option<(Vec<u8>, std::time::SystemTime)>,
 }
 
 impl Index {
     fn now(b: &Blocking, root: &str) -> Result<Index, String> {
         let path = text(&run(b, root, &["rev-parse", "--git-path", "index"])?);
         let path = Path::new(root).join(path.trim_end_matches('\n'));
-        Ok(Index { bytes: std::fs::read(&path).ok(), path })
+        let was = std::fs::metadata(&path).and_then(|m| Ok((std::fs::read(&path)?, m.modified()?))).ok();
+        Ok(Index { was, path })
     }
 
     fn staged(b: &Blocking, root: &str) -> Option<Vec<u8>> {
@@ -598,8 +627,8 @@ impl Index {
             let lock = self.path.with_file_name("index.lock");
             // git's own lock: held, someone is at it now
             if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
-                let put = match &self.bytes {
-                    Some(b) => f.write_all(b).and_then(|_| std::fs::rename(&lock, &self.path)),
+                let put = match &self.was {
+                    Some((b, at)) => f.write_all(b).and_then(|_| f.set_modified(*at)).and_then(|_| std::fs::rename(&lock, &self.path)),
                     None => std::fs::remove_file(&self.path).and_then(|_| std::fs::remove_file(&lock)),
                 };
                 if put.is_err() {
@@ -757,6 +786,8 @@ pub struct Want {
     pub open: bool,
     pub commit: Option<String>,
     pub diff: Option<DiffOf>,
+    /// that file whole too (a .md file, drawn)
+    pub page: bool,
     /// only the commits that touch this path (empty: no filter)
     pub path: String,
 }
@@ -775,6 +806,8 @@ pub struct Data {
     /// a commit's files
     pub files: Option<(String, Arc<Vec<File>>)>,
     pub patch: Option<(DiffOf, Arc<Result<Patch, String>>)>,
+    /// the whole file the patch is of, when asked for
+    pub page: Option<(DiffOf, Arc<Result<Patch, String>>)>,
     pub paths: Option<(String, Arc<HashSet<String>>)>,
     pub err: Option<String>,
 }
@@ -903,6 +936,15 @@ impl Reader {
         if let Some(h) = &w.commit && self.now.files.as_ref().is_none_or(|(at, _)| at != h) {
             self.now.files = Some((h.clone(), Arc::new(commit_files(b, root, h)?)));
             self.send(leave);
+        }
+        let page = |r: &Reader| r.now.page.as_ref().is_some_and(|(at, _)| Some(at) == w.diff.as_ref());
+        if !w.page {
+            self.now.page = None;
+        } else if let Some(of) = &w.diff && (!page(self) || (again && matches!(of, DiffOf::Local { .. }))) {
+            let read = self::page(b, root, of);
+            if self.now.page.as_ref().is_none_or(|(at, p)| at != of || **p != read) {
+                self.now.page = Some((of.clone(), Arc::new(read)));
+            }
         }
         let Some(of) = &w.diff else {
             self.now.patch = None;
@@ -1116,6 +1158,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_page_is_the_file_on_its_new_side() {
+        let r = repo("page");
+        r.write("docs/a b.md", "# one\n");
+        let first = r.commit("one");
+        r.write("docs/a b.md", "# two\n");
+        r.write("gone.md", "x\n");
+        let second = r.commit("two");
+        std::fs::remove_file(r.0.join("r/gone.md")).unwrap();
+        let third = r.commit("three");
+        r.write("docs/a b.md", "# now\n");
+        let page = |of: DiffOf| {
+            let root = r.root();
+            on(move |b| super::page(b, &root, &of))
+        };
+        let at = |hash: &str, path: &str, c| page(DiffOf::Commit { hash: hash.into(), file: file(path, c) });
+        assert_eq!(at(&first, "docs/a b.md", Change::Added), Ok(Patch::Text("# one\n".into())));
+        assert_eq!(at(&second, "docs/a b.md", Change::Modified), Ok(Patch::Text("# two\n".into())));
+        assert_eq!(at(&third, "gone.md", Change::Deleted), Ok(Patch::Text("x\n".into())), "a deleted file: as it was");
+        assert_eq!(page(DiffOf::Local { file: file("docs/a b.md", Change::Modified) }), Ok(Patch::Text("# now\n".into())));
+        assert!(page(DiffOf::Local { file: file("no.md", Change::Untracked) }).is_err());
+        assert!(page(DiffOf::Local { file: file("docs/", Change::Untracked) }).is_err());
+    }
+
+    #[test]
     fn a_folder_of_very_many_new_files_is_one_row() {
         let r = repo("many");
         r.write("a.txt", "1\n");
@@ -1324,6 +1390,23 @@ pub(crate) mod tests {
         assert_eq!(r.local(), [("a".to_string(), Change::Modified), ("new".to_string(), Change::Untracked)]);
         r.make(vec![file("new", Change::Untracked)], "two").unwrap();
         assert_eq!(r.git(&["show", "HEAD:new"]), "n");
+    }
+
+    /// git tells a file changed in the second it was added by the index being no newer than that.
+    #[test]
+    fn a_refused_commit_hides_no_change() {
+        let r = repo("racy");
+        r.commit("none");
+        let into = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis();
+        while into() > 200 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        r.write("a", "1\n");
+        r.commit("one");
+        r.write("a", "2\n"); // the same size, in the same second
+        hook(&r, "pre-commit", "sleep 1.1\nexit 1");
+        assert!(r.make(vec![file("a", Change::Modified)], "two").is_err());
+        assert_eq!(r.local(), [("a".to_string(), Change::Modified)]);
     }
 
     fn hook(r: &Repo, name: &str, script: &str) {

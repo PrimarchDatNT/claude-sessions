@@ -52,7 +52,7 @@ Trash tab restores, or empties for good.
 Log shows the session's log in place of its terminal, read from its transcript (no model call, no tokens): each request with
 its number, time and a status dot (running, agents working, answered, interrupted), the first line of Claude's last reply
 under it, the messages typed mid-turn (+) and the `! commands` run (!). View more shows the whole request and reply in a
-popup over it. It follows the session while it runs (reads only what was appended, every second). Close or Esc (the popup's
+popup over it, the reply as markdown (Copy reply: as Claude wrote it). It follows the session while it runs (reads only what was appended, every second). Close or Esc (the popup's
 first), or a click on any tab, brings the terminal back.
 
 ## Context bar
@@ -182,7 +182,8 @@ other sessions'. Everything is read with `git` itself, again every 2 s, and neve
   text or hash, branch, user, date, and path (Enter). ↑/↓ move, Enter or a double click opens the first file. A right click
   on a file: "Show history". The newest 5000 commits are listed.
 - **Diff**: a click on a file opens it over Claude's terminal, in a tab beside it. F7 / ⇧F7 go to the next / previous
-  difference, ‹ › to the file before / after, the wheel sideways moves long lines, Esc closes it.
+  difference, ‹ › to the file before / after, the wheel sideways moves long lines, Esc closes it. A .md file has
+  **Preview**: the file as it reads, with the repo's own pictures (those of the web aren't fetched).
 - **Local Changes**: tick the files, write the message, Commit (⌘Enter, Ctrl+Enter). The ticked files are committed as they
   are on disk, whatever is staged; the rest is left alone, staged or not. New files start unticked. Hooks run, with your
   shell's PATH; when one refuses, what it said is shown, the message stays and the index is as it was. A merge is

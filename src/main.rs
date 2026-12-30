@@ -23,6 +23,7 @@ mod graph;
 mod hooks;
 mod icon_grid;
 mod icons;
+mod md;
 mod mem;
 mod notify;
 mod ptyd;

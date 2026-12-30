@@ -9,7 +9,9 @@ alacritty_terminal = "0.26"
 jiff = "1.1"
 cs = { version = "0.1.0", path = "cs" }
 eframe = { version = "0.37", features = ["persistence"] }
-egui_extras = { version = "0.37", features = ["svg", "file"] }
+egui_extras = { version = "0.37", features = ["svg", "file", "image"] }
+# replies and .md files rendered (src/md.rs)
+egui_commonmark = { version = "0.26", default-features = false, features = ["pulldown_cmark"] }
 # the icon picker rasterizes SVGs on its own threads (src/icon_grid.rs); the version egui_extras uses
 resvg = { version = "0.45.1", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }

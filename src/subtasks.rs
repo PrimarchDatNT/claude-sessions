@@ -256,6 +256,8 @@ pub struct TaskView {
     /// the step shown whole in the popup ("View more"), and the popup to scroll back to its top
     detail: Option<usize>,
     detail_top: bool,
+    /// what the agent said or was asked in it, as markdown
+    md: crate::md::Md,
     /// an Esc press was the view's: it closes on that Esc's release (App::esc_release)
     esc_armed: bool,
     /// screenshots (CSA_TASK_OPEN): the last step in the popup once read
@@ -276,6 +278,7 @@ impl TaskView {
             to_end: true,
             detail: None,
             detail_top: false,
+            md: Default::default(),
             esc_armed: false,
             demo_detail,
         }
@@ -586,10 +589,14 @@ pub fn popup(ctx: &egui::Context, v: &mut TaskView, pal: &Palette) {
         let mut area = egui::ScrollArea::vertical().max_height(h - 80.0).auto_shrink([false, true]);
         if top {
             area = area.vertical_scroll_offset(0.0);
+            v.md = Default::default();
         }
         area.show(ui, |ui| {
-            let full = egui::RichText::new(&s.full).size(12.5).color(pal.fg_strong);
-            ui.add(egui::Label::new(if s.kind == StepKind::Tool { full.monospace() } else { full }).wrap().selectable(true));
+            if s.kind == StepKind::Tool {
+                ui.add(egui::Label::new(egui::RichText::new(&s.full).size(12.5).color(pal.fg_strong).monospace()).wrap().selectable(true));
+            } else {
+                v.md.reply(ui, "step", &s.full, 13.0, pal);
+            }
             if let Some(out) = &s.out {
                 ui.add_space(10.0);
                 egui::Frame::new().fill(pal.bg_side).corner_radius(6).inner_margin(10).show(ui, |ui| {
@@ -602,6 +609,9 @@ pub fn popup(ctx: &egui::Context, v: &mut TaskView, pal: &Palette) {
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             close = ui.add(crate::app::plain(pal, "Close")).clicked();
+            if ui.add(crate::app::plain(pal, "Copy")).on_hover_text(if s.out.is_some() { "What it was given, then what came back" } else { "The text as it was written" }).clicked() {
+                ui.ctx().copy_text(s.out.as_ref().map_or(s.full.clone(), |o| format!("{}\n\n{o}", s.full)));
+            }
         });
     });
     if close || resp.should_close() {
