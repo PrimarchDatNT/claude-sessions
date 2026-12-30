@@ -1,5 +1,5 @@
 //! The tool windows at the right of a session's terminal, as Android Studio's: the status bar's buttons that open them,
-//! their headers' tabs and buttons, and the line icons they and the Git window (src/gitui.rs) use. What it shows is the app's: the session's shells
+//! their headers' tabs and buttons, and the line icons they and the Git window (src/gitui) use. What it shows is the app's: the session's shells
 //! (App::shells_panel) or Git.
 use crate::theme::{Palette, alpha};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};

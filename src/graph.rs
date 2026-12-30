@@ -1,4 +1,4 @@
-//! The commit graph beside the log (src/gitui.rs): a lane per line of history, its colour kept along the first parent.
+//! The commit graph beside the log (src/gitui): a lane per line of history, its colour kept along the first parent.
 //! No drawing here.
 use crate::git::Commit;
 use std::collections::HashMap;

@@ -1,4 +1,4 @@
-//! Git for the tool window (src/gitui.rs), through the `git` command: a repo's log, its local changes, a commit's files
+//! Git for the tool window (src/gitui), through the `git` command: a repo's log, its local changes, a commit's files
 //! and patches, read on one thread of its own (`Git`); and the commits and pushes the person asks for (`commit`, `push`),
 //! run once each on a thread by the app. Reading takes no lock and writes nothing (GIT_OPTIONAL_LOCKS=0): the session's
 //! Claude works in the same repo. There is no rollback, reset, checkout or force push here.

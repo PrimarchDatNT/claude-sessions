@@ -1,4 +1,4 @@
-//! A patch as two sides to draw beside each other (src/gitui.rs): the lines of each, which of them belong together, where
+//! A patch as two sides to draw beside each other (src/gitui): the lines of each, which of them belong together, where
 //! each side is when the other is scrolled, and the colours of a line. No drawing here.
 use std::ops::Range;
 

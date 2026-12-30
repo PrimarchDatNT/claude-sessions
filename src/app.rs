@@ -6682,8 +6682,8 @@ mod rule_tests {
         let mut fns: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
         let mut cur: Option<String> = None;
         for (n, l) in src.lines().enumerate() {
-            if let Some(rest) = l.strip_prefix("fn ").or_else(|| l.strip_prefix("pub fn ")) {
-                cur = Some(rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect());
+            if let Some(name) = fn_at(l, "") {
+                cur = Some(name);
             }
             if let Some(name) = &cur {
                 fns.entry(name.clone()).or_default().push((n + 1, l));
@@ -6693,6 +6693,32 @@ mod rule_tests {
             }
         }
         fns
+    }
+
+    /// The name of the fn that starts on this line, indented so, whoever may call it.
+    fn fn_at(l: &str, indent: &str) -> Option<String> {
+        let l = l.strip_prefix(indent)?;
+        let l = l.strip_prefix("pub").map_or(l, |r| r.strip_prefix('(').and_then(|r| r.split_once(')')).map_or(r, |(_, r)| r).trim_start());
+        Some(l.strip_prefix("fn ")?.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect())
+    }
+
+    /// The source files under `src/` (this one and the other tests' apart): path, text.
+    fn sources() -> Vec<(String, String)> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+                if e.is_dir() {
+                    walk(&e, out);
+                } else if e.extension().is_some_and(|x| x == "rs") {
+                    out.push(e);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut all = vec![];
+        walk(&root.join("src"), &mut all);
+        all.sort();
+        let named = all.into_iter().map(|p| (p.strip_prefix(root).unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p).unwrap()));
+        named.filter(|(p, _)| !p.ends_with("tests.rs")).collect()
     }
 
     /// The lines of each top-level block of `src` whose first line is `head`, up to its "}".
@@ -6732,8 +6758,8 @@ mod rule_tests {
         let mut methods: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
         let mut cur: Option<String> = None;
         for (n, l) in src.lines().enumerate() {
-            if let Some(rest) = l.strip_prefix("    fn ").or_else(|| l.strip_prefix("    pub fn ")) {
-                cur = Some(rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect());
+            if let Some(name) = fn_at(l, "    ") {
+                cur = Some(name);
             }
             if let Some(name) = &cur {
                 methods.entry(name.clone()).or_default().push((n + 1, l));
@@ -6777,7 +6803,7 @@ mod rule_tests {
             }
         }
         assert!(["d", "term_panel", "tool_window", "shells_panel", "beside_strip"].iter().all(|f| seen.contains(*f)), "App::draw no longer lends Draw the model (fn d) or draws the terminals (term_panel, shells_panel): update this test");
-        let (subtasks, icon_grid) = (source("src/subtasks.rs"), source("src/icon_grid.rs"));
+        let icon_grid = source("src/icon_grid.rs");
         let mut read: Vec<(String, usize, &str)> = vec![];
         for (what, head) in [("Draw", "impl Draw<'_> {"), ("View", "impl View {"), ("Model", "impl Model {")] {
             read.extend(blocks(&src, head).into_iter().map(|(n, l)| (what.to_string(), n, l)));
@@ -6786,10 +6812,10 @@ mod rule_tests {
             read.extend(methods[f].iter().map(|&(n, l)| (format!("App::{f}"), n, l)));
         }
         read.extend(blocks(&icon_grid, "impl AllTab {").into_iter().map(|(n, l)| ("icon_grid.rs AllTab".to_string(), n, l)));
-        // the free fns all that calls, in app.rs and the task view's subtasks.rs
-        let (gitui, toolwin, beside, page) = (source("src/gitui.rs"), source("src/toolwin.rs"), source("src/beside.rs"), source("src/page.rs"));
-        let widgets = source("src/widgets.rs");
-        let free = vec![("app.rs", free_fns(&src)), ("subtasks.rs", free_fns(&subtasks)), ("gitui.rs", free_fns(&gitui)), ("toolwin.rs", free_fns(&toolwin)), ("beside.rs", free_fns(&beside)), ("page.rs", free_fns(&page)), ("widgets.rs", free_fns(&widgets))];
+        // the free fns all that calls, in the files that draw
+        let all = sources();
+        let draws = |p: &str| p.starts_with("src/gitui/") || ["app", "subtasks", "toolwin", "beside", "page", "widgets"].iter().any(|f| p == format!("src/{f}.rs"));
+        let free: Vec<_> = all.iter().filter(|(p, _)| draws(p)).map(|(p, s)| (p.trim_start_matches("src/"), free_fns(s))).collect();
         let mut todo: Vec<String> = read.iter().flat_map(|(_, _, l)| calls(l, false)).collect();
         let mut seen_free: HashSet<String> = HashSet::new();
         while let Some(f) = todo.pop() {
@@ -6897,12 +6923,10 @@ mod rule_tests {
             (["show_", "viewport_"].concat(), "the app has one window (TRE shows one window of a desk at a time, and the main one hidden stood still): draw inside it, as the log does (log_list, log_detail)"),
             (["Blocking::", "no_window"].concat(), "this program has a window: read on a thread from cs::Blocking::spawn (see read_log)"),
         ];
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for e in std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "rs")) {
-            let src = std::fs::read_to_string(e.path()).unwrap();
+        for (path, src) in sources() {
             for (pat, fix) in &rules {
                 if let Some(n) = src.lines().position(|l| l.contains(pat.as_str())) {
-                    panic!("{}:{}: {pat}: {fix}", e.path().display(), n + 1);
+                    panic!("{path}:{}: {pat}: {fix}", n + 1);
                 }
             }
         }
