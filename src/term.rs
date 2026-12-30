@@ -47,9 +47,10 @@ impl EventListener for Listener {
     }
 }
 
-/// At most this often a terminal asks for a frame while output streams (~60 fps); the first output after a
+/// At most this often a terminal asks for a frame while output streams: every frame of a 120 Hz screen (at 16 ms, two
+/// of five came late: 13 to 20 ms between changes); a slower screen's own pace holds it back. The first output after a
 /// quiet moment (a typed key's echo) is drawn at once.
-const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// A selection dragged past the top or bottom scrolls the view this often (s): one line, plus one per cell
 /// height the pointer is beyond the edge.
@@ -1367,14 +1368,14 @@ impl Terminal {
             let lines: f32 = ui.input(|i| {
                 i.events.iter().map(|e| match e {
                     egui::Event::MouseWheel { unit, delta, .. } => match unit {
-                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Line => notch_lines(delta.y, cfg!(target_os = "macos")),
                         egui::MouseWheelUnit::Page => delta.y * self.size.1 as f32,
-                        egui::MouseWheelUnit::Point => delta.y / self.cell.y,
+                        egui::MouseWheelUnit::Point => delta.y / self.cell.y, // a trackpad: with the finger
                     },
                     _ => 0.0,
                 }).sum()
             });
-            self.scroll_acc += lines * if lines.abs() < 1.0 { 1.0 } else { 3.0 };
+            self.scroll_acc += lines;
             let n = self.scroll_acc.trunc() as i32;
             if n != 0 {
                 self.scroll_acc -= n as f32;
@@ -2007,6 +2008,13 @@ fn left_button_bytes(mode: TermMode, ev: Button, col: usize, row: usize, alt: bo
     Some(vec![0x1b, b'[', b'M', 32 + btn, (32 + col.min(223)) as u8, (32 + row.min(223)) as u8])
 }
 
+/// The lines a mouse's wheel moves the text by.
+/// `speeds_up`: the system makes more of a notch the faster they come (macOS: up to 7 or so), rather than count them;
+/// that is added to the three, not multiplied by them.
+fn notch_lines(delta: f32, speeds_up: bool) -> f32 {
+    if speeds_up && delta.abs() > 1.0 { delta + 2.0 * delta.signum() } else { delta * 3.0 }
+}
+
 fn wheel_bytes(mode: TermMode, n: i32, col: usize, row: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     if mode.intersects(TermMode::MOUSE_MODE) {
@@ -2582,6 +2590,53 @@ mod paint_tests {
         // ✻ ✶ ✳ come from a fallback font, each drawn alone
         assert!(!texts.iter().any(|t| t.ends_with("\"✳\"")), "{texts:?}");
         assert!(texts.iter().any(|t| t.ends_with("\"✻\"")), "the closing line's star stays: {texts:?}");
+    }
+
+    /// The view follows a trackpad's finger at any speed, and a mouse's notch is three lines.
+    #[test]
+    fn the_wheel_scrolls_at_one_speed() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, None);
+        let mut term = Terminal::spawn(&ctx, "/bin/sleep", &["60".into()], "/", HashMap::new()).unwrap();
+        let (font, bold, pal) = (crate::theme::mono(13.5), crate::theme::mono_bold(13.5), Palette::default());
+        let scrolled = |term: &mut Terminal, unit: egui::MouseWheelUnit, deltas: &[f32]| {
+            term.term.lock().scroll_display(Scroll::Bottom);
+            for d in deltas {
+                let wheel = egui::Event::MouseWheel { unit, delta: vec2(0.0, *d), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE };
+                let events = vec![egui::Event::PointerMoved(pos2(100.0, 100.0)), wheel];
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))), events, ..Default::default() };
+                ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                        term.ui(ui, &font, &bold, &pal, false);
+                    });
+                })
+                .textures_delta
+                .clear();
+            }
+            term.term.lock().grid().display_offset()
+        };
+        scrolled(&mut term, egui::MouseWheelUnit::Point, &[0.0, 0.0]);
+        let lines: String = (0..300).map(|i| format!("line {i}\r\n")).collect();
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *term.term.lock(), lines.as_bytes());
+        let cell = term.cell.y;
+        // 24 lines of the finger's way, slowly, then fast
+        for (step, n) in [(0.25, 96), (0.75, 32), (1.0, 24), (1.5, 16), (4.0, 6)] {
+            assert_eq!(scrolled(&mut term, egui::MouseWheelUnit::Point, &vec![cell * step; n]), 24, "{step} lines a step");
+        }
+        assert_eq!(scrolled(&mut term, egui::MouseWheelUnit::Line, &[1.0, 1.0]), 6);
+        assert_eq!(scrolled(&mut term, egui::MouseWheelUnit::Line, &[4.0]), if cfg!(target_os = "macos") { 6 } else { 12 }, "turned fast");
+    }
+
+    /// A mouse's wheel turned faster and faster, as macOS told it (30/12, a USB mouse; its first 0.1 made a 1 by
+    /// `whole_notches`): from the first notch on, a little more with each. It was 0, 1, 10, 14, 17, 23 lines.
+    #[test]
+    fn a_notch_is_three_lines_and_a_little_more_when_fast() {
+        let lines: Vec<f32> = [1.0, 1.0, 3.2, 4.5, 5.7, 7.5].map(|d| notch_lines(d, true)).to_vec();
+        assert_eq!(lines, [3.0, 3.0, 5.2, 6.5, 7.7, 9.5]);
+        assert_eq!((notch_lines(-3.2, true), notch_lines(0.0, true)), (-5.2, 0.0));
+        // Linux counts the notches: two in one event, an eighth of one (a wheel without steps)
+        assert_eq!((notch_lines(2.0, false), notch_lines(0.125, false)), (6.0, 0.375));
     }
 
     /// A selection dragged above the top scrolls back through the scrollback and takes the lines it passes,

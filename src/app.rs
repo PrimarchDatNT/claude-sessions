@@ -420,6 +420,20 @@ fn drop_idle_preedits(events: &mut Vec<egui::Event>, composing: bool) {
     }
 }
 
+/// See App::raw_input_hook: a mouse's notch is a line at least.
+#[cfg(any(target_os = "macos", test))]
+fn whole_notches(events: &mut [egui::Event]) {
+    for e in events {
+        if let egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } = e {
+            for d in [&mut delta.x, &mut delta.y] {
+                if *d != 0.0 && d.abs() < 1.0 {
+                    *d = d.signum();
+                }
+            }
+        }
+    }
+}
+
 /// The log's reader (src/reader.rs): a thread of its own owns the Log, reads what Claude appends once a second, and
 /// leaves a copy in its slot after each change. It runs until `stop` gets a message (App::drop_log_view) or is dropped.
 type LogReader = crate::reader::Reader<cs::log::Log>;
@@ -6187,6 +6201,8 @@ impl eframe::App for App {
     /// loop (~15 % of a core with nothing on screen changing). An empty preedit means nothing while no tab is
     /// composing, so it's dropped before egui sees it; one that ends a composition still goes through.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(target_os = "macos")]
+        whole_notches(&mut raw_input.events);
         drop_idle_preedits(&mut raw_input.events, self.m.tabs.iter().any(|t| t.term.composing() || t.shells.panes().iter().any(|p| p.term.composing())));
         // screenshots of the tab menu (CSA_TOKEN_UI, CSA_SEL=N): a right click on the selected tab's row, where it was
         // drawn (its sub tasks, listed as they load, move it down)
@@ -6916,6 +6932,19 @@ mod rule_tests {
                     panic!("{}:{}: {pat}: {fix}", e.path().display(), n + 1);
                 }
             }
+        }
+    }
+
+    /// macOS says 0.1 of a line for a mouse's notch turned slowly: a whole one, whatever scrolls. A trackpad's way,
+    /// and an event that moves nothing (its end), stay as they are.
+    #[test]
+    fn a_slow_notch_is_a_whole_one() {
+        let wheel = |unit, x, y| egui::Event::MouseWheel { unit, delta: egui::vec2(x, y), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE };
+        use egui::MouseWheelUnit::{Line, Point};
+        for (unit, was, is) in [(Line, (0.0, 0.1), (0.0, 1.0)), (Line, (0.0, -0.4), (0.0, -1.0)), (Line, (-0.1, 0.0), (-1.0, 0.0)), (Line, (0.0, 2.5), (0.0, 2.5)), (Line, (0.0, 0.0), (0.0, 0.0)), (Point, (0.0, 0.5), (0.0, 0.5))] {
+            let mut e = vec![wheel(unit, was.0, was.1)];
+            whole_notches(&mut e);
+            assert_eq!(e, vec![wheel(unit, is.0, is.1)]);
         }
     }
 

@@ -148,6 +148,8 @@ ones, the old kept as icons.toml.v1).
   works too, alpha ignored) and/or `font-size = 18` (points); read at start and again when it changes.
 - **Selecting**: drag (double-click a word, triple-click a line); it is copied when the mouse is released. Dragged past the
   top or bottom, the view scrolls through the scrollback and the selection follows, faster the farther the pointer is.
+- **The wheel**: a mouse's notch is three lines, a few more when turned fast on macOS (which says how fast rather than
+  counting the notches); a trackpad moves the text with the finger.
 - **Claude's full-screen view** (the alternate screen, with drag reports on: Claude's default mouse mode) has no scrollback
   here: its conversation scrolls inside Claude. There the left button goes to Claude (press, drag, release; past the top or
   bottom reported as the first or last row), which selects, keeps scrolling the conversation while the drag stays at the top
