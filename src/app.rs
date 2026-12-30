@@ -3208,9 +3208,10 @@ impl Draw<'_> {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 self.token_chip(ui, acts);
+                ui.spacing_mut().item_spacing.x = 4.0;
                 self.branch_chip(ui, acts);
                 if let Some(t) = self.v.sel.map(|s| &self.m.tabs[s]) {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    toolwin::gap(ui, &pal);
                     for (tool, glyph, name, tip) in TOOLS.into_iter().rev() {
                         let on = t.tools.shown(tool);
                         if toolwin::chip(ui, glyph, name, &k(tip), on, &pal).clicked() {
@@ -3218,8 +3219,8 @@ impl Draw<'_> {
                         }
                     }
                     ui.add_space(8.0);
-                    ui.spacing_mut().item_spacing.x = 16.0;
                 }
+                ui.spacing_mut().item_spacing.x = 16.0;
                 ui.label(t(format!("{} sessions", self.m.sessions.len()), pal.fg_muted));
                 if self.m.update_ready {
                     let b = egui::Button::new(t("New build · Restart".into(), pal.accent)).fill(alpha(pal.accent, 0.14)).corner_radius(9.0);
@@ -3769,7 +3770,7 @@ const LIGHTS_H: f32 = 28.0;
 /// The tool windows: icon, name, tooltip.
 const TOOLS: [(Tool, Glyph, &str, &str); 2] = [
     (Tool::Terminal, Glyph::Terminal, "Terminal", "The session's own shells, in the folder Claude works in (Ctrl+`)"),
-    (Tool::Git, Glyph::Branch, "Git", "Log, diff and commit of the repo Claude works in (Ctrl+Shift+G)"),
+    (Tool::Git, Glyph::Commit, "Git", "Log, diff and commit of the repo Claude works in (Ctrl+Shift+G)"),
 ];
 
 /// Shortcut names in this platform's keys: on macOS ⌘ stands in for Ctrl+Shift and Alt.

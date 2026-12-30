@@ -42,6 +42,8 @@ pub enum Glyph {
     Check,
     /// a file of changes
     Patch,
+    /// a commit on its line: the Git window
+    Commit,
 }
 
 /// lines through these points
@@ -51,6 +53,7 @@ type Lines = &'static [&'static [(f32, f32)]];
 fn lines(g: Glyph) -> (Lines, &'static [(f32, f32, f32)]) {
     const BOX: &[(f32, f32)] = &[(5.0, 3.0), (19.0, 3.0), (21.0, 5.0), (21.0, 19.0), (19.0, 21.0), (5.0, 21.0), (3.0, 19.0), (3.0, 5.0), (5.0, 3.0)];
     match g {
+        Glyph::Commit => (&[&[(2.0, 12.0), (8.0, 12.0)], &[(16.0, 12.0), (22.0, 12.0)]], &[(12.0, 12.0, 4.0)]),
         Glyph::Patch => (&[&[(15.0, 2.5), (6.0, 2.5), (4.0, 4.5), (4.0, 19.5), (6.0, 21.5), (18.0, 21.5), (20.0, 19.5), (20.0, 7.5), (15.0, 2.5)], &[(9.0, 10.0), (15.0, 10.0)], &[(12.0, 7.0), (12.0, 13.0)], &[(9.0, 17.0), (15.0, 17.0)]], &[]),
         Glyph::Terminal => (&[&[(4.0, 17.0), (10.0, 11.0), (4.0, 5.0)], &[(12.0, 19.0), (20.0, 19.0)]], &[]),
         Glyph::Branch => (&[&[(6.0, 3.0), (6.0, 15.0)], &[(18.0, 9.0), (17.3, 12.4), (15.4, 15.4), (12.4, 17.3), (9.0, 18.0)]], &[(18.0, 6.0, 3.0), (6.0, 18.0, 3.0)]),
@@ -167,7 +170,7 @@ pub fn tab(ui: &mut egui::Ui, name: &str, icon: Option<Glyph>, note: &str, on: b
     (r, close)
 }
 
-/// A thin line between the groups of a header.
+/// A thin line between the groups of a header, or of the status bar.
 pub fn gap(ui: &mut egui::Ui, pal: &Palette) {
     let (r, _) = ui.allocate_exact_size(vec2(13.0, 18.0), Sense::hover());
     ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0, pal.border_input));
