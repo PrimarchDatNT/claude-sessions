@@ -111,7 +111,7 @@ fn shift(old: &[u64], new: &[u64]) -> Option<(usize, usize, i32)> {
     let hi = (lo..new.len()).rev().find(|&i| old[i] != new[i])? + 1;
     let from = |i: usize, by: i32| usize::try_from(i as i32 + by).ok().filter(|j| (lo..hi).contains(j) && old[*j] == new[i]);
     // text that came from another row; not what is in its place still (an input box's two edges look the same)
-    let came = |i: usize, by: i32| new[i] != 0 && new[i] != old[i] && from(i, by).is_some_and(|j| new[j] != old[j]);
+    let came = |i: usize, by: i32| new[i] != 0 && new[i] != old[i] && from(i, by).is_some();
     let most = (hi - lo) as i32 - 1;
     let (mut best, mut rows) = (0, 0);
     for by in (1..=most).flat_map(|d| [d, -d]) {
@@ -164,6 +164,10 @@ mod tests {
         assert_eq!(shift(&view(50, 3), &view(47, 3)), Some((1, 21, -3)));
         // the status line ticks meanwhile
         assert_eq!(shift(&view(50, 3), &view(51, 4)), Some((1, 21, 1)));
+        // a rule in the conversation that looks like the input box's edge (row 21), and leaves the row 3 above it
+        let (mut was, mut is) = (view(50, 3), view(47, 4));
+        (was[18], is[21]) = (1, 1);
+        assert_eq!(shift(&was, &is), Some((1, 21, -3)), "the box's edge stays");
         // another conversation, one line that changed, nothing
         assert_eq!(shift(&view(50, 3), &view(500, 3)), None);
         assert_eq!(shift(&view(50, 3), &view(50, 4)), None);

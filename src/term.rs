@@ -2752,11 +2752,12 @@ mod paint_tests {
         let cell = term.cell.y;
         let notch = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, 1.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE };
         let mut ys = vec![was];
-        let (y, more) = frame(&mut term, vec![notch], "line-290");
-        ys.push(y.unwrap());
-        assert!(more, "nothing asks for the next frame");
-        for _ in 0..40 {
-            ys.push(frame(&mut term, vec![], "line-290").0.unwrap());
+        ys.push(frame(&mut term, vec![notch], "line-290").0.unwrap());
+        for k in 0..40 {
+            let (y, more) = frame(&mut term, vec![], "line-290");
+            ys.push(y.unwrap());
+            // (egui itself asks for a few after an event)
+            assert!(more || k < 4 || y.unwrap() > was + cell * 3.0 - 0.01, "nothing asks for the frame after {k}: {ys:?}");
         }
         assert!(ys[1] > was && ys[1] < was + cell * 1.5, "it starts at once, from where it was: {ys:?}");
         assert!(ys.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < cell * 1.5), "{ys:?}");
