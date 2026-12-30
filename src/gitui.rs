@@ -841,8 +841,9 @@ fn branch_rows(ui: &mut egui::Ui, log: &Log, v: &mut GitView, q: &str, menu: Opt
         hit = rows.iter().find_map(|b| if let B::One { only, .. } = b { Some(Some(only.clone())) } else { None });
     }
     ui.spacing_mut().item_spacing.y = 0.0;
+    // a popup keeps the height it had, "Reading…" or a search's: the list asks for its own
     let area = egui::ScrollArea::vertical().id_salt("branches").auto_shrink([false, menu.is_some()]);
-    let area = if menu.is_some() { area.max_height(ROW * 16.0) } else { area };
+    let area = if menu.is_some() { area.max_height(ROW * 16.0).min_scrolled_height(ROW * 16.0) } else { area };
     area.show_rows(ui, ROW, rows.len(), |ui, range| {
         for b in &rows[range] {
             match b {

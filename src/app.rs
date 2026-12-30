@@ -8144,6 +8144,28 @@ mod act_tests {
         t.frame(&[]);
         t.frame(&[]);
         assert!(t.app.v.claude_focus);
+        // opened before its branches are read, and after a search with few: as high as they need
+        let tall = |t: &mut T| {
+            draw(t, vec![]);
+            draw(t, vec![]);
+            let all = draw(t, vec![]);
+            (0..9).all(|n| all.iter().any(|x| x.0 == format!("b{n}")))
+        };
+        for n in 0..9 {
+            r.git(&["branch", &format!("b{n}")]);
+        }
+        let root = r.root();
+        let log = std::sync::Arc::new(crate::git::tests::on(move |b| git::log(b, &root).unwrap()));
+        t.app.m.git.data.log = None;
+        click(&mut t, &name);
+        draw(&mut t, vec![]);
+        t.app.m.git.data.log = Some(log);
+        assert!(tall(&mut t), "the list kept the height it had while reading");
+        draw(&mut t, vec![egui::Event::Text("b1".into())]);
+        assert!(!tall(&mut t));
+        draw(&mut t, vec![egui::Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        assert!(tall(&mut t));
+        click(&mut t, &name);
         // a second click on it closes it
         click(&mut t, &name);
         assert!(t.app.v.branch_menu);
