@@ -17,6 +17,7 @@ pub mod folders;
 pub mod log;
 pub mod tasks;
 pub mod trash;
+pub mod worked;
 
 /// Permission to read a lot: every transcript (load_sessions) or a whole one (scan, log::Log::update), seconds when the
 /// disk cache is cold. A window's UI thread never holds one: `spawn` makes it inside the thread it starts, and it
@@ -869,6 +870,19 @@ pub mod macos {
                 return None;
             }
             Some(info.pbi_start_tvsec)
+        }
+    }
+
+    /// The process group in the foreground of `pid`'s terminal (its leader's pid), and `pid`'s own.
+    pub fn foreground(pid: libc::pid_t) -> Option<(libc::pid_t, libc::pid_t)> {
+        // SAFETY: as in cwd().
+        unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            if libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) != size {
+                return None;
+            }
+            Some((info.e_tpgid as libc::pid_t, info.pbi_pgid as libc::pid_t))
         }
     }
 }

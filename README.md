@@ -12,6 +12,8 @@ terminal running its session. Rust, egui and `alacritty_terminal`; Linux (Waylan
 - **Every past session** below the open ones, searchable; a click resumes it in its folder.
 - **How full the context is**, against the session's own auto-compact window.
 - **Sub tasks**: the agents, shells, monitors and workflows a session started, live, one click from their output.
+- **A Terminal and a Git window in each session**, laid out as Android Studio's: shells in tabs and splits, the commit
+  graph, side-by-side diffs, commit and push, on the repo Claude is working in.
 - **Tabs survive a restart**: install a new build, or crash, and Claude goes on mid-turn.
 - **Accounts**: the whole machine, or a single tab, on another saved token.
 - **`cs`**, the same list in a terminal ([cs/README.md](cs/README.md)).
@@ -45,6 +47,9 @@ runs `cl` when your shell defines it, else `claude`.
 | Alt+1–9 | ⌘1–9 | go to a tab |
 | Ctrl+PgUp / PgDn | ⌘⇧[ / ⌘⇧] | previous / next tab |
 | Ctrl+Shift+B | ⌘B | fold the tree into icons |
+| Ctrl+` | Ctrl+` | the session's Terminal (again: hide it) |
+| Ctrl+Shift+G | ⌘G | its Git window |
+| Ctrl+Shift+D / E | ⌘D / ⌘⇧D | split the shell right / down |
 | Shift+Enter | Shift+Enter | a new line in Claude's prompt |
 
 ## Architecture
@@ -57,7 +62,7 @@ flowchart TB
   files[("transcripts<br/>~/.claude/projects")]
   subgraph app["claude-sessions, the window"]
     term["<b>Terminals</b><br/>alacritty_terminal"]
-    readers["<b>Reader threads</b><br/>sessions, log, sub tasks"]
+    readers["<b>Reader threads</b><br/>sessions, log, sub tasks, git"]
     model["<b>Model</b><br/>tabs, sessions, settings"]
     draw["<b>Draw</b><br/>tree, terminal, dialogs"]
   end

@@ -3,7 +3,8 @@
 //! log is. Everything comes from files Claude Code writes (cs::tasks): no hook, no model call.
 //!
 //! - `Watch`: one thread reads every open tab's transcript for its tasks, what was appended once a second (the first
-//!   read of a 1.5 GB transcript takes ~0.3 s warm), and leaves a copy of each tab's list for the UI.
+//!   read of a 1.5 GB transcript takes ~0.3 s warm), and leaves a copy of each tab's list for the UI, with the repos
+//!   the session worked in (cs::worked: where its shells start, what Git shows).
 //! - `TaskView`: one task in place of the terminal, following it: an agent's steps from its own transcript, a shell's or
 //!   a monitor's output from its file. Close, Esc (as the log closes) or a click on any tab brings the terminal back.
 use crate::reader::Reader;
@@ -17,11 +18,14 @@ use std::time::Duration;
 
 // ---------------------------------------------------------------- the watcher
 
+/// transcript → its session's tasks, and the repos it worked in
+type Read = HashMap<String, (List, Vec<String>)>;
+
 struct Shared {
-    /// the transcripts to read, and whether anything shows their tasks (else the thread waits)
+    /// the transcripts to read, and whether the window shows (else the thread waits)
     want: Mutex<(Vec<String>, bool)>,
     /// the newest copy of every list, taken by the UI (an empty slot gets the next one)
-    slot: Mutex<Option<HashMap<String, List>>>,
+    slot: Mutex<Option<Read>>,
 }
 
 /// Every open tab's tasks, read on a thread of its own (cs::Blocking).
@@ -30,6 +34,8 @@ pub struct Watch {
     wake: Option<Sender<()>>,
     /// session transcript → its tasks, the newest copy the thread left
     pub lists: HashMap<String, List>,
+    /// session transcript → the repos the session worked in, newest first (cs::worked)
+    pub repos: HashMap<String, Vec<String>>,
     want: Vec<String>,
     active: bool,
 }
@@ -37,7 +43,7 @@ pub struct Watch {
 impl Watch {
     /// `run`: false for demo and test runs, whose lists are filled by hand
     pub fn new(ctx: &egui::Context, run: bool) -> Watch {
-        let mut w = Watch { shared: None, wake: None, lists: HashMap::new(), want: vec![], active: false };
+        let mut w = Watch { shared: None, wake: None, lists: HashMap::new(), repos: HashMap::new(), want: vec![], active: false };
         if !run {
             return w;
         }
@@ -73,7 +79,7 @@ impl Watch {
                     if unsent {
                         let mut s = sh.slot.lock().unwrap_or_else(|e| e.into_inner());
                         if s.is_none() {
-                            *s = Some(state.iter().map(|(p, t)| (p.clone(), t.list.clone())).collect());
+                            *s = Some(state.iter().map(|(p, t)| (p.clone(), (t.list.clone(), t.worked.repos()))).collect());
                             unsent = false;
                             ctx.request_repaint();
                         }
@@ -90,7 +96,7 @@ impl Watch {
         w
     }
 
-    /// What to read: these transcripts; `active`: something on screen shows their tasks (else the thread waits).
+    /// What to read: these transcripts; `active`: the window shows (else the thread waits).
     pub fn want(&mut self, paths: Vec<String>, active: bool) {
         if paths == self.want && active == self.active {
             return;
@@ -107,7 +113,7 @@ impl Watch {
     pub fn poll(&mut self) {
         let Some(sh) = &self.shared else { return };
         if let Some(m) = sh.slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            self.lists = m;
+            (self.lists, self.repos) = m.into_iter().map(|(p, (l, r))| ((p.clone(), l), (p, r))).unzip();
         }
     }
 }

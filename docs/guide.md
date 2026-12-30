@@ -159,10 +159,45 @@ ones, the old kept as icons.toml.v1).
 - **Files** dropped on the terminal are pasted as quoted paths. "Folder" opens the session's folder in `tre-filemanager` (or
   the older `file-manager`) when installed, else with `xdg-open`; in Finder on macOS.
 
+## Terminal and Git windows
+
+Each session has a tool window under its terminal, as Android Studio does: **Terminal** and **Git**, opened from the left
+of the status bar or with Ctrl+` and Ctrl+Shift+G (⌘G). What is open belongs to the tab and comes back after a restart; the
+height is every tab's. The line above it drags, ⤢ gives it all the room, – hides it.
+
+**Terminal**: login shells of that session, started in the repo Claude is working in, else in the session's folder.
+
+- `+` opens another; Ctrl+Shift+D (⌘D) splits right, Ctrl+Shift+E (⌘⇧D) down; the line between two drags. A tab is named by
+  the program running in it, else by its folder.
+- Ctrl+Shift+W (⌘W) closes the shell typed in, not the session (in the Git window: hides it); one with a program running
+  asks first. The last one closed hides the window. Closing the session, or quitting, names what still runs in its shells.
+- They live in the keeper as Claude's terminal does: "New build · Restart" keeps them, splits and all. A `claude` started
+  in one is a session of its own and doesn't report to this one.
+
+**Git** shows the repo Claude worked in last, whatever folder the session started in: from the files it edited and the
+folders it changed to. It stays on that one while it is open; the list at the right has the session's other repos, then the
+other sessions'. Everything is read with `git` itself, again every 2 s, and never takes a lock Claude's git may want.
+
+- **Log**: branches at the left (a click: only its commits), the graph, a commit's files and details at the right. Filter by
+  text or hash, branch, user, date, and path (Enter). ↑/↓ move, Enter or a double click opens the first file. A right click
+  on a file: "Show history". The newest 5000 commits are listed.
+- **Diff**: a click on a file opens it over Claude's terminal, in a tab beside it. F7 / ⇧F7 go to the next / previous
+  difference, ‹ › to the file before / after, the wheel sideways moves long lines, Esc closes it.
+- **Local Changes**: tick the files, write the message, Commit (⌘Enter, Ctrl+Enter). The ticked files are committed as they
+  are on disk, whatever is staged; the rest is left alone, staged or not. New files start unticked. Hooks run, with your
+  shell's PATH; when one refuses, what it said is shown, the message stays and the index is as it was. A merge is
+  committed whole, once its conflicts are resolved. A file taken out of git but kept on disk (`git rm --cached`) is
+  committed as gone, never as it is on disk; that takes everything staged being ticked. A message begun is kept over a
+  restart, each repo's its own.
+- **Push** (the ↑, or Commit and Push…) first shows the commits and where they go, and sends those: a commit made meanwhile, and
+  it is shown again. Never a force push. A branch that follows none, or one of another name, goes to a branch of its own
+  name.
+- Rollback, reset, checkout and rebase aren't here on purpose: Claude edits the same files. The Terminal beside it has them.
+
 ## Keys
 
 Ctrl+Shift+T new · Ctrl+Shift+W close · Ctrl+Shift+Q quit · Ctrl+Shift+K search · Ctrl+Shift+J next waiting tab · Alt+1–9 tab ·
-Ctrl+PgUp/PgDn prev/next · Ctrl+Shift+B tree · Shift+PgUp/PgDn scrollback · Ctrl+Shift+C/V copy/paste · Ctrl+V with an image →
+Ctrl+PgUp/PgDn prev/next · Ctrl+Shift+B tree · Ctrl+` Terminal · Ctrl+Shift+G Git · Ctrl+Shift+D/E split right/down · Shift+PgUp/PgDn scrollback · Ctrl+Shift+C/V copy/paste · Ctrl+V with an image →
 ^V for Claude. In the terminal Shift+Enter sends ESC CR (newline in Claude's prompt), Shift+Tab ESC[Z. macOS: see below.
 
 ## Window, tray, restart
@@ -212,7 +247,7 @@ same app, with these differences:
   ~/.zshrc (or .bashrc) stands for, else `claude`.
 - Terminal look and font from the Ghostty config (~/.config/ghostty/config) when there is no Konsole profile; fonts found
   through Homebrew's fc-match.
-- Keys: ⌘ in place of Ctrl+Shift (⌘T new · ⌘W close · ⌘K search · ⌘J next waiting · ⌘B tree) and of Alt (⌘1–9); ⌘⇧[ / ⌘⇧]
+- Keys: ⌘ in place of Ctrl+Shift (⌘T new · ⌘W close · ⌘K search · ⌘J next waiting · ⌘B tree · ⌘G Git · ⌘D/⌘⇧D split right/down) and of Alt (⌘1–9); ⌘⇧[ / ⌘⇧]
   prev/next tab. ⌘C copies the selection (Ctrl+C is the interrupt), ⌘V pastes (an image → ^V for Claude), ⌘←/→ line
   start/end, ⌘⌫ delete to line start. Ctrl+Shift shortcuts keep working.
 - ⌥ as Meta (ESC + key: ⌥B/⌥F by word, ⌥D, ⌥.): the ⌥ named by Ghostty's `macos-option-as-alt` (left, right, true = both,

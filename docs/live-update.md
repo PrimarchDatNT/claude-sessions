@@ -57,6 +57,10 @@ are kept as the reasoning behind the choice. Written 2026-12-07.
   polls that socket as alacritty's child-event fd (`HeldPty`, an own `EventedPty` over the received fds). If the
   keeper dies (EOF on the socket) the tab goes on: on Linux the program is then watched by a pidfd (exit status
   unknown); elsewhere the tab ends.
+- **Shells** (the Terminal window, 2026-12-30): each is a keeper session like a tab's, with an id of its own and no
+  `CLAUDE_SESSIONS_TAB`; `tabs.json` keeps which tab and which split it is in (`window`). The next app puts it back there,
+  also when that tab's claude had to be started again; one whose tab didn't come back is closed. Nothing in the protocol
+  changed: a keeper from an older build holds them too.
 - **App**: tabs are spawned through the keeper (`Terminal::spawn_kept`); without one (it can't start, or demo / test
   runs) they run inside the app as before. `tabs.json` also records each tab's id and keeper session. On start the
   app adopts the orphans: saved tabs whose session is kept get it back (`Terminal::adopt`), the rest are resumed

@@ -3,7 +3,11 @@
 //! No title bar in TRE (other desktops add theirs); drag the window by the tree header.
 
 use crate::hooks::{ENV_TAB, Tail};
+use crate::git::{self, Git, Push};
+use crate::gitui::{self, DiffView, GitView};
+use crate::shells::{HasId, SavedShells, Shells};
 use crate::term::{self, Terminal};
+use crate::toolwin::{self, Glyph};
 use crate::theme::{self, Palette, alpha};
 use crate::tokens::{self, Account};
 use cs::Info;
@@ -84,6 +88,50 @@ struct Tab {
     started_key: Option<String>,
     /// its claude was asked to end and the same session starts again on another account once the terminal has exited
     reopening: Option<Reopening>,
+    /// the session's own shells, in the tool window under Claude (src/toolwin.rs)
+    shells: Shells<Pane>,
+    /// the tool window: which tool it shows (None: hidden), and whether it takes Claude's place too
+    tool: Option<Tool>,
+    tool_max: bool,
+    /// the keyboard was last in its shells, not in Claude's terminal: where it goes back to (pass_refocus)
+    in_shell: bool,
+    /// the repo the Git window shows: picked by hand
+    git_pick: Option<String>,
+    /// else the one Claude worked in when it was opened: it stays while the window is open, a message is typed for it
+    git_at: Option<String>,
+}
+
+/// A shell of a session's, in its tool window.
+struct Pane {
+    id: u64,
+    /// the PTY keeper's id of it, as a tab's (Tab::sid)
+    sid: Option<u64>,
+    /// the folder it started in
+    cwd: String,
+    term: Terminal,
+    /// the program running in it now, read once a second (tick); None: it waits at its prompt
+    job: Option<String>,
+}
+
+impl Pane {
+    /// What its tab is called: the program running in it, else the folder it started in.
+    fn name(&self) -> String {
+        let dir = || Path::new(&self.cwd).file_name().map_or(self.cwd.clone(), |f| f.to_string_lossy().into_owned());
+        self.job.clone().unwrap_or_else(dir)
+    }
+}
+
+impl HasId for Pane {
+    fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// What the tool window shows.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub(crate) enum Tool {
+    Terminal,
+    Git,
 }
 
 /// A tab waiting for its claude to end before the session resumes on `account`.
@@ -129,7 +177,16 @@ impl Tab {
     fn waits(&self) -> bool {
         self.attention && self.state != State::Running
     }
-    /// what closing this tab would stop, for the confirmations; None when nothing
+    /// what closing this tab would end: Claude's work and the programs running in its shells
+    fn would_end(&self) -> Option<String> {
+        let jobs: Vec<&str> = self.shells.panes().iter().filter_map(|p| p.job.as_deref()).collect();
+        let shells = (!jobs.is_empty()).then(|| format!("in its terminal: {}", jobs.join(", ")));
+        match (self.at_stake(), shells) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.or(b),
+        }
+    }
+    /// what stopping its Claude would stop, for the confirmations; None when nothing
     fn at_stake(&self) -> Option<String> {
         let work = self.bg.iter().map(|t| t.what.clone()).collect::<Vec<_>>().join(", ");
         match (self.state == State::Running, self.bg.is_empty()) {
@@ -161,6 +218,19 @@ struct Saved {
     /// unknown (an old file) is not stale
     #[serde(default)]
     started_key: Option<String>,
+    #[serde(default)]
+    window: SavedWindow,
+}
+
+/// A tab's tool window as it was.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct SavedWindow {
+    /// its shells, which the keeper holds
+    shells: SavedShells,
+    tool: Option<Tool>,
+    tool_max: bool,
+    git_pick: Option<String>,
 }
 
 /// A tab's own state across a restart (with its screen, in the keeper's snapshot): what the hooks had said.
@@ -187,6 +257,12 @@ struct UiPrefs {
     tree_hidden: bool,
     /// the MACHINE section (above OPEN) folded to its one-line summary
     machine_folded: bool,
+    /// the tool window's height, px (0: never dragged; toolwin::height)
+    tool_h: f32,
+    /// the Git window's columns
+    git: gitui::Cols,
+    /// repo → the commit message being written in it
+    drafts: HashMap<String, String>,
 }
 
 /// the MACHINE section's process list, by what it's sorted
@@ -584,6 +660,30 @@ enum Act {
     ReopenStale,
     /// a token added (its name, its value as pasted): tried with a `claude -p` call, then saved
     AddToken(String, String),
+    /// a tab's (its id) tool window: this tool shown, or None: hidden. The first Terminal starts a shell
+    Tool(u64, Option<Tool>),
+    /// a tab's tool window in Claude's place too, or back to its height
+    ToolMax(u64),
+    /// one more shell in a tab, in a tab of its own of the tool window
+    ShellNew(u64),
+    /// a shell (its id) split: another one right of it, or below (true)
+    ShellSplit(u64, bool),
+    /// shells closed (one, or those of a tab of the tool window): asks first while a program runs in them
+    ShellClose(Vec<u64>),
+    /// the same, the confirmation answered
+    ShellCloseNow(Vec<u64>),
+    /// a tab's Nth shell tab shown
+    ShellSel(u64, usize),
+    /// the line between two panes of a tab's shown shells dragged: the way to their split, the first one's share
+    ShellBar(u64, Vec<bool>, f32),
+    /// a tab's (its id) Git window on this repo; None: on the one Claude works in
+    GitRepo(u64, Option<String>),
+    /// a repo's files committed as they are, with this message; then (true) what a push would send is shown
+    Commit(String, git::ToCommit, bool),
+    /// what a push of a repo would send is worked out, then shown to confirm
+    PushAsk(String),
+    /// the same, confirmed
+    PushNow(String, Push),
 }
 
 pub struct App {
@@ -735,6 +835,21 @@ impl Outside {
         }
     }
 
+    /// The program a shell of the tool window runs (plain_shell); a test's: `sh`, listed.
+    fn shell_program(&mut self, cwd: &str) -> (String, Vec<String>) {
+        match &mut self.started {
+            None => plain_shell(),
+            Some(list) => {
+                list.push(format!("shell: {cwd}"));
+                #[cfg(test)]
+                if self.broken_shell {
+                    return ("/no/such/shell".into(), vec![]);
+                }
+                ("/bin/sh".into(), vec![])
+            }
+        }
+    }
+
     /// The program a new tab runs, given the claude command (`cmd`): the user's shell running it (shell_for).
     fn tab_program(&mut self, cmd: &str) -> (String, Vec<String>) {
         match &mut self.started {
@@ -839,6 +954,8 @@ struct Model {
     demo_task: Option<usize>,
     last_icon_check: f64,
     last_launch_check: f64,
+    /// when the shells' jobs were last read (Pane::job)
+    last_job_check: f64,
     clock: std::time::Instant,
     /// the computer's load for the MACHINE section, sampled while the tree is on screen
     mon: crate::sysmon::Monitor,
@@ -853,12 +970,35 @@ struct Model {
     /// a token being tried (one at a time): what it is for, for the status bar; the check and what follows it
     switching: Option<String>,
     switch_job: Owned<Option<SwitchJob>>,
+    /// the selected session's repo (src/git.rs)
+    git: Git,
+    git_job: Owned<Option<GitJob>>,
+    /// "Committing…", while it does
+    git_busy: Option<String>,
 }
 
 /// A token being tried with a `claude -p` call, and what is done with it once it works.
 struct SwitchJob {
     rx: std::sync::mpsc::Receiver<Result<(), String>>,
     then: Then,
+}
+
+/// A commit or a push going on, on a thread of its own: the repo, and its answer.
+struct GitJob {
+    rx: std::sync::mpsc::Receiver<GitDone>,
+    root: String,
+}
+
+/// Git busy with nothing that changes a repo
+const READING: &str = "Reading…";
+
+enum GitDone {
+    /// not pushed: this branch has moved since the push was shown, and what one sends now
+    Moved(String, Result<Push, String>),
+    /// its message; the new commit; and, when it was to be pushed, what that sends
+    Commit(git::ToCommit, Result<String, String>, Option<Result<Push, String>>),
+    Plan(Result<Push, String>),
+    Push(Push, Result<(), String>),
 }
 
 /// What a token that works is for. The value is held only while it is tried.
@@ -880,6 +1020,8 @@ struct View {
     quit_ask: bool,
     /// "Close this terminal?" asked for this tab id: Claude is working in it
     close_ask: Option<u64>,
+    /// "Close this shell?" asked for these shells (their ids): a program runs in them
+    shell_ask: Option<Vec<u64>>,
     delete_ask: Option<DeleteAsk>,
     cleanup: Option<Cleanup>,
     /// what the last delete moved to the trash, and when (term::clock): Undo for UNDO_SECS
@@ -900,6 +1042,18 @@ struct View {
     esc_free: bool,
     /// the selected tab's terminal is to take the keyboard back (a dialog closed): App::draw passes it on
     refocus: bool,
+    /// the Git window's state, by repo: its filters, what is ticked, the message typed
+    git: HashMap<String, GitView>,
+    /// the file whose diff is open over a tab's (its id) terminal
+    diffs: HashMap<u64, DiffView>,
+    /// "Push 3 commits to origin/main?" asked for this repo
+    push_ask: Option<(String, Push)>,
+    /// Esc pressed in the Git window: on its release the keyboard goes back to Claude
+    git_esc: bool,
+    /// the shell that had the keyboard when the last frame ended: ⌘W closes it rather than the session
+    shell_focus: Option<u64>,
+    /// or Claude's terminal has it
+    claude_focus: bool,
     /// a demo or screenshot run (a log or a task opens with its detail when asked to)
     demo: bool,
     /// where the folds are kept (None: not kept, as in demo runs and tests)
@@ -942,6 +1096,7 @@ impl Model {
             Some(k) => term::Palette { selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..k.palette.clone() },
             None => term::Palette { bg: pal.term_bg, selection: alpha(pal.accent, 0.32), cursor: pal.accent, ..Default::default() },
         };
+        let git = Git::new(ctx, out.started.is_none());
         let mut m = Model {
         pal,
         tpal_base: tpal.clone(),
@@ -979,6 +1134,7 @@ impl Model {
         demo_task: None,
         last_icon_check: 0.0,
         last_launch_check: 0.0,
+        last_job_check: 0.0,
         clock: std::time::Instant::now(),
         mon: crate::sysmon::Monitor::start(),
         stopping: vec![],
@@ -988,6 +1144,9 @@ impl Model {
         tokens_stamp: None,
         switching: None,
         switch_job: Owned(None),
+        git,
+        git_job: Owned(None),
+        git_busy: None,
         };
         m.reload_tokens(true);
         if let Some(Err(e)) = m.reload_own_look() {
@@ -1060,6 +1219,45 @@ impl Model {
         started.or((matches!(t.state, State::Running | State::Background)).then_some(0))
     }
 
+    /// The tab and pane of shell `id`
+    fn shell(&self, id: u64) -> Option<(usize, &Pane)> {
+        self.tabs.iter().enumerate().find_map(|(i, t)| Some((i, t.shells.get(id)?)))
+    }
+
+    /// Where a new shell of tab `i` starts: the repo Claude is working in, else the session's folder.
+    fn shell_dir(&self, i: usize) -> String {
+        self.repos(i).first().filter(|r| Path::new(r).is_dir()).unwrap_or(&self.tabs[i].cwd).clone()
+    }
+
+    /// The repos tab `i`'s Claude worked in, newest first.
+    fn repos(&self, i: usize) -> &[String] {
+        self.known_repos(i).unwrap_or(&[])
+    }
+
+    /// None: its transcript hasn't been read yet.
+    fn known_repos(&self, i: usize) -> Option<&[String]> {
+        let session = &self.tabs[i].session;
+        if session.is_none() {
+            return Some(&[]);
+        }
+        self.watch.repos.get(&self.info(session)?.path).map(Vec::as_slice)
+    }
+
+    /// The repo tab `i`'s Git window opens on, to stay there when Claude goes on in another: the one Claude worked in
+    /// last, else its folder's (the reader says which). None: not known yet.
+    fn opens_on(&self, i: usize) -> Option<String> {
+        let d = &self.git.data;
+        match self.known_repos(i)? {
+            [first, ..] => Some(first.clone()),
+            [] => d.root.clone().filter(|r| d.tab == self.tabs[i].id && d.repos.first() == Some(r)),
+        }
+    }
+
+    /// Git is changing a repo: what it is at ("Committing…").
+    fn git_writes(&self) -> Option<&str> {
+        self.git_busy.as_deref().filter(|b| *b != READING)
+    }
+
     /// Tab `i`'s sub tasks, and its session's transcript they were read from
     fn sub_list(&self, i: usize) -> Option<(&cs::tasks::List, &str)> {
         let path = self.info(&self.tabs.get(i)?.session)?.path.as_str();
@@ -1096,12 +1294,15 @@ impl Model {
             return Some(Whose { label: "this app · session keeper".into(), note, tab: None, this_app: true });
         }
         let short = |t: String| short(&t);
-        let tab_of = |pid: u32| self.tabs.iter().position(|t| t.term.pid == pid);
+        let tab_of = |pid: u32| self.tabs.iter().position(|t| t.term.pid == pid || t.shells.panes().iter().any(|p| p.term.pid == pid));
         let tab_name = |i: usize| short(self.tab_title(&self.tabs[i]));
         let session = |path: &String| self.sessions.iter().find(|s| &s.path == path).map(cs::title).filter(|t| !t.is_empty()).map(short).unwrap_or_else(|| "a session".into());
         let w = |label: String, note: String, tab: Option<usize>| Some(Whose { label, note, tab, this_app: false });
         if let Some(i) = tab_of(p.pid) {
             let t = tab_name(i);
+            if self.tabs[i].term.pid != p.pid {
+                return w(format!("shell · tab “{t}”"), format!("It is a shell in the terminal of the tab “{t}”: that shell closes."), Some(i));
+            }
             return w(format!("shell · tab “{t}”"), format!("It is the shell of the tab “{t}”: the tab closes."), Some(i));
         }
         let in_tab = p.ancestors.iter().find_map(|&a| tab_of(a));
@@ -1129,7 +1330,8 @@ impl Model {
 
 impl View {
     /// Nothing open yet; the folds as last kept (`ui`), kept in `ui_file` from now on (None: not kept).
-    fn new(ui: UiPrefs, ui_file: Option<PathBuf>, demo: bool) -> View {
+    fn new(mut ui: UiPrefs, ui_file: Option<PathBuf>, demo: bool) -> View {
+        let git = std::mem::take(&mut ui.drafts).into_iter().map(|(r, m)| (r, GitView::with(m))).collect();
         View {
         sel: None,
         search: String::new(),
@@ -1138,6 +1340,7 @@ impl View {
         confirm: None,
         quit_ask: false,
         close_ask: None,
+        shell_ask: None,
         delete_ask: None,
         cleanup: None,
         undo: None,
@@ -1150,6 +1353,12 @@ impl View {
         sub_more: HashMap::new(),
         esc_free: true,
         refocus: false,
+        shell_focus: None,
+        claude_focus: false,
+        git,
+        diffs: HashMap::new(),
+        push_ask: None,
+        git_esc: false,
         demo,
         procs: None,
         proc_view: vec![],
@@ -1178,8 +1387,9 @@ impl View {
         self.procs = if self.procs == Some(sort) { None } else { Some(sort) };
     }
 
-    fn save_ui(&self) {
+    fn save_ui(&mut self) {
         let Some(path) = &self.ui_file else { return };
+        self.ui.drafts = self.git.iter().filter_map(|(r, v)| Some((r.clone(), v.draft()?.to_string()))).collect();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         let _ = std::fs::write(path, serde_json::to_vec(&self.ui).unwrap_or_default());
     }
@@ -1208,6 +1418,8 @@ impl View {
         self.new_dlg.is_some()
             || self.icon_pick.is_some()
             || self.close_ask.is_some()
+            || self.shell_ask.is_some()
+            || self.push_ask.is_some()
             || self.delete_ask.is_some()
             || self.cleanup.is_some()
             || self.kill_ask.is_some()
@@ -1226,8 +1438,11 @@ impl View {
         self.log_view.as_ref().is_some_and(|v| m.tabs.get(i).is_some_and(|t| t.id == v.tab))
     }
 
-    /// The log or a task is shown in place of tab `i`'s terminal.
+    /// The log, a task, a diff or the maximized tool window is shown in place of tab `i`'s terminal.
     fn covered(&self, m: &Model, i: usize) -> bool {
+        if m.tabs.get(i).is_some_and(|t| (t.tool_max && t.tool.is_some()) || self.diffs.get(&t.id).is_some_and(|d| d.front)) {
+            return true;
+        }
         self.log_covers(m, i) || self.task_view.as_ref().is_some_and(|v| m.tabs.get(i).is_some_and(|t| t.id == v.tab))
     }
 
@@ -1440,7 +1655,8 @@ impl Draw<'_> {
     fn confirm_dialogs(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         let pal = self.m.pal;
         if self.v.quit_ask {
-            let busy: Vec<String> = self.m.tabs.iter().filter_map(|t| Some(format!("•  “{}”: {}", self.m.tab_title(t), t.at_stake()?))).collect();
+            let mut busy: Vec<String> = self.m.tabs.iter().filter_map(|t| Some(format!("•  “{}”: {}", self.m.tab_title(t), t.would_end()?))).collect();
+            busy.extend(self.m.git_writes().map(|w| format!("•  Git: {w}")));
             let (body, hint) = match busy.len() {
                 0 => ("Claude has finished in every tab.".to_string(), "Nothing will be interrupted."),
                 _ => (
@@ -1448,7 +1664,7 @@ impl Draw<'_> {
                     "Quitting stops all of it: background jobs end with their tab. The sessions can be resumed later.",
                 ),
             };
-            match confirm(ctx, &pal, "quit", "Quit Claude Sessions?", &body, hint, "Quit", false) {
+            match confirm(ctx, &pal, "quit", "Quit Claude Sessions?", &body, hint, "Quit", Enter::Confirms) {
                 Some(true) => {
                     self.v.quit_ask = false;
                     acts.push(Act::QuitNow);
@@ -1465,13 +1681,16 @@ impl Draw<'_> {
                 return;
             };
             let t = &self.m.tabs[i];
-            let body = format!("“{}”: {}.", self.m.tab_title(t), t.at_stake().unwrap_or_else(|| "nothing running".into()));
-            let hint = if t.bg.is_empty() {
+            let body = format!("“{}”: {}.", self.m.tab_title(t), t.would_end().unwrap_or_else(|| "nothing running".into()));
+            let shells = t.shells.panes().iter().any(|p| p.job.is_some());
+            let hint = if t.bg.is_empty() && !shells {
                 "Closing stops Claude mid-turn; the session can be resumed later."
+            } else if t.at_stake().is_none() {
+                "Closing ends its shells and what runs in them. The session can be resumed later."
             } else {
                 "Closing stops it all: background jobs end with the tab. The session can be resumed later."
             };
-            match confirm(ctx, &pal, "close", "Close this terminal?", &body, hint, "Close", false) {
+            match confirm(ctx, &pal, "close", "Close this terminal?", &body, hint, "Close", Enter::Confirms) {
                 Some(true) => {
                     self.v.close_ask = None;
                     acts.push(Act::CloseNow(id));
@@ -1482,6 +1701,51 @@ impl Draw<'_> {
                     self.v.refocus_terminal();
                 }
                 None => {}
+            }
+        } else if let Some(ids) = self.v.shell_ask.take() {
+            let panes: Vec<&Pane> = ids.iter().filter_map(|&id| Some(self.m.shell(id)?.1)).collect();
+            if panes.is_empty() {
+                return; // ended meanwhile
+            }
+            let body: Vec<String> = panes.iter().filter_map(|p| Some(format!("“{}” is running in {}.", p.job.as_deref()?, cs::tilde(&p.cwd)))).collect();
+            let body = if body.is_empty() { "What ran in it has finished.".into() } else { body.join("\n") };
+            let title = if panes.len() > 1 { format!("Close these {} shells?", panes.len()) } else { "Close this shell?".into() };
+            match confirm(ctx, &pal, "shell", &title, &body, "Closing ends what runs in it too.", "Close", Enter::Confirms) {
+                Some(yes) => {
+                    if yes {
+                        acts.push(Act::ShellCloseNow(ids));
+                    }
+                    self.v.refocus_terminal();
+                }
+                None => self.v.shell_ask = Some(ids),
+            }
+        } else if let Some((root, p)) = self.v.push_ask.take() {
+            const SHOWN: usize = 12;
+            let n = p.commits.len();
+            let title = match n {
+                0 => format!("Push “{}” to {}?", p.branch, p.remote),
+                _ => format!("Push {n}{} commit{} to {}/{}?", if n == git::PUSHED { "+" } else { "" }, if n == 1 { "" } else { "s" }, p.remote, p.to),
+            };
+            let mut body: Vec<String> = p.commits.iter().take(SHOWN).map(|c| format!("•  {}", short(c))).collect();
+            if n > SHOWN {
+                body.push(format!("…and {} more", n - SHOWN));
+            }
+            if n == 0 {
+                body.push("Its commits are all there already.".into());
+            }
+            let hint = match (&p.follows, p.new) {
+                (Some(f), _) => format!("“{}” follows {f}; it isn't pushed there but to a branch of its own, {}/{}, which it follows from now on.", p.branch, p.remote, p.to),
+                (None, true) => format!("“{}” follows {}/{} from now on.", p.branch, p.remote, p.to),
+                (None, false) => format!("From {}.", cs::tilde(&root)),
+            };
+            match confirm(ctx, &pal, "push", &title, &body.join("\n"), &hint, "Push", Enter::Nothing) {
+                Some(yes) => {
+                    if yes {
+                        acts.push(Act::PushNow(root, p));
+                    }
+                    self.v.refocus_terminal();
+                }
+                None => self.v.push_ask = Some((root, p)),
             }
         } else if let Some(DeleteAsk { id, tab }) = self.v.delete_ask.take() {
             let tab_i = tab.and_then(|t| self.m.tabs.iter().position(|x| x.id == t));
@@ -1503,7 +1767,7 @@ impl Draw<'_> {
                 cs::trash::KEEP_DAYS
             );
             let (q, action) = if tab.is_some() { ("Close and delete this session?", "Close and delete") } else { ("Delete this session?", "Delete") };
-            match confirm(ctx, &pal, "delete", q, &body, &hint, action, true) {
+            match confirm(ctx, &pal, "delete", q, &body, &hint, action, Enter::Cancels) {
                 Some(true) => {
                     acts.push(Act::DeleteNow(id, tab));
                     self.v.refocus_terminal();
@@ -1527,7 +1791,7 @@ impl Draw<'_> {
             } else {
                 "Asks it to quit (SIGTERM). If it's still running 3 s later, you can force kill it."
             };
-            match confirm(ctx, &pal, "kill", &title, &body, hint, if k.force { "Force kill" } else { "Kill" }, false) {
+            match confirm(ctx, &pal, "kill", &title, &body, hint, if k.force { "Force kill" } else { "Kill" }, Enter::Confirms) {
                 Some(true) => {
                     acts.push(Act::Kill(k.p.clone(), k.force));
                     self.v.refocus_terminal();
@@ -1540,7 +1804,7 @@ impl Draw<'_> {
             let to = tokens::label_of(&account, &self.m.tokens);
             let body = format!("“{}”: {}.", self.m.tab_title(t), t.at_stake().unwrap_or_else(|| "nothing running".into()));
             let hint = format!("Reopening on {to} ends Claude here, background jobs included, and resumes the session. The terminal keeps its place.");
-            match confirm(ctx, &pal, "reopen", &format!("Reopen this terminal on {to}?"), &body, &hint, "Reopen", false) {
+            match confirm(ctx, &pal, "reopen", &format!("Reopen this terminal on {to}?"), &body, &hint, "Reopen", Enter::Confirms) {
                 Some(true) => {
                     acts.push(Act::ReopenNow(id, account));
                     self.v.refocus_terminal();
@@ -2529,16 +2793,46 @@ impl Draw<'_> {
 
     fn shortcuts(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         // read the terminal before entering egui's input lock: never lock a terminal inside an egui closure
-        let plain_shell = self.v.sel.filter(|&s| !self.m.tabs[s].term.alt_screen() && !self.v.covered(self.m, s));
+        let plain_shell = self.v.sel.filter(|&s| !self.m.tabs[s].term.alt_screen() && !self.v.covered(self.m, s) && self.v.shell_focus.is_none());
+        let tab = self.v.sel.map(|s| &self.m.tabs[s]);
+        let shell = tab.filter(|t| t.tool == Some(Tool::Terminal)).and_then(|t| t.shells.focused()).map(|p| p.id);
         ctx.input_mut(|i| {
+            if let Some(t) = tab {
+                // Terminal: shown and typed in → hidden; shown → typed in; hidden → shown
+                if i.consume_key(Modifiers::CTRL, Key::Backtick) {
+                    let hide = t.tool == Some(Tool::Terminal) && self.v.shell_focus.is_some();
+                    acts.push(Act::Tool(t.id, (!hide).then_some(Tool::Terminal)));
+                }
+                if hit(i, Key::G) {
+                    acts.push(Act::Tool(t.id, (t.tool != Some(Tool::Git)).then_some(Tool::Git)));
+                }
+            }
+            if let Some(id) = shell {
+                // ⌘⇧D before ⌘D: hit() takes an extra Shift too
+                let down = if MAC { i.consume_key(Modifiers::MAC_CMD | Modifiers::SHIFT, Key::D) } else { i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::E) };
+                if down || hit(i, Key::D) {
+                    acts.push(Act::ShellSplit(id, down));
+                }
+            }
             if hit(i, Key::T) {
                 acts.push(Act::NewDlg(None));
             }
             if !MAC && i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Q) {
                 acts.push(Act::Quit);
             }
+            // what has the keyboard: the shell, else the diff shown, else the session
             if hit(i, Key::W) && let Some(s) = self.v.sel {
-                acts.push(Act::Close(s));
+                let diff = self.v.sel.and_then(|s| self.m.tabs.get(s)).map(|t| t.id).filter(|id| self.v.diffs.get(id).is_some_and(|d| d.front));
+                match (self.v.shell_focus, diff) {
+                    (Some(id), _) => acts.push(Act::ShellClose(vec![id])),
+                    (None, Some(id)) => {
+                        self.v.diffs.remove(&id);
+                        self.v.refocus_terminal();
+                    }
+                    // the Git window has it, not Claude's terminal above
+                    _ if !self.v.claude_focus && self.m.tabs[s].tool == Some(Tool::Git) => acts.push(Act::Tool(self.m.tabs[s].id, None)),
+                    _ => acts.push(Act::Close(s)),
+                }
             }
             if hit(i, Key::K) {
                 self.v.focus_search = true;
@@ -2584,12 +2878,138 @@ impl Draw<'_> {
         });
     }
 
+    /// The tool window's header: the tools, the shown one's tabs, its buttons.
+    fn tool_header(&mut self, ui: &mut egui::Ui, rect: Rect, acts: &mut Vec<Act>) {
+        let (pal, m) = (self.m.pal, self.m);
+        let Some(t) = self.v.sel.and_then(|s| m.tabs.get(s)) else { return };
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));
+        let inner = rect.shrink2(vec2(8.0, 0.0));
+        let mut r = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        r.spacing_mut().item_spacing.x = 4.0;
+        if toolwin::button(&mut r, Glyph::Minus, "Hide", true, false, &pal).clicked() {
+            acts.push(Act::Tool(t.id, None));
+        }
+        let (glyph, tip) = if t.tool_max { (Glyph::Restore, "Restore its height") } else { (Glyph::Maximize, "Maximize") };
+        if toolwin::button(&mut r, glyph, tip, true, false, &pal).clicked() {
+            acts.push(Act::ToolMax(t.id));
+        }
+        let shown = m.git.data.tab == t.id; // else another tab's, for the moment it takes to read this one's
+        if t.tool == Some(Tool::Git) && shown {
+            match gitui::repo(&mut r, &m.git.data, m.git_busy.as_deref(), &pal) {
+                Some(gitui::Ask::Repo(repo)) => acts.push(Act::GitRepo(t.id, Some(repo))),
+                Some(gitui::Ask::Push) => acts.extend(m.git.data.root.clone().map(Act::PushAsk)),
+                _ => {}
+            }
+        }
+        if t.tool == Some(Tool::Terminal) && let Some(p) = t.shells.focused() {
+            let (right, down) = if MAC { ("⌘D", "⌘⇧D") } else { ("Ctrl+Shift+D", "Ctrl+Shift+E") };
+            if toolwin::button(&mut r, Glyph::SplitDown, &format!("Split down ({down})"), true, false, &pal).clicked() {
+                acts.push(Act::ShellSplit(p.id, true));
+            }
+            if toolwin::button(&mut r, Glyph::SplitRight, &format!("Split right ({right})"), true, false, &pal).clicked() {
+                acts.push(Act::ShellSplit(p.id, false));
+            }
+        }
+        let left = Rect::from_min_max(inner.min, pos2(r.min_rect().left() - 6.0, inner.bottom()));
+        let mut l = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        l.set_clip_rect(left.intersect(ui.clip_rect()));
+        l.spacing_mut().item_spacing.x = 4.0;
+        for (tool, glyph, name, tip) in TOOLS {
+            if toolwin::switch(&mut l, glyph, name, &k(tip), t.tool == Some(tool), 26.0, &pal).clicked() && t.tool != Some(tool) {
+                acts.push(Act::Tool(t.id, Some(tool)));
+            }
+        }
+        toolwin::gap(&mut l, &pal);
+        l.spacing_mut().item_spacing.x = 0.0;
+        if t.tool == Some(Tool::Git) && let Some(root) = m.git.data.root.clone().filter(|_| shown) {
+            gitui::tabs(&mut l, &m.git.data, self.v.git.entry(root).or_default(), &pal);
+        }
+        if t.tool == Some(Tool::Terminal) {
+            for (n, g) in t.shells.groups.iter().enumerate() {
+                let panes = g.root.panes();
+                let name = panes.iter().find(|p| p.id == g.focus).map(|p| p.name()).unwrap_or_default();
+                let more = if panes.len() > 1 { panes.len().to_string() } else { String::new() };
+                let (r, close) = l.push_id(g.focus, |ui| toolwin::tab(ui, &name, None, &more, n == t.shells.sel, true, &pal)).inner;
+                if close {
+                    acts.push(Act::ShellClose(panes.iter().map(|p| p.id).collect()));
+                } else if r.clicked() {
+                    acts.push(Act::ShellSel(t.id, n));
+                }
+            }
+            l.add_space(4.0);
+            if toolwin::button(&mut l, Glyph::Plus, "New shell", true, false, &pal).clicked() {
+                acts.push(Act::ShellNew(t.id));
+            }
+        }
+    }
+
+    /// The Git window under its header.
+    fn git_window(&mut self, ui: &mut egui::Ui, area: Rect, acts: &mut Vec<Act>) {
+        let m = self.m;
+        let Some(t) = self.v.sel.and_then(|s| m.tabs.get(s)).filter(|t| t.id == m.git.data.tab) else { return };
+        let root = m.git.data.root.clone().unwrap_or_default();
+        let open = self.v.diffs.get(&t.id).filter(|d| d.front && d.root == root).map(|d| &d.of);
+        let look = gitui::Look { d: &m.git.data, open, busy: m.git_busy.as_deref(), pal: &m.pal, keys: self.v.esc_free };
+        let view = self.v.git.entry(root.clone()).or_default();
+        let (ask, dragged) = gitui::window(ui, area, &look, view, &mut self.v.ui.git);
+        if dragged {
+            self.v.save_ui();
+        }
+        match ask {
+            Some(gitui::Ask::Open(of)) => {
+                match self.v.diffs.get_mut(&t.id).filter(|d| d.root == root && d.of == of) {
+                    Some(d) => d.front = true,
+                    None => {
+                        self.v.diffs.insert(t.id, DiffView::new(root, of));
+                    }
+                }
+                self.v.drop_panes();
+                if t.tool_max {
+                    acts.push(Act::ToolMax(t.id)); // it is shown above
+                }
+                ui.memory_mut(|m| m.stop_text_input()); // Claude's terminal isn't drawn: Esc is the diff's
+            }
+            Some(gitui::Ask::Commit(what, push)) => acts.push(Act::Commit(root, what, push)),
+            Some(gitui::Ask::Push) => acts.push(Act::PushAsk(root)),
+            Some(gitui::Ask::Repo(r)) => acts.push(Act::GitRepo(t.id, Some(r))),
+            None => {}
+        }
+        // Esc with nothing over Claude's terminal: back to it
+        let free = self.v.esc_free && self.v.sel.is_some_and(|s| !self.v.covered(m, s)) && !self.v.dialog_open();
+        if esc_release(ui, &mut self.v.git_esc, free) {
+            self.v.refocus_terminal();
+        }
+    }
+
+    /// The tool window's top edge, to drag its height (kept).
+    fn tool_edge(&mut self, ui: &mut egui::Ui, area: Rect, top: f32) {
+        let line = Rect::from_min_max(pos2(area.left(), top), pos2(area.right(), top + 1.0));
+        let (at, done) = toolwin::bar(ui, egui::Id::unique("tool edge"), line, true, &self.m.pal);
+        if let Some(y) = at {
+            self.v.ui.tool_h = toolwin::height((area.bottom() - y).max(1.0), area.height());
+            ui.ctx().request_repaint();
+        }
+        if done {
+            self.v.save_ui();
+        }
+    }
+
     /// Returns true when "Restart" (into a new build) was clicked.
     fn status_bar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) -> bool {
         let pal = self.m.pal;
         let mut restart = false;
         ui.horizontal_centered(|ui| {
-            ui.add_space(10.0);
+            ui.add_space(6.0);
+            if let Some(t) = self.v.sel.map(|s| &self.m.tabs[s]) {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (tool, glyph, name, tip) in TOOLS {
+                    let on = t.tool == Some(tool);
+                    if toolwin::switch(ui, glyph, name, &k(tip), on, 20.0, &pal).clicked() {
+                        acts.push(Act::Tool(t.id, (!on).then_some(tool)));
+                    }
+                }
+                ui.add_space(4.0);
+            }
             ui.spacing_mut().item_spacing.x = 16.0;
             let t = |s: String, c: Color32| egui::RichText::new(s).size(11.5).color(c);
             ui.label(t(format!("{} terminal", self.m.tabs.len()), pal.fg_muted));
@@ -2597,10 +3017,20 @@ impl Draw<'_> {
             if waiting > 0 {
                 ui.label(t(format!("{waiting} waiting"), pal.wait));
             }
-            ui.label(t(k("Ctrl+Shift+B tree · Ctrl+Shift+K search · Ctrl+Shift+J next waiting · Ctrl+Shift+T new session · Alt+1–9 switch tab"), pal.fg_dim));
+            // the keys, where the window is wide enough for them
+            let keys = k("Ctrl+Shift+B tree · Ctrl+Shift+K search · Ctrl+Shift+J next waiting · Ctrl+Shift+T new session · Alt+1–9 switch tab");
+            let wide = ui.painter().layout_no_wrap(keys.clone(), FontId::proportional(11.5), pal.fg_dim).size().x;
+            if ui.available_width() > wide + 560.0 {
+                ui.label(t(keys, pal.fg_dim));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
                 self.token_chip(ui, acts);
+                if let Some(t) = self.v.sel.map(|s| &self.m.tabs[s]).filter(|t| t.id == self.m.git.data.tab)
+                    && gitui::status(ui, &self.m.git.data, &pal)
+                {
+                    acts.push(Act::Tool(t.id, (t.tool != Some(Tool::Git)).then_some(Tool::Git)));
+                }
                 ui.label(t(format!("{} sessions", self.m.sessions.len()), pal.fg_muted));
                 if self.m.update_ready {
                     let b = egui::Button::new(t("New build · Restart".into(), pal.accent)).fill(alpha(pal.accent, 0.14)).corner_radius(9.0);
@@ -3105,6 +3535,12 @@ const MAC: bool = cfg!(target_os = "macos");
 const LIGHTS_W: f32 = 78.0;
 const LIGHTS_H: f32 = 28.0;
 
+/// The tools of the tool window: icon, name, tooltip.
+const TOOLS: [(Tool, Glyph, &str, &str); 2] = [
+    (Tool::Terminal, Glyph::Terminal, "Terminal", "The session's own shells, in the folder Claude works in (Ctrl+`)"),
+    (Tool::Git, Glyph::Branch, "Git", "Log, diff and commit of the repo Claude works in (Ctrl+Shift+G)"),
+];
+
 /// Shortcut names in this platform's keys: on macOS ⌘ stands in for Ctrl+Shift and Alt.
 fn k(s: &str) -> String {
     if MAC { s.replace("Ctrl+Shift+", "⌘").replace("Alt+", "⌘").replace("Alt ", "⌘") } else { s.to_string() }
@@ -3161,6 +3597,17 @@ fn shell_for(cmd: &str) -> (String, Vec<String>) {
     (sh, vec!["-l".into(), "-c".into(), then])
 }
 
+/// The shell of the tool window: the user's, as their terminal app starts it (a login shell on macOS: its PATH comes from
+/// the profile, also when the app was started from Finder).
+fn plain_shell() -> (String, Vec<String>) {
+    let sh = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| if MAC { "/bin/zsh".into() } else { "/bin/bash".into() });
+    match (MAC, cs::fish_user()) {
+        (true, _) => (sh, vec!["-l".into()]),
+        (false, true) => ("fish".into(), vec![]),
+        (false, false) => (sh, vec![]),
+    }
+}
+
 /// Ctrl+Shift+key, or ⌘+key on macOS (extra Shift allowed: ⌘⇧T works too).
 fn hit(i: &mut egui::InputState, key: Key) -> bool {
     i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, key) || (MAC && i.consume_key(Modifiers::MAC_CMD, key))
@@ -3199,6 +3646,9 @@ impl App {
         }
         if demo {
             app.v.ui = UiPrefs {
+                git: gitui::Cols::default(),
+                drafts: HashMap::new(),
+                tool_h: std::env::var("CSA_TOOL_H").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
                 tree_hidden: std::env::var("CSA_TREE").as_deref() == Ok("hidden"),
                 machine_folded: std::env::var("CSA_MACHINE").as_deref() == Ok("folded"),
                 // CSA_FOLD=open,recent folds those sections
@@ -3240,6 +3690,27 @@ impl App {
                 let i = app.v.sel.unwrap_or(0);
                 app.v.sel = Some(i);
                 app.v.open_log(&app.m, i, &cc.egui_ctx);
+            }
+            // screenshots of the tool window: CSA_TOOL=terminal|git, CSA_SPLIT=N (N more shells: right, down, right…), CSA_TOOL_MAX=1
+            let tool = match std::env::var("CSA_TOOL").as_deref() {
+                Ok("terminal") => Some(Tool::Terminal),
+                Ok("git") => Some(Tool::Git),
+                _ => None,
+            };
+            if let Some(id) = app.v.sel.and_then(|s| app.m.tabs.get(s)).map(|t| t.id).filter(|_| tool.is_some()) {
+                app.apply(&cc.egui_ctx, vec![Act::Tool(id, tool)]);
+                for n in 0..std::env::var("CSA_SPLIT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) {
+                    let last = app.m.tabs.iter().find(|t| t.id == id).and_then(|t| t.shells.focused()).map(|p| p.id);
+                    app.apply(&cc.egui_ctx, last.map(|p| Act::ShellSplit(p, n % 2 == 1)).into_iter().collect());
+                }
+                // CSA_REPO=path: the Git window's repo; CSA_GIT=local: its Local Changes; CSA_DIFF=1: the first file's diff
+                if let (Ok(r), Some(t)) = (std::env::var("CSA_REPO"), app.m.tabs.iter_mut().find(|t| t.id == id)) {
+                    app.v.git.insert(r.clone(), GitView::on(std::env::var("CSA_GIT").as_deref() == Ok("local"), std::env::var_os("CSA_DIFF").is_some()));
+                    t.git_pick = Some(r);
+                }
+                if std::env::var_os("CSA_TOOL_MAX").is_some() {
+                    app.apply(&cc.egui_ctx, vec![Act::ToolMax(id)]);
+                }
             }
             if let (Ok(q), Some(t)) = (std::env::var("CSA_PICK"), app.m.tabs.first()) {
                 let title = app.m.tab_title(t);
@@ -3318,24 +3789,38 @@ impl App {
             // the other saved tabs are resumed as before
             let mut kept = app.m.keeper.get().and_then(|k| k.adopt().map_err(|e| eprintln!("claude-sessions: adopting sessions: {e}")).ok()).unwrap_or_default();
             app.m.next_id = kept.iter().map(|a| a.tab).chain(saved.iter().map(|s| s.tab)).max().unwrap_or(0) + 1;
-            for s in saved {
+            let shell_sids: Vec<u64> = saved.iter().flat_map(|s| s.window.shells.sids()).collect();
+            for mut s in saved {
                 if let Some(i) = s.sid.and_then(|sid| kept.iter().position(|a| a.sid == sid)) {
                     let a = kept.remove(i);
                     // a fresh "New session" tab (Claude never started): drop its shell instead of bringing
                     // it back — it would show every launch, only to be closed by hand
-                    if s.session.is_none() && !s.seen {
+                    if s.session.is_none() && !s.seen && s.window.shells.is_empty() {
                         if let Some(k) = *app.m.keeper.get() {
                             k.close(a.sid);
                         }
                         continue;
                     }
-                    app.take_back(&cc.egui_ctx, a, Some(s));
+                    app.take_back(&cc.egui_ctx, a, Some(s), &mut kept);
                 } else if s.session.is_some() && Path::new(&s.cwd).is_dir() {
+                    let (window, n) = (std::mem::take(&mut s.window), app.m.tabs.len());
                     app.open_as(&cc.egui_ctx, s.cwd, s.session, false, s.account);
+                    if app.m.tabs.len() > n {
+                        // its shells may have outlived its claude's
+                        app.window_back(&cc.egui_ctx, n, window, &mut kept);
+                    }
                 }
             }
+            // a shell whose tab didn't come back has no place
+            kept.retain(|a| {
+                let shell = shell_sids.contains(&a.sid);
+                if shell && let Some(k) = *app.m.keeper.get() {
+                    k.close(a.sid);
+                }
+                !shell
+            });
             for a in kept {
-                app.take_back(&cc.egui_ctx, a, None); // opened just before a crash, not saved yet
+                app.take_back(&cc.egui_ctx, a, None, &mut vec![]); // opened just before a crash, not saved yet
             }
             crate::ptyd::clear_snapshots();
             let taken: Vec<u64> = app.m.tabs.iter().filter(|t| t.sid.is_some()).map(|t| t.id).collect();
@@ -3389,7 +3874,7 @@ impl App {
 
     fn save_tabs(&self) {
         let Some(path) = &self.m.out.tabs_file else { return };
-        let saved: Vec<Saved> = self.m.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid, seen: t.claude_seen, account: t.account.clone(), started_with: t.started_with.clone(), started_key: t.started_key.clone() }).collect();
+        let saved: Vec<Saved> = self.m.tabs.iter().map(|t| Saved { cwd: t.cwd.clone(), session: t.session.clone(), tab: t.id, sid: t.sid, seen: t.claude_seen, account: t.account.clone(), started_with: t.started_with.clone(), started_key: t.started_key.clone(), window: SavedWindow { shells: t.shells.saved(|p| Some((p.sid?, p.cwd.clone()))), tool: t.tool, tool_max: t.tool_max, git_pick: t.git_pick.clone() } }).collect();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         if let Ok(b) = serde_json::to_vec_pretty(&saved) {
             let _ = std::fs::write(path, b);
@@ -3436,7 +3921,7 @@ impl App {
         match self.spawn_tab(ctx, id, &cwd, &cmd) {
             Ok((term, sid)) => {
                 let opened = term::clock();
-                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, failed: false, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, changed_ms: 0, started_key: self.m.tokens.key_of(&shown), account: shown, started_with: Some(label), reopening: None });
+                self.m.tabs.push(Tab { id, sid, cwd, session: resume, term, state: State::Idle, attention: false, notified: false, demo_title: None, failed: false, started: false, claude_seen: false, opened, loaded: false, bg: vec![], crons: 0, changed_ms: 0, started_key: self.m.tokens.key_of(&shown), account: shown, started_with: Some(label), reopening: None, shells: Shells::default(), tool: None, tool_max: false, in_shell: false, git_pick: None, git_at: None });
                 if select || self.v.sel.is_none() {
                     self.v.sel = Some(self.m.tabs.len() - 1);
                 }
@@ -3455,15 +3940,161 @@ impl App {
             env.insert("PATH".into(), path);
         }
         let (shell, args) = self.m.out.tab_program(cmd);
-        match self.m.keeper.get().map(|k| Terminal::spawn_kept(k, id, ctx, &shell, &args, cwd, env.clone())) {
+        self.spawn(ctx, id, cwd, &shell, &args, env)
+    }
+
+    /// `program` on a terminal for `id` (a tab, or a shell of one).
+    fn spawn(&mut self, ctx: &egui::Context, id: u64, cwd: &str, shell: &str, args: &[String], env: HashMap<String, String>) -> Result<(Terminal, Option<u64>), String> {
+        match self.m.keeper.get().map(|k| Terminal::spawn_kept(k, id, ctx, shell, args, cwd, env.clone())) {
             Some(Ok((term, sid))) => Ok((term, Some(sid))),
             other => {
                 if let Some(Err(e)) = other {
                     eprintln!("claude-sessions: the PTY keeper couldn't start the tab ({e}); running it inside the app");
                 }
-                Terminal::spawn(ctx, &shell, &args, cwd, env).map(|t| (t, None)).map_err(|e| e.to_string())
+                Terminal::spawn(ctx, shell, args, cwd, env).map(|t| (t, None)).map_err(|e| e.to_string())
             }
         }
+    }
+
+    /// What the Git window, a diff and the status bar show of tab `i`'s repo, for the reader.
+    fn git_want(&self, i: usize) -> git::Want {
+        let (t, d) = (&self.m.tabs[i], &self.m.git.data);
+        let pick = t.git_pick.clone().or_else(|| t.git_at.clone());
+        // what is picked in the repo shown: not asked of another one
+        let root = d.root.as_ref().filter(|r| d.tab == t.id && pick.as_ref().is_none_or(|p| p == *r));
+        let view = root.and_then(|r| self.v.git.get(r));
+        let diff = self.v.diffs.get(&t.id).filter(|x| x.front && Some(&x.root) == root);
+        let others = (0..self.m.tabs.len()).filter(|&k| k != i).flat_map(|k| self.m.repos(k).iter().chain([&self.m.tabs[k].cwd]));
+        git::Want {
+            tab: t.id,
+            repos: self.m.repos(i).to_vec(),
+            cwd: t.cwd.clone(),
+            others: others.cloned().collect(),
+            pick,
+            open: t.tool == Some(Tool::Git) || diff.is_some(),
+            commit: view.and_then(GitView::wants_commit),
+            diff: diff.map(|x| x.of.clone()),
+            path: view.map(|v| v.wants_path().to_string()).unwrap_or_default(),
+        }
+    }
+
+    /// Git at work for a repo, on a thread of its own, one thing at a time; git_done takes its answer.
+    fn git_run(&mut self, ctx: &egui::Context, what: &'static str, root: String, f: impl FnOnce(&cs::Blocking) -> GitDone + Send + 'static) {
+        if let Some(busy) = &self.m.git_busy {
+            return self.v.toast(format!("Git is busy: {busy}"), ctx);
+        }
+        self.v.git.entry(root.clone()).or_default().failed = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = ctx.clone();
+        cs::Blocking::spawn(move |b| {
+            let _ = tx.send(f(b));
+            c.request_repaint();
+        });
+        *self.m.git_job.get() = Some(GitJob { rx, root });
+        self.m.git_busy = Some(what.into());
+    }
+
+    /// A commit or a push that ended: said, and what comes next.
+    fn git_done(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(job) = self.m.git_job.get() else { return };
+        let done = match job.rx.try_recv() {
+            Ok(d) => Some(d),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None, // its thread died
+        };
+        let root = std::mem::take(&mut job.root);
+        *self.m.git_job.get() = None;
+        self.m.git_busy = None;
+        self.m.git.refresh();
+        let v = self.v.git.entry(root.clone()).or_default();
+        let (mut said, mut plan) = (None, None);
+        match done {
+            Some(GitDone::Commit(what, Ok(hash), then)) => {
+                v.committed(&what);
+                said = Some(format!("Committed {}", hash.get(..8).unwrap_or(&hash)));
+                plan = then;
+            }
+            Some(GitDone::Commit(_, Err(e), _)) => {
+                said = Some("Nothing was committed: the Git window says why".into());
+                v.failed(e);
+            }
+            Some(GitDone::Plan(p)) => plan = Some(p),
+            Some(GitDone::Moved(branch, p)) => {
+                said = Some(format!("{branch} has changed since: this is what a push sends now"));
+                plan = Some(p);
+            }
+            Some(GitDone::Push(p, Ok(()))) => said = Some(format!("Pushed to {}/{}", p.remote, p.to)),
+            Some(GitDone::Push(_, Err(e))) => {
+                said = Some("The push didn't go through: the Git window says why".into());
+                v.failed(e);
+            }
+            None => said = Some("Git ended without an answer".into()),
+        }
+        match plan {
+            Some(Ok(p)) if p.commits.is_empty() && !p.new => said = Some(format!("Nothing to push: {}/{} has it all", p.remote, p.to)),
+            Some(Ok(p)) => self.v.push_ask = Some((root, p)),
+            Some(Err(e)) => said = Some(said.map_or(e.clone(), |s| format!("{s}. Not pushed: {e}"))),
+            None => {}
+        }
+        if let Some(t) = said {
+            self.v.toast(t, ctx);
+        }
+    }
+
+    /// A shell for the tool window, in `cwd`. It carries no CLAUDE_SESSIONS_TAB: a claude started in it isn't the tab's.
+    fn new_shell(&mut self, ctx: &egui::Context, cwd: String) -> Option<Pane> {
+        let id = self.m.next_id;
+        self.m.next_id += 1;
+        let (shell, args) = self.m.out.shell_program(&cwd);
+        match self.spawn(ctx, id, &cwd, &shell, &args, HashMap::new()) {
+            Ok((term, sid)) => Some(Pane { id, sid, cwd, term, job: None }),
+            Err(e) => {
+                self.v.toast(format!("couldn't start a shell: {e}"), ctx);
+                None
+            }
+        }
+    }
+
+    /// Tab `i` gets one more shell, in a tab of its own of the tool window.
+    fn add_shell(&mut self, ctx: &egui::Context, i: usize) {
+        let dir = self.m.shell_dir(i);
+        if let Some(p) = self.new_shell(ctx, dir) {
+            let t = &mut self.m.tabs[i];
+            t.shells.add(p);
+            t.tool = Some(Tool::Terminal);
+            t.in_shell = true;
+        }
+    }
+
+    /// Shell `id` leaves its tab's tool window, which goes with its last one.
+    fn close_shell(&mut self, id: u64) {
+        let Some((i, _)) = self.m.shell(id) else { return };
+        let t = &mut self.m.tabs[i];
+        let Some(p) = t.shells.remove(id) else { return };
+        if t.shells.is_empty() && t.tool == Some(Tool::Terminal) {
+            (t.tool, t.tool_max) = (None, false);
+        }
+        // the keyboard goes on to the next one, or to Claude; one that ends elsewhere leaves it where it is
+        if self.v.shell_focus == Some(id) {
+            self.v.refocus_terminal();
+        }
+        self.end_shell(p);
+        self.save_tabs();
+    }
+
+    /// Tab `i`'s maximized tool window back to its height: what is asked for is shown above it.
+    fn shrink_tool(&mut self, i: usize) {
+        if let Some(t) = self.m.tabs.get_mut(i) {
+            t.tool_max = false;
+        }
+    }
+
+    fn end_shell(&mut self, p: Pane) {
+        if let (Some(k), Some(sid)) = (*self.m.keeper.get(), p.sid) {
+            k.close(sid);
+        }
+        // inside the app: dropping it hangs the shell up
     }
 
     /// Tab `i` started again on `account`, in two steps so two claudes never write one transcript: here its claude is
@@ -3521,7 +4152,10 @@ impl App {
                     self.v.sub_open.remove(&old);
                     self.v.sub_more.remove(&old);
                     let started_key = self.m.tokens.key_of(&shown);
-                    let mut tab = Tab { id, sid, cwd, session, term, state: State::Idle, attention: false, notified: false, demo_title: None, failed: false, started: false, claude_seen: false, opened: term::clock(), loaded: false, bg: vec![], crons: 0, changed_ms: 0, account: shown, started_with: Some(label), started_key, reopening: None };
+                    // its shells go on: only its claude started again
+                    let old_tab = &mut self.m.tabs[i];
+                    let (shells, tool, tool_max, git_pick) = (std::mem::take(&mut old_tab.shells), old_tab.tool, old_tab.tool_max, old_tab.git_pick.take());
+                    let mut tab = Tab { id, sid, cwd, session, term, state: State::Idle, attention: false, notified: false, demo_title: None, failed: false, started: false, claude_seen: false, opened: term::clock(), loaded: false, bg: vec![], crons: 0, changed_ms: 0, account: shown, started_with: Some(label), started_key, reopening: None, shells, tool, tool_max, in_shell: false, git_pick, git_at: None };
                     tab.term.focus_next = self.v.sel == Some(i);
                     self.m.tabs[i] = tab;
                     self.save_tabs();
@@ -3684,7 +4318,7 @@ impl App {
     fn request_close(&mut self, i: usize) {
         let Some(t) = self.m.tabs.get(i) else { return };
         // Claude mid-turn, or background work (a server, a training run, agents) the tab's processes carry
-        if t.at_stake().is_some() && !self.m.demo {
+        if t.would_end().is_some() && !self.m.demo {
             self.v.close_ask = Some(t.id);
         } else {
             self.close(i);
@@ -3696,9 +4330,20 @@ impl App {
             return;
         }
         self.hang_up(i);
-        self.m.tabs.remove(i); // a terminal inside the app: dropping it hangs up the shell and claude
+        let t = self.m.tabs.remove(i); // a terminal inside the app: dropping it hangs up the shell and claude
+        self.end_shells(t);
         self.v.sel = if self.m.tabs.is_empty() { None } else { Some(i.min(self.m.tabs.len() - 1)) };
         self.save_tabs();
+    }
+
+    /// The shells of a closed tab end with it.
+    fn end_shells(&mut self, mut t: Tab) {
+        let shells = std::mem::take(&mut t.shells);
+        for sid in shells.panes().iter().filter_map(|p| p.sid) {
+            if let Some(k) = *self.m.keeper.get() {
+                k.close(sid);
+            }
+        }
     }
 
     /// A tab kept by the keeper ends when the keeper hangs it up: dropping the terminal only lets go of it.
@@ -3710,7 +4355,8 @@ impl App {
 
     /// Takes a session the app before left with the keeper back into a tab, with the screen and state it
     /// saved when it restarted (none after a crash: the program redraws, the hooks tell the state again).
-    fn take_back(&mut self, ctx: &egui::Context, a: crate::ptyd::Adopted, saved: Option<Saved>) {
+    /// `kept`: what else the keeper held; the tab's shells are taken out of it.
+    fn take_back(&mut self, ctx: &egui::Context, a: crate::ptyd::Adopted, mut saved: Option<Saved>, kept_shells: &mut Vec<crate::ptyd::Adopted>) {
         let snap = crate::ptyd::load_snapshot(a.sid);
         let kept: Kept = snap.as_ref().and_then(|(s, _)| serde_json::from_value(s.tab.clone()).ok()).unwrap_or_default();
         let term = match Terminal::adopt(ctx, a.pty, snap.as_ref().map(|(s, screen)| (s, screen.as_slice()))) {
@@ -3723,6 +4369,7 @@ impl App {
                 return;
             }
         };
+        let window = saved.as_mut().map(|s| std::mem::take(&mut s.window)).unwrap_or_default();
         let cwd = saved.as_ref().map(|s| s.cwd.clone()).filter(|c| !c.is_empty()).unwrap_or(kept.cwd);
         let (account, started_with, started_key) = saved.as_ref().map(|s| (s.account.clone(), s.started_with.clone(), s.started_key.clone())).unwrap_or_default();
         let session = saved.and_then(|s| s.session).or(kept.session);
@@ -3752,12 +4399,45 @@ impl App {
             started_with,
             started_key,
             reopening: None,
+            shells: Shells::default(),
+            tool: None,
+            tool_max: false,
+            in_shell: false,
+            git_pick: None,
+            git_at: None,
         });
+        self.window_back(ctx, self.m.tabs.len() - 1, window, kept_shells);
+    }
+
+    /// Tab `i`'s tool window as the app before left it: its shells, those the keeper still holds (`kept`), in their places.
+    fn window_back(&mut self, ctx: &egui::Context, i: usize, window: SavedWindow, kept: &mut Vec<crate::ptyd::Adopted>) {
+        let shells = Shells::restore(window.shells, |sid, cwd| {
+            let a = kept.remove(kept.iter().position(|a| a.sid == sid)?);
+            let snap = crate::ptyd::load_snapshot(sid);
+            match Terminal::adopt(ctx, a.pty, snap.as_ref().map(|(s, screen)| (s, screen.as_slice()))) {
+                Ok(mut term) => {
+                    term.focus_next = false;
+                    Some(Pane { id: a.tab, sid: Some(sid), cwd, term, job: None })
+                }
+                Err(e) => {
+                    eprintln!("claude-sessions: couldn't take shell {sid} back: {e}");
+                    None
+                }
+            }
+        });
+        let t = &mut self.m.tabs[i];
+        t.tool = window.tool.filter(|t| *t != Tool::Terminal || !shells.is_empty());
+        t.tool_max = window.tool_max && t.tool.is_some();
+        t.git_pick = window.git_pick;
+        t.shells = shells;
     }
 
     /// Restart into the new build, the sessions kept: each tab's screen and state are saved for the new app,
     /// the window closes, and main() asks the keeper to keep the sessions and runs the new binary.
     fn restart(&mut self, ctx: &egui::Context) {
+        if let Some(busy) = self.m.git_writes() {
+            return self.v.toast(format!("Git is still at work: {busy} Restart when it's done"), ctx);
+        }
         for t in &mut self.m.tabs {
             let Some(sid) = t.sid else { continue };
             // nothing read after the snapshot may be lost: the new app reads on from where this one stopped
@@ -3778,9 +4458,15 @@ impl App {
             let snap = crate::ptyd::Snapshot { cols, lines, title: t.term.title.clone(), tab: serde_json::to_value(kept).unwrap_or_default() };
             crate::ptyd::save_snapshot(sid, &snap, &screen);
         }
+        for p in self.m.tabs.iter_mut().flat_map(|t| t.shells.panes_mut()) {
+            let Some(sid) = p.sid else { continue };
+            p.term.stop_reading();
+            let (cols, lines, screen) = p.term.snapshot();
+            crate::ptyd::save_snapshot(sid, &crate::ptyd::Snapshot { cols, lines, title: p.term.title.clone(), tab: Default::default() }, &screen);
+        }
         self.save_tabs();
         crate::ptyd::RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.m.allow_quit = true;
+        self.leave();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -3924,13 +4610,21 @@ impl App {
                 Act::Select(i) => {
                     if i < self.m.tabs.len() {
                         self.v.sel = Some(i);
-                        self.m.tabs[i].term.focus_next = true;
+                        if let Some(d) = self.v.diffs.get_mut(&self.m.tabs[i].id) {
+                            d.front = false; // it stays in its tab beside Claude's
+                        }
+                        if self.m.tabs[i].tool_max {
+                            self.v.refocus_terminal(); // Claude's isn't shown
+                        } else {
+                            self.m.tabs[i].term.focus_next = true;
+                        }
                         // its terminal, also when it is the tab whose log (or a task) was shown
                         self.v.drop_panes();
                     }
                 }
                 Act::Close(i) => self.request_close(i),
                 Act::Log(i) => {
+                    self.shrink_tool(i);
                     self.v.open_log(&self.m, i, ctx);
                     // the terminal under the log isn't drawn: nothing holds the keyboard, and Esc is the log's
                     if self.v.log_covers(&self.m, i) {
@@ -3987,6 +4681,7 @@ impl App {
                 Act::Quit => self.quit_for_real(ctx),
                 Act::Task(i, tool_use) => {
                     if i < self.m.tabs.len() {
+                        self.shrink_tool(i);
                         self.v.sel = Some(i);
                         self.v.open_task(&self.m, i, tool_use);
                         // the terminal under it isn't drawn: nothing holds the keyboard, and Esc is the view's
@@ -4051,7 +4746,7 @@ impl App {
                     Err(e) => self.v.toast(format!("Couldn't kill “{}”: {e}", p.name), ctx),
                 },
                 Act::QuitNow => {
-                    self.m.allow_quit = true;
+                    self.leave();
                     #[cfg(target_os = "macos")]
                     quit_guard::ALLOW.store(true, std::sync::atomic::Ordering::Relaxed);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -4073,6 +4768,106 @@ impl App {
                 Act::SwitchMachine(name) => self.start_switch(ctx, name),
                 Act::ReopenStale => self.reopen_stale(ctx),
                 Act::AddToken(name, token) => self.add_token(ctx, name, token),
+                Act::Tool(id, tool) => {
+                    let Some(i) = self.m.tabs.iter().position(|t| t.id == id) else { continue };
+                    let t = &mut self.m.tabs[i];
+                    if t.tool != Some(Tool::Git) {
+                        t.git_at = None; // opened anew: on the repo Claude works in now
+                    }
+                    t.tool = tool;
+                    t.in_shell = tool == Some(Tool::Terminal);
+                    if tool.is_none() {
+                        t.tool_max = false;
+                    }
+                    if tool == Some(Tool::Terminal) && t.shells.is_empty() {
+                        t.tool = None; // until a shell has started
+                        self.add_shell(ctx, i);
+                    }
+                    self.v.refocus_terminal();
+                    self.save_tabs();
+                }
+                Act::ToolMax(id) => {
+                    if let Some(t) = self.m.tabs.iter_mut().find(|t| t.id == id && t.tool.is_some()) {
+                        t.tool_max = !t.tool_max;
+                        self.v.refocus_terminal();
+                        self.save_tabs();
+                    }
+                }
+                Act::ShellNew(id) => {
+                    if let Some(i) = self.m.tabs.iter().position(|t| t.id == id) {
+                        self.add_shell(ctx, i);
+                        self.save_tabs();
+                    }
+                }
+                Act::ShellSplit(id, down) => {
+                    let Some((i, p)) = self.m.shell(id) else { continue };
+                    let dir = p.term.cwd().unwrap_or_else(|| p.cwd.clone());
+                    if let Some(new) = self.new_shell(ctx, dir) {
+                        self.m.tabs[i].in_shell = true;
+                        if let Err(p) = self.m.tabs[i].shells.split(id, down, new) {
+                            self.end_shell(p);
+                        }
+                    }
+                    self.save_tabs();
+                }
+                Act::ShellClose(ids) => {
+                    let mut busy = false;
+                    for p in self.m.tabs.iter_mut().flat_map(|t| t.shells.panes_mut()).filter(|p| ids.contains(&p.id)) {
+                        p.job = p.term.job(); // as it is now, not a second ago
+                        busy |= p.job.is_some();
+                    }
+                    if busy {
+                        self.v.shell_ask = Some(ids);
+                    } else {
+                        ids.into_iter().for_each(|id| self.close_shell(id));
+                    }
+                }
+                Act::ShellCloseNow(ids) => ids.into_iter().for_each(|id| self.close_shell(id)),
+                Act::ShellSel(id, n) => {
+                    let Some(t) = self.m.tabs.iter_mut().find(|t| t.id == id) else { continue };
+                    let Some(focus) = t.shells.groups.get(n).map(|g| g.focus) else { continue };
+                    t.shells.focus(focus);
+                    t.in_shell = true;
+                    self.v.refocus_terminal();
+                    self.save_tabs();
+                }
+                Act::GitRepo(id, repo) => {
+                    let Some(i) = self.m.tabs.iter().position(|t| t.id == id) else { continue };
+                    // the one Claude works in: followed again
+                    let newest = self.m.repos(i).first().cloned();
+                    let t = &mut self.m.tabs[i];
+                    t.git_pick = repo.filter(|r| Some(r) != newest.as_ref());
+                    t.git_at = None;
+                }
+                Act::Commit(root, what, push) => {
+                    let r = root.clone();
+                    self.git_run(ctx, "Committing…", root, move |b| {
+                        let done = git::commit(b, &r, &what);
+                        let plan = (push && done.is_ok()).then(|| git::push_plan(b, &r));
+                        GitDone::Commit(what, done, plan)
+                    });
+                }
+                Act::PushAsk(root) => {
+                    let r = root.clone();
+                    self.git_run(ctx, READING, root, move |b| GitDone::Plan(git::push_plan(b, &r)));
+                }
+                Act::PushNow(root, plan) => {
+                    let r = root.clone();
+                    self.git_run(ctx, "Pushing…", root, move |b| {
+                        if git::moved(b, &r, &plan) {
+                            return GitDone::Moved(plan.branch, git::push_plan(b, &r));
+                        }
+                        let done = git::push(b, &r, &plan);
+                        GitDone::Push(plan, done)
+                    });
+                }
+                Act::ShellBar(id, path, at) => {
+                    let Some(t) = self.m.tabs.iter_mut().find(|t| t.id == id) else { continue };
+                    let sel = t.shells.sel;
+                    if let Some(g) = t.shells.groups.get_mut(sel) {
+                        g.root.set_at(&path, at);
+                    }
+                }
                 Act::Scroll(s, dir) => {
                     if let Some(t) = self.m.tabs.get_mut(s) {
                         t.term.scroll(dir);
@@ -4136,7 +4931,7 @@ impl App {
                 };
                 // CSA_REOPENING=1: the first tab waiting for its claude to end, on the login account
                 let reopening = (k == 0 && std::env::var_os("CSA_REOPENING").is_some()).then(|| Reopening { account: Account::Login, since: term::clock(), told: false });
-                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, failed: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, changed_ms: 0, account, started_with, started_key, reopening });
+                self.m.tabs.push(Tab { id, sid: None, cwd, session: sid, term, state, attention: state == State::Waiting, notified: false, failed: false, demo_title: Some(title), started: true, claude_seen: false, opened: 0.0, loaded: false, bg, crons: 0, changed_ms: 0, account, started_with, started_key, reopening, shells: Shells::default(), tool: None, tool_max: false, in_shell: false, git_pick: None, git_at: None });
             }
         }
         // screenshots of another tab's details: CSA_SEL=N (from 0)
@@ -4435,7 +5230,7 @@ fn pick_row(ui: &mut egui::Ui, pal: &Palette, on: Option<bool>, title: &str, sub
 /// A dialog's action button (Quit, Delete, Add, Open…): white text on a solid green, darker under the pointer.
 /// Add it to `ui` right away: the pointer is read from the last frame's response of the next widget there, as egui
 /// itself styles a button (a set fill replaces egui's hover look).
-fn cta(ui: &egui::Ui, pal: &Palette, text: impl Into<String>) -> egui::Button<'static> {
+pub(crate) fn cta(ui: &egui::Ui, pal: &Palette, text: impl Into<String>) -> egui::Button<'static> {
     let over = ui.ctx().read_response(ui.next_auto_id()).is_some_and(|r| r.hovered());
     let fill = if over { pal.cta_hover } else { pal.cta };
     egui::Button::new(egui::RichText::new(text).color(Color32::WHITE)).fill(fill).stroke(Stroke::new(1.0, fill))
@@ -4447,15 +5242,23 @@ pub(crate) fn plain(pal: &Palette, text: impl Into<String>) -> egui::Button<'sta
     egui::Button::new(text.into()).stroke(Stroke::new(1.0, pal.guide))
 }
 
-/// A confirmation: title, body, a muted hint, then Cancel and the action (focused, so Enter confirms; `safe`: Cancel
-/// is, so Enter keeps things as they are). Some(true) = confirmed, Some(false) = cancelled (Cancel, Esc, a click
-/// outside), None = still open.
+/// What Enter (and Space) does in a `confirm`.
+enum Enter {
+    Confirms,
+    /// keeps things as they are
+    Cancels,
+    /// it comes up by itself, maybe while the person is typing to Claude
+    Nothing,
+}
+
+/// A confirmation: title, body, a muted hint, then Cancel and the action. Some(true) = confirmed, Some(false) =
+/// cancelled (Cancel, Esc, a click outside), None = still open.
 #[allow(clippy::too_many_arguments)]
-fn confirm(ctx: &egui::Context, pal: &Palette, id: &str, title: &str, body: &str, hint: &str, action: &str, safe: bool) -> Option<bool> {
+fn confirm(ctx: &egui::Context, pal: &Palette, id: &str, title: &str, body: &str, hint: &str, action: &str, enter: Enter) -> Option<bool> {
     let mut answer = None;
     let resp = egui::Modal::new(egui::Id::unique(("confirm", id))).show(ctx, |ui| {
         ui.set_width(420.0);
-        ui.label(egui::RichText::new(title).size(15.0).color(pal.fg_strong));
+        let head = ui.add(egui::Label::new(egui::RichText::new(title).size(15.0).color(pal.fg_strong)).sense(Sense::focusable_noninteractive()));
         ui.add_space(4.0);
         ui.label(egui::RichText::new(body).color(pal.fg));
         ui.label(egui::RichText::new(hint).size(12.0).color(pal.fg_muted));
@@ -4463,8 +5266,14 @@ fn confirm(ctx: &egui::Context, pal: &Palette, id: &str, title: &str, body: &str
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let go = ui.add(cta(ui, pal, action).min_size(vec2(72.0, 26.0)));
             let cancel = ui.add(plain(pal, "Cancel").min_size(vec2(72.0, 26.0)));
-            // a button holds the keyboard focus: Enter presses it, and the terminal under the dialog gets no keys
-            if safe { cancel.request_focus() } else { go.request_focus() }
+            // something in it holds the keyboard focus: the terminal under the dialog gets no keys
+            match enter {
+                Enter::Confirms => go.request_focus(),
+                Enter::Cancels => cancel.request_focus(),
+                // until Tab goes to a button
+                Enter::Nothing if go.has_focus() || cancel.has_focus() || head.has_focus() => {}
+                Enter::Nothing => head.request_focus(),
+            }
             if go.clicked() {
                 answer = Some(true);
             }
@@ -4700,7 +5509,13 @@ impl App {
     /// Show the "Quit?" dialog, bringing the window back if it is minimized or behind others
     /// Tabs whose Claude is working or whose background jobs run: quitting would stop them.
     fn running(&self) -> usize {
-        if self.m.demo { 0 } else { self.m.tabs.iter().filter(|t| t.at_stake().is_some()).count() }
+        if self.m.demo { 0 } else { self.m.tabs.iter().filter(|t| t.would_end().is_some()).count() + usize::from(self.m.git_writes().is_some()) }
+    }
+
+    /// The app may end now: what is being written is kept for the next one.
+    fn leave(&mut self) {
+        self.v.save_ui();
+        self.m.allow_quit = true;
     }
 
     /// The tray's Quit or Ctrl+Shift+Q: the app ends (closing the window only hides it), asking first while
@@ -4709,7 +5524,7 @@ impl App {
         if self.running() > 0 {
             self.ask_quit(ctx);
         } else {
-            self.m.allow_quit = true;
+            self.leave();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -4729,6 +5544,10 @@ impl App {
         crate::tray::set_window(Some(ctx));
         for t in &mut self.m.tabs {
             t.term.rebind(Some(ctx));
+            for p in t.shells.panes_mut() {
+                p.term.rebind(Some(ctx));
+                p.term.focus_next = false;
+            }
         }
         self.m.hiding = false;
         self.v.refocus_terminal();
@@ -4746,6 +5565,10 @@ impl App {
         for t in &mut self.m.tabs {
             t.term.rebind(None);
             t.term.set_shown(false);
+            for p in t.shells.panes_mut() {
+                p.term.rebind(None);
+                p.term.set_shown(false);
+            }
         }
         // stands in for the window's: what is sent to it (repaints, viewport commands) goes nowhere
         let ctx = egui::Context::default();
@@ -4753,7 +5576,7 @@ impl App {
             match crate::tray::wait(std::time::Duration::from_millis(500)) {
                 Some(crate::tray::Ask::Show) => return true,
                 Some(crate::tray::Ask::Quit) if self.running() == 0 => {
-                    self.m.allow_quit = true;
+                    self.leave();
                     return false;
                 }
                 // Claude is working somewhere: ask in the window
@@ -4857,14 +5680,20 @@ impl App {
     }
 
     /// The selected tab's terminal (or a hint with no tab), and files dropped on it pasted as their paths.
-    fn term_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+    fn term_panel(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(self.m.tpal.bg)).show(ui, |ui| {
             let font = theme::mono(self.m.term_font);
             let bold = theme::mono_bold(self.m.term_font);
             match self.v.sel {
                 Some(s) if s < self.m.tabs.len() => {
                     let tpal = &self.m.tpal;
-                    let rect = self.m.tabs[s].term.ui(ui, &font, &bold, tpal, self.m.term_thicken).rect;
+                    let r = self.m.tabs[s].term.ui(ui, &font, &bold, tpal, self.m.term_thicken);
+                    self.v.claude_focus = r.has_focus();
+                    if r.has_focus() {
+                        self.m.tabs[s].in_shell = false;
+                        self.v.shell_focus = None; // it took it from a shell drawn before it in this frame
+                    }
+                    let rect = r.rect;
                     if !self.m.tabs[s].loaded || self.m.tabs[s].reopening.is_some() {
                         self.loading(ui, rect, &self.m.tabs[s], &font);
                     }
@@ -4873,20 +5702,6 @@ impl App {
                     let r = ui.max_rect();
                     ui.painter().text(r.center(), Align2::CENTER_CENTER, k("Pick a session on the left, or Ctrl+Shift+T for a new one"), FontId::proportional(14.0), pal.fg_dim);
                 }
-            }
-            // files dropped from the file manager → their paths, quoted, into the terminal
-            let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-            if hovering {
-                let r = ui.max_rect().shrink(12.0);
-                ui.painter().rect_filled(r, 10.0, alpha(pal.accent, 0.14));
-                ui.painter().rect_stroke(r, 10.0, Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Drop to paste the path into the terminal", FontId::proportional(16.0), pal.fg_strong);
-            }
-            let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().to_string()).collect());
-            if !dropped.is_empty() && let Some(s) = self.v.sel {
-                let quoted: Vec<String> = dropped.iter().map(|p| format!("'{}'", p.replace('\'', "'\\''"))).collect();
-                self.m.tabs[s].term.paste(&(quoted.join(" ") + " "));
-                self.m.tabs[s].term.focus_next = true;
             }
         });
     }
@@ -4899,10 +5714,108 @@ impl App {
         Draw { m: &self.m, v: &mut self.v }
     }
 
+    /// The tabs over the terminal while a diff is open: Claude's, and the file's.
+    fn diff_strip(&mut self, ui: &mut egui::Ui, id: u64, pal: &Palette) {
+        let Some(d) = self.v.diffs.get_mut(&id) else { return };
+        let (was, mut close) = (d.front, false);
+        egui::Panel::top("diff tabs").exact_size(32.0).show_separator_line(false).frame(egui::Frame::new().fill(pal.bg_title).stroke(Stroke::new(1.0, pal.border))).show(ui, |ui| close = gitui::strip(ui, d, pal));
+        let front = d.front;
+        if close {
+            self.v.diffs.remove(&id);
+        }
+        if was && (close || !front) {
+            self.v.refocus_terminal();
+        } else if front && !was {
+            ui.memory_mut(|m| m.stop_text_input()); // Claude's terminal isn't drawn: Esc is the diff's
+        }
+    }
+
+    /// The tool window of the selected tab: its header, and the tool.
+    fn tool_window(&mut self, ui: &mut egui::Ui, tool: Tool, acts: &mut Vec<Act>) {
+        let rect = ui.max_rect();
+        let head = Rect::from_min_size(rect.min, vec2(rect.width(), toolwin::HEADER));
+        self.d().tool_header(ui, head, acts);
+        let body = Rect::from_min_max(pos2(rect.left(), head.bottom()), rect.max);
+        match tool {
+            Tool::Terminal => self.shells_panel(ui, body, acts),
+            Tool::Git => self.d().git_window(ui, body, acts),
+        }
+    }
+
+    /// The selected tab's shown shells: like term_panel, terminals drawn with the model lent mutably.
+    fn shells_panel(&mut self, ui: &mut egui::Ui, area: Rect, acts: &mut Vec<Act>) {
+        let (font, bold) = (theme::mono(self.m.term_font), theme::mono_bold(self.m.term_font));
+        let pal = self.m.pal;
+        let Some(t) = self.v.sel.and_then(|s| self.m.tabs.get_mut(s)) else { return };
+        let Some((places, bars)) = t.shells.shown().map(|g| crate::shells::rects(&g.root, area)) else { return };
+        ui.painter().rect_filled(area, 0.0, self.m.tpal.bg);
+        let several = places.len() > 1;
+        for &(id, rect) in &places {
+            let Some(p) = t.shells.get_mut(id) else { continue };
+            // an id of its own: the keyboard stays with it when the panes around it change
+            let place = egui::UiBuilder::new().max_rect(rect).scope_id(egui::Id::unique(("shell", id)));
+            let r = ui.scope_builder(place, |ui| {
+                ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                p.term.ui(ui, &font, &bold, &self.m.tpal, self.m.term_thicken)
+            });
+            if r.inner.has_focus() {
+                self.v.shell_focus = Some(id);
+                t.shells.focus(id);
+                t.in_shell = true;
+            }
+        }
+        for b in bars {
+            let (at, _) = toolwin::bar(ui, egui::Id::unique(("shell bar", t.id, &b.path)), b.rect, b.down, &pal);
+            if let Some(at) = at {
+                let share = if b.down { (at - b.area.top()) / b.area.height() } else { (at - b.area.left()) / b.area.width() };
+                acts.push(Act::ShellBar(t.id, b.path, share));
+            }
+        }
+        // which of them has the keyboard
+        if several && let Some((_, r)) = places.iter().find(|(id, _)| self.v.shell_focus == Some(*id)) {
+            ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, pal.accent));
+        }
+    }
+
+    /// Files dropped from the file manager → their paths, quoted, into the terminal that has the keyboard (Claude's, or
+    /// a shell).
+    fn file_drops(&mut self, ui: &mut egui::Ui, area: Rect, pal: &Palette) {
+        let (hovering, dropped) = ui.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().to_string()).collect::<Vec<_>>()));
+        if !hovering && dropped.is_empty() {
+            return;
+        }
+        let Some(s) = self.v.sel.filter(|&s| s < self.m.tabs.len()) else { return };
+        let covered = self.v.covered(&self.m, s);
+        let t = &mut self.m.tabs[s];
+        let shell = t.shells.focused().map(|p| p.id).filter(|_| t.tool == Some(Tool::Terminal) && (t.in_shell || covered));
+        let term = match shell.and_then(|id| t.shells.get_mut(id)) {
+            Some(p) => &mut p.term,
+            None if covered => return,
+            None => &mut t.term,
+        };
+        if hovering {
+            let r = area.shrink(12.0);
+            ui.painter().rect_filled(r, 10.0, alpha(pal.accent, 0.14));
+            ui.painter().rect_stroke(r, 10.0, Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Drop to paste the path into the terminal", FontId::proportional(16.0), pal.fg_strong);
+        }
+        if !dropped.is_empty() {
+            let quoted: Vec<String> = dropped.iter().map(|p| format!("'{}'", p.replace('\'', "'\\''"))).collect();
+            term.paste(&(quoted.join(" ") + " "));
+            term.focus_next = true;
+        }
+    }
+
     /// View::refocus (a dialog closed, the tray's Show) → the selected tab's terminal takes the keyboard.
     fn pass_refocus(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.v.refocus) && let Some(t) = self.v.sel.and_then(|s| self.m.tabs.get_mut(s)) {
-            t.term.focus_next = true;
+            // the shell of the tool window when the keyboard was there last (or nothing else is shown), else Claude's terminal
+            let shell = t.shells.focused().map(|p| p.id()).filter(|_| t.tool == Some(Tool::Terminal) && (t.in_shell || t.tool_max));
+            let shell = shell.and_then(|id| t.shells.get_mut(id));
+            t.term.focus_next = shell.is_none(); // one of the two: both would leave it to the one drawn last
+            if let Some(p) = shell {
+                p.term.focus_next = true;
+            }
             ctx.request_repaint();
         }
     }
@@ -4919,7 +5832,7 @@ impl eframe::App for App {
     /// loop (~15 % of a core with nothing on screen changing). An empty preedit means nothing while no tab is
     /// composing, so it's dropped before egui sees it; one that ends a composition still goes through.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        drop_idle_preedits(&mut raw_input.events, self.m.tabs.iter().any(|t| t.term.composing()));
+        drop_idle_preedits(&mut raw_input.events, self.m.tabs.iter().any(|t| t.term.composing() || t.shells.panes().iter().any(|p| p.term.composing())));
         // screenshots of the tab menu (CSA_TOKEN_UI, CSA_SEL=N): a right click on the selected tab's row, where it was
         // drawn (its sub tasks, listed as they load, move it down)
         if matches!(self.v.demo_ui.as_deref(), Some("menu" | "submenu")) && self.shot.as_ref().is_some_and(|s| s.frame == 8)
@@ -4939,8 +5852,8 @@ impl eframe::App for App {
         self.tick(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.draw(ui, frame);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
     }
 }
 
@@ -4962,8 +5875,8 @@ impl eframe::App for Window<'_> {
         let _ = frame;
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.0.draw(ui, frame);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.0.draw(ui);
     }
 }
 
@@ -5078,10 +5991,23 @@ impl App {
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
+        let read_jobs = now - self.m.last_job_check >= 1.0;
+        if read_jobs {
+            self.m.last_job_check = now;
+        }
         let covered_tab = self.v.log_view.as_ref().map(|v| v.tab).or(self.v.task_view.as_ref().map(|v| v.tab));
         for (i, t) in self.m.tabs.iter_mut().enumerate() {
             t.term.drain_events(ctx, &self.m.tpal);
-            t.term.set_shown(window_shown && self.v.sel == Some(i) && covered_tab != Some(t.id));
+            t.term.set_shown(window_shown && self.v.sel == Some(i) && covered_tab != Some(t.id) && !(t.tool_max && t.tool.is_some()) && !self.v.diffs.get(&t.id).is_some_and(|d| d.front));
+            let shells = window_shown && self.v.sel == Some(i) && t.tool == Some(Tool::Terminal);
+            let front: Vec<u64> = t.shells.shown().filter(|_| shells).map(|g| g.root.panes().iter().map(|p| p.id).collect()).unwrap_or_default();
+            for p in t.shells.panes_mut() {
+                p.term.drain_events(ctx, &self.m.tpal);
+                p.term.set_shown(front.contains(&p.id));
+                if read_jobs {
+                    p.job = p.term.job();
+                }
+            }
             // its first output ends the "starting" placeholder
             if !t.loaded && t.term.has_text() {
                 t.loaded = true;
@@ -5105,7 +6031,17 @@ impl App {
             }
         }
         let paths: Vec<String> = self.m.tabs.iter().filter_map(|t| self.m.info(&t.session).map(|s| s.path.clone())).collect();
-        self.m.watch.want(paths, window_shown && (!self.v.ui.tree_hidden || self.v.task_view.is_some()));
+        // with the tree hidden too: the status bar shows the branch Claude works on, and a first shell starts there
+        self.m.watch.want(paths, window_shown);
+        self.git_done(ctx);
+        self.m.git.poll();
+        self.v.diffs.retain(|id, _| self.m.tabs.iter().any(|t| t.id == *id));
+        let shown = self.v.sel.filter(|&s| window_shown && s < self.m.tabs.len());
+        if let Some(s) = shown.filter(|&s| self.m.tabs[s].tool == Some(Tool::Git) && self.m.tabs[s].git_at.is_none()) {
+            self.m.tabs[s].git_at = self.m.opens_on(s);
+        }
+        let want = shown.map(|s| self.git_want(s));
+        self.m.git.want(want);
         self.hook_events(ctx);
         // a click on a tab's notification: that tab, in front
         for id in crate::notify::take_clicked() {
@@ -5125,10 +6061,16 @@ impl App {
         self.finish_reopens(ctx);
         let gone = |t: &Tab| t.term.exited && t.reopening.is_none();
         let exited: Vec<usize> = (0..self.m.tabs.len()).filter(|&i| gone(&self.m.tabs[i])).collect();
-        for i in exited {
+        for &i in exited.iter().rev() {
             self.hang_up(i);
+            let t = self.m.tabs.remove(i);
+            self.end_shells(t);
         }
-        self.m.tabs.retain(|t| !gone(t));
+        // a shell that ended (`exit`) leaves the tool window
+        let ended: Vec<u64> = self.m.tabs.iter().flat_map(|t| t.shells.panes()).filter(|p| p.term.exited).map(|p| p.id).collect();
+        for id in ended {
+            self.close_shell(id);
+        }
         if self.m.tabs.len() != before {
             self.v.sel = if self.m.tabs.is_empty() { None } else { Some(self.v.sel.unwrap_or(0).min(self.m.tabs.len() - 1)) };
             self.save_tabs();
@@ -5164,7 +6106,7 @@ impl App {
     /// One frame: the drawing (Draw, holding the model shared) records Acts, then `apply` does them. The selected
     /// terminal is the one thing drawn with the model lent mutably (term_panel): it is a widget with state of its
     /// own (selection, scroll, input).
-    fn draw(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let now = term::clock();
         self.pass_refocus(&ctx);
@@ -5195,6 +6137,14 @@ impl App {
                 .frame(egui::Frame::new().fill(pal.bg_side))
                 .show(ui, |ui| self.d().tree(ui, &mut acts));
         }
+        (self.v.shell_focus, self.v.claude_focus) = (None, false); // shells_panel and term_panel say again
+        let area = ui.available_rect_before_wrap();
+        let tool = self.v.sel.and_then(|s| self.m.tabs.get(s)).and_then(|t| Some((t.tool?, t.tool_max)));
+        if let Some((tool, max)) = tool {
+            let h = if max { area.height() } else { toolwin::height(self.v.ui.tool_h, area.height()) };
+            egui::Panel::bottom("tool").exact_size(h).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(pal.bg_main)).show(ui, |ui| self.tool_window(ui, tool, &mut acts));
+        }
+        let above = !tool.is_some_and(|(_, max)| max);
         self.v.log_follow(&self.m, &ctx);
         self.v.task_follow(&self.m);
         // log_follow keeps the log on the selected tab
@@ -5208,7 +6158,9 @@ impl App {
             });
             (self.m.tab_title(&self.m.tabs[s]), found)
         });
-        if let (Some(v), Some((title, found))) = (self.v.task_view.as_mut(), task_tab) {
+        if !above {
+            // the maximized tool window takes the place of all of it
+        } else if let (Some(v), Some((title, found))) = (self.v.task_view.as_mut(), task_tab) {
             let mut close = false;
             let esc_free = self.v.esc_free;
             let (task, status) = match &found {
@@ -5236,8 +6188,31 @@ impl App {
                 }
             }
         } else {
-            self.term_panel(ui, &ctx, &pal);
+            let diff = self.v.sel.and_then(|s| self.m.tabs.get(s)).map(|t| t.id).filter(|id| self.v.diffs.contains_key(id));
+            if let Some(id) = diff {
+                self.diff_strip(ui, id, &pal);
+            }
+            match diff.and_then(|id| self.v.diffs.get_mut(&id)).filter(|d| d.front) {
+                Some(d) => {
+                    let mut close = false;
+                    let free = self.v.esc_free;
+                    egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg_main)).show(ui, |ui| close = gitui::diff_pane(ui, d, &self.m.git.data, &pal, free));
+                    if close {
+                        self.v.diffs.remove(&diff.unwrap_or_default());
+                        if !self.v.dialog_open() {
+                            self.v.refocus_terminal();
+                        }
+                    }
+                }
+                None => self.term_panel(ui, &pal),
+            }
         }
+        if above && tool.is_some() {
+            // over what is above it: half of the strip that takes the pointer is there
+            let top = area.bottom() - toolwin::height(self.v.ui.tool_h, area.height());
+            self.d().tool_edge(ui, area, top);
+        }
+        self.file_drops(ui, area, &pal);
         self.d().new_dialog(&ctx, &mut acts);
         self.d().icon_picker(&ctx, &mut acts);
         self.d().cleanup_dialog(&ctx, &mut acts);
@@ -5409,7 +6384,7 @@ mod rule_tests {
             "Draw holds the model shared (m: &'a Model), so the compiler stops drawing that changes it"
         );
         let draw = blocks(&src, "impl Draw<'_> {");
-        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "processes", "token_chip", "token_menu", "add_dialog"] {
+        for f in ["tree", "rail", "icon_picker", "cleanup_dialog", "confirm_dialogs", "new_dialog", "status_bar", "shortcuts", "tool_header", "tool_edge", "git_window", "processes", "token_chip", "token_menu", "add_dialog"] {
             assert!(draw.iter().any(|(_, l)| l.starts_with(&format!("    fn {f}("))), "{f} isn't drawn in impl Draw any more");
         }
         // App's methods: from "    fn name" to the next "    }" (impl blocks are indented 4)
@@ -5460,7 +6435,7 @@ mod rule_tests {
                 todo.extend(calls(l, true));
             }
         }
-        assert!(seen.contains("d") && seen.contains("term_panel"), "App::draw no longer lends Draw the model (fn d) or draws the terminal (term_panel): update this test");
+        assert!(["d", "term_panel", "tool_window", "shells_panel", "diff_strip"].iter().all(|f| seen.contains(*f)), "App::draw no longer lends Draw the model (fn d) or draws the terminals (term_panel, shells_panel): update this test");
         let (subtasks, icon_grid) = (source("src/subtasks.rs"), source("src/icon_grid.rs"));
         let mut read: Vec<(String, usize, &str)> = vec![];
         for (what, head) in [("Draw", "impl Draw<'_> {"), ("View", "impl View {"), ("Model", "impl Model {")] {
@@ -5471,7 +6446,8 @@ mod rule_tests {
         }
         read.extend(blocks(&icon_grid, "impl AllTab {").into_iter().map(|(n, l)| ("icon_grid.rs AllTab".to_string(), n, l)));
         // the free fns all that calls, in app.rs and the task view's subtasks.rs
-        let free = vec![("app.rs", free_fns(&src)), ("subtasks.rs", free_fns(&subtasks))];
+        let (gitui, toolwin) = (source("src/gitui.rs"), source("src/toolwin.rs"));
+        let free = vec![("app.rs", free_fns(&src)), ("subtasks.rs", free_fns(&subtasks)), ("gitui.rs", free_fns(&gitui)), ("toolwin.rs", free_fns(&toolwin))];
         let mut todo: Vec<String> = read.iter().flat_map(|(_, _, l)| calls(l, false)).collect();
         let mut seen_free: HashSet<String> = HashSet::new();
         while let Some(f) = todo.pop() {
@@ -5485,8 +6461,8 @@ mod rule_tests {
                 }
             }
         }
-        for f in ["log_list", "log_detail", "pane", "popup"] {
-            assert!(seen_free.contains(f), "the log or the task view isn't drawn by {f} any more: update this test");
+        for f in ["log_list", "log_detail", "pane", "popup", "window", "history", "local", "diff_pane", "strip"] {
+            assert!(seen_free.contains(f), "the log, the Git window or the task view isn't drawn by {f} any more: update this test");
         }
         let effects = [
             ("self.open(", "push Act::Open"),
@@ -5506,6 +6482,8 @@ mod rule_tests {
             ("cs::trash::purge(", "leave it to tick"),
             ("term::launch(", "push Act::OpenDir or Act::EditIconRules"),
             ("last_scan =", "push Act::Rescan"),
+            ("git::commit(", "push Act::Commit"),
+            ("git::push(", "push Act::PushAsk (asks first)"),
             ("ptyd::", "the keeper is the model's (Model::keeper): push an Act"),
         ];
         let mut found = vec![];
@@ -5534,7 +6512,7 @@ mod rule_tests {
         let caches = [("kinds", "what kind of project a folder is, filled as folders are drawn")];
         let shared = ["RefCell", "Cell<", "Mutex", "RwLock", "Atomic", "Receiver", "Sender", "Arc<", "Rc<", "&'static"];
         let mut found = vec![];
-        for head in ["struct Model {", "struct Tab {"] {
+        for head in ["struct Model {", "struct Tab {", "struct Pane {"] {
             for (n, l) in blocks(&src, head) {
                 let Some((field, ty)) = l.strip_prefix("    ").and_then(|f| f.split_once(": ")).filter(|(f, _)| f.chars().all(|c| c.is_ascii_lowercase() || c == '_')) else { continue };
                 if shared.iter().any(|s| ty.contains(s)) && !ty.starts_with("Owned<") && !caches.iter().any(|(c, _)| *c == field) {
@@ -5543,8 +6521,9 @@ mod rule_tests {
             }
         }
         // the &self methods (pub: app.rs calls them) of the types the model holds that hold handles
-        let reads: [(&str, &str, &[&str]); 5] = [
-            ("src/term.rs", "impl Terminal {", &["snapshot", "composing", "has_text", "screen_text", "has_child", "alt_screen", "display_offset"]),
+        let reads: [(&str, &str, &[&str]); 6] = [
+            ("src/git.rs", "impl Git {", &[]),
+            ("src/term.rs", "impl Terminal {", &["snapshot", "composing", "has_text", "screen_text", "has_child", "alt_screen", "display_offset", "job", "cwd"]),
             ("src/sysmon.rs", "impl Monitor {", &["latest"]),
             // uri, for_session, candidates and all_names fill caches as they're asked
             ("src/icons.rs", "impl Icons {", &["themes", "uri", "for_session", "candidates", "pinned", "all_names"]),
@@ -5568,7 +6547,7 @@ mod rule_tests {
     #[test]
     fn sources_follow_the_rules() {
         let rules = [
-            (["show_", "viewport"].concat(), "the app has one window (TRE shows one window of a desk at a time, and the main one hidden stood still): draw inside it, as the log does (log_list, log_detail)"),
+            (["show_", "viewport_"].concat(), "the app has one window (TRE shows one window of a desk at a time, and the main one hidden stood still): draw inside it, as the log does (log_list, log_detail)"),
             (["Blocking::", "no_window"].concat(), "this program has a window: read on a thread from cs::Blocking::spawn (see read_log)"),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -5775,6 +6754,18 @@ mod act_tests {
             self.ctx.begin_pass(egui::RawInput::default());
             self.app.tick(&self.ctx);
             self.ctx.end_pass().textures_delta.clear(); // as in apply: a first pass's font textures, unapplied
+        }
+
+        /// One frame drawn, with these keys pressed, and its Acts applied.
+        fn frame(&mut self, keys: &[(Modifiers, Key)]) {
+            if self.app.m.font.is_none() {
+                self.app.m.font = Some("monospace".into());
+                theme::install_fonts(&self.ctx, None);
+            }
+            let events = keys.iter().map(|&(modifiers, key)| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }).collect();
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))), events, focused: true, ..Default::default() };
+            let mut out = self.ctx.run_ui(input, |ui| self.app.draw(ui));
+            out.textures_delta.clear();
         }
 
         /// Claude's hook with this input, run in tab `i` at `ms`, as the app reads it.
@@ -6613,10 +7604,631 @@ mod act_tests {
         let old = r#"[{"cwd":"/x","session":"s","tab":3,"sid":9,"seen":true},{"cwd":"/y","session":null}]"#;
         let saved: Vec<Saved> = serde_json::from_str(old).unwrap();
         assert_eq!((saved[0].account.clone(), saved[0].started_with.clone()), (Account::Machine, None));
-        let now = Saved { cwd: "/x".into(), session: None, tab: 1, sid: None, seen: false, account: Account::Token("b".into()), started_with: Some("b".into()), started_key: Some("123456".into()) };
+        let now = Saved { cwd: "/x".into(), session: None, tab: 1, sid: None, seen: false, account: Account::Token("b".into()), started_with: Some("b".into()), started_key: Some("123456".into()), window: Default::default() };
         let back: Saved = serde_json::from_str(&serde_json::to_string(&now).unwrap()).unwrap();
         assert_eq!((back.account, back.started_with.as_deref(), back.started_key.as_deref()), (Account::Token("b".into()), Some("b"), Some("123456")));
         assert_eq!(saved[0].started_key, None, "an old file: unknown");
+    }
+
+    #[test]
+    fn act_tool() {
+        let mut t = t("tool");
+        let i = t.tab(Some("s-alpha"));
+        let id = t.app.m.tabs[i].id;
+        // the first Terminal starts a shell in the session's folder, and gets the keyboard
+        t.apply(vec![Act::Tool(id, Some(Tool::Terminal))]);
+        assert_eq!(t.started().last().unwrap(), &format!("shell: {}", t.work()));
+        assert_eq!((t.app.m.tabs[i].tool, t.app.m.tabs[i].shells.panes().len()), (Some(Tool::Terminal), 1));
+        t.app.m.tabs[i].shells.panes_mut()[0].term.focus_next = false;
+        t.app.m.tabs[i].term.focus_next = false;
+        t.app.pass_refocus(&t.ctx);
+        assert!(t.app.m.tabs[i].shells.panes()[0].term.focus_next && !t.app.m.tabs[i].term.focus_next);
+        // hidden and shown again: the same shell
+        let n = t.started().len();
+        t.apply(vec![Act::ToolMax(id), Act::Tool(id, None)]);
+        assert_eq!((t.app.m.tabs[i].tool, t.app.m.tabs[i].tool_max, t.app.m.tabs[i].shells.panes().len()), (None, false, 1));
+        t.app.pass_refocus(&t.ctx);
+        assert!(t.app.m.tabs[i].term.focus_next, "hidden: the keyboard is Claude's again");
+        t.apply(vec![Act::Tool(id, Some(Tool::Git)), Act::Tool(id, Some(Tool::Terminal))]);
+        assert_eq!((t.started().len(), t.app.m.tabs[i].shells.panes().len()), (n, 1));
+        // another session has its own
+        let b = t.tab(None);
+        assert_eq!((t.app.m.tabs[b].tool, t.app.m.tabs[b].shells.is_empty()), (None, true));
+        // a shell that can't start: said, and no empty window
+        t.app.m.out.broken_shell = true;
+        t.apply(vec![Act::Tool(t.app.m.tabs[b].id, Some(Tool::Terminal)), Act::Tool(77, Some(Tool::Git))]);
+        assert_eq!(t.app.m.tabs[b].tool, None);
+        assert!(t.toast().starts_with("couldn't start a shell"), "{}", t.toast());
+    }
+
+    #[test]
+    fn a_shell_starts_in_the_repo_claude_works_in() {
+        let mut t = t("shell-dir");
+        let i = t.tab(Some("s-alpha"));
+        let id = t.app.m.tabs[i].id;
+        let repo = t.root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = repo.to_string_lossy().into_owned();
+        let path = t.app.m.sessions[0].path.clone();
+        t.app.m.watch.repos.insert(path.clone(), vec![repo.clone(), t.work()]);
+        t.apply(vec![Act::ShellNew(id)]);
+        assert_eq!(t.started().last().unwrap(), &format!("shell: {repo}"));
+        // that repo deleted since: the session's folder
+        t.app.m.watch.repos.insert(path, vec!["/no/such/repo".into()]);
+        t.apply(vec![Act::ShellNew(id)]);
+        assert_eq!(t.started().last().unwrap(), &format!("shell: {}", t.work()));
+    }
+
+    #[test]
+    fn act_tool_max() {
+        let mut t = t("tool-max");
+        let i = t.tab(None);
+        let id = t.app.m.tabs[i].id;
+        t.apply(vec![Act::ToolMax(id)]);
+        assert!(!t.app.m.tabs[i].tool_max, "nothing to maximize");
+        t.apply(vec![Act::Tool(id, Some(Tool::Git)), Act::ToolMax(id)]);
+        assert!(t.app.m.tabs[i].tool_max);
+        assert!(t.app.v.covered(&t.app.m, i), "Claude's terminal is hidden: what it says still counts as unseen");
+        t.apply(vec![Act::ToolMax(id)]);
+        assert!(!t.app.m.tabs[i].tool_max && !t.app.v.covered(&t.app.m, i));
+    }
+
+    use crate::git::tests::{Repo, file, repo};
+    use crate::git::{Change, Data, DiffOf, Log};
+
+    /// A repo of the test's own with two commits, and a tab whose Git window shows it.
+    fn git_tab(t: &mut T, name: &str) -> (usize, Repo) {
+        let r = repo(name);
+        r.write("a.txt", "one\n");
+        r.commit("first");
+        r.write("a.txt", "two\n");
+        r.commit("second");
+        let i = t.tab(Some("s-alpha"));
+        let id = t.app.m.tabs[i].id;
+        t.apply(vec![Act::Tool(id, Some(Tool::Git))]);
+        let root = r.root();
+        let log = crate::git::tests::on(move |b| git::log(b, &root).unwrap());
+        t.app.m.git.data = Data { tab: id, repos: vec![r.root()], root: Some(r.root()), branch: log.branch.clone(), log: Some(std::sync::Arc::new(log)), ..Default::default() };
+        (i, r)
+    }
+
+    /// The commit or push under way, to its end.
+    fn git_ends(t: &mut T) {
+        assert!(t.app.m.git_busy.is_some(), "nothing was started");
+        assert!(eventually(|| {
+            t.app.git_done(&t.ctx);
+            t.app.m.git_busy.is_none()
+        }));
+    }
+
+    #[test]
+    fn act_git_repo() {
+        let mut t = t("git-repo");
+        let (i, _r) = git_tab(&mut t, "act-repo");
+        let id = t.app.m.tabs[i].id;
+        let path = t.app.m.sessions[0].path.clone();
+        t.app.m.watch.repos.insert(path, vec!["/r/new".into(), "/r/old".into()]);
+        t.app.m.tabs[i].git_at = Some("/r/old".into());
+        assert_eq!(t.app.git_want(i).pick.as_deref(), Some("/r/old"), "the one it was opened on, though Claude went elsewhere");
+        t.apply(vec![Act::GitRepo(id, Some("/x".into())), Act::GitRepo(77, Some("/y".into()))]);
+        assert_eq!((t.app.m.tabs[i].git_pick.as_deref(), t.app.git_want(i).pick.as_deref()), (Some("/x"), Some("/x")));
+        assert_eq!((t.app.git_want(i).commit, t.app.git_want(i).diff), (None, None), "what is picked in the last repo isn't asked of this one");
+        // the newest: followed again
+        t.apply(vec![Act::GitRepo(id, Some("/r/new".into()))]);
+        assert_eq!((&t.app.m.tabs[i].git_pick, t.app.git_want(i).pick, &t.app.git_want(i).repos[0]), (&None, None, &"/r/new".to_string()));
+        // opened anew: on the newest
+        t.app.m.tabs[i].git_at = Some("/r/old".into());
+        t.apply(vec![Act::Tool(id, None), Act::Tool(id, Some(Tool::Git))]);
+        assert_eq!(t.app.m.tabs[i].git_at, None);
+    }
+
+    #[test]
+    fn act_commit() {
+        let mut t = t("commit");
+        let (_, r) = git_tab(&mut t, "act-commit");
+        r.write("a.txt", "three\n");
+        r.write("b.txt", "new\n");
+        let view = |t: &mut T| t.app.v.git.entry(r.root()).or_default().failed.clone();
+        t.apply(vec![Act::Commit(r.root(), git::ToCommit { files: vec![file("a.txt", Change::Modified)], merging: false, message: "third".into() }, false), Act::PushAsk(r.root())]);
+        assert!(t.toast().contains("Committing…"), "one thing at a time: {}", t.toast());
+        git_ends(&mut t);
+        assert!(t.toast().starts_with("Committed "), "{}", t.toast());
+        assert_eq!((r.git(&["log", "--format=%s", "-1"]), r.git(&["status", "--porcelain"])), ("third".into(), "?? b.txt".into()));
+        assert_eq!((view(&mut t), t.app.v.push_ask.is_some()), (None, false));
+        // refused: said, and the message stays
+        t.apply(vec![Act::Commit(r.root(), git::ToCommit { files: vec![file("gone.txt", Change::Modified)], merging: false, message: "fourth".into() }, true)]);
+        git_ends(&mut t);
+        assert_eq!((t.toast(), t.app.v.push_ask.is_some()), ("Nothing was committed: the Git window says why".into(), false));
+        assert!(view(&mut t).unwrap().contains("gone.txt"));
+        // Commit and Push: committed though there is nowhere to push it
+        t.apply(vec![Act::Commit(r.root(), git::ToCommit { files: vec![file("b.txt", Change::Untracked)], merging: false, message: "fifth".into() }, true)]);
+        assert_eq!(view(&mut t), None, "an old failure isn't this one's");
+        git_ends(&mut t);
+        assert!(t.toast().starts_with("Committed ") && t.toast().contains("Not pushed"), "{}", t.toast());
+        assert_eq!(r.git(&["log", "--format=%s", "-1"]), "fifth");
+    }
+
+    #[test]
+    fn act_push_ask() {
+        let mut t = t("push-ask");
+        let (_, r) = git_tab(&mut t, "act-push-ask");
+        r.git(&["init", "-q", "--bare", "../there.git"]);
+        r.git(&["remote", "add", "origin", "../there.git"]);
+        t.apply(vec![Act::PushAsk(r.root())]);
+        git_ends(&mut t);
+        let (root, p) = t.app.v.push_ask.clone().expect("it is shown first");
+        assert_eq!((root, p.to.as_str(), p.new, p.commits.len(), t.app.v.dialog_open()), (r.root(), "main", true, 2, true));
+        assert_eq!(r.git(&["ls-remote", "origin"]), "", "nothing is sent before it is confirmed");
+        t.frame(&[]); // the dialog draws
+    }
+
+    #[test]
+    fn keys_meant_for_claude_never_confirm_a_push() {
+        let mut t = t("push-keys");
+        let (_, r) = git_tab(&mut t, "app-push-keys");
+        r.git(&["init", "-q", "--bare", "../there.git"]);
+        r.git(&["remote", "add", "origin", "../there.git"]);
+        t.frame(&[]);
+        // it comes up by itself, a while after it was asked for
+        t.apply(vec![Act::PushAsk(r.root())]);
+        git_ends(&mut t);
+        for _ in 0..3 {
+            t.frame(&[]);
+        }
+        for key in [Key::Space, Key::Enter] {
+            press(&mut t, key);
+        }
+        assert!(t.app.v.push_ask.is_some() && t.app.m.git_busy.is_none(), "it still asks");
+        // Esc, and the keyboard is Claude's again
+        press(&mut t, Key::Escape);
+        t.frame(&[]);
+        assert!(t.app.v.push_ask.is_none() && t.app.m.git_busy.is_none() && t.app.v.claude_focus);
+        // chosen with Tab it can be pressed
+        t.apply(vec![Act::PushAsk(r.root())]);
+        git_ends(&mut t);
+        for _ in 0..3 {
+            t.frame(&[]);
+        }
+        for key in [Key::Tab, Key::Enter] {
+            press(&mut t, key);
+        }
+        git_ends(&mut t);
+        assert_eq!((t.toast(), t.app.v.push_ask.is_none()), ("Pushed to origin/main".into(), true));
+        t.frame(&[]);
+        assert!(t.app.v.claude_focus);
+    }
+
+    #[test]
+    fn the_git_window_stays_on_the_repo_it_was_opened_on() {
+        let mut t = t("git-at");
+        let (i, _r) = git_tab(&mut t, "app-git-at");
+        let id = t.app.m.tabs[i].id;
+        let path = t.app.m.sessions[0].path.clone();
+        t.app.v.sel = Some(i);
+        // its transcript isn't read yet (the app just started): what the reader has is the session's folder's
+        t.app.m.git.data.root = Some("/r/folder".into());
+        t.tick();
+        assert_eq!(t.app.m.tabs[i].git_at, None);
+        t.app.m.watch.repos.insert(path.clone(), vec!["/r/new".into(), "/r/old".into()]);
+        t.tick();
+        assert_eq!(t.app.m.tabs[i].git_at.as_deref(), Some("/r/new"));
+        // Claude goes elsewhere: it stays; picked, it goes there, though the reader's data is the old one's still
+        t.app.m.watch.repos.insert(path.clone(), vec!["/r/old".into(), "/r/new".into()]);
+        t.tick();
+        assert_eq!(t.app.git_want(i).pick.as_deref(), Some("/r/new"));
+        t.apply(vec![Act::GitRepo(id, Some("/r/old".into()))]);
+        t.tick();
+        assert_eq!((&t.app.m.tabs[i].git_pick, t.app.git_want(i).pick.as_deref()), (&None, Some("/r/old")));
+        // opened anew: where Claude works now
+        t.app.m.watch.repos.insert(path.clone(), vec!["/r/new".into()]);
+        t.apply(vec![Act::Tool(id, None), Act::Tool(id, Some(Tool::Git))]);
+        t.tick();
+        assert_eq!(t.app.git_want(i).pick.as_deref(), Some("/r/new"));
+        // a session that worked in no repo: its folder's, once the reader says which
+        t.app.m.watch.repos.insert(path, vec![]);
+        t.app.m.tabs[i].git_at = None;
+        t.app.m.git.data = Data { tab: id, repos: vec!["/r/folder".into()], root: Some("/r/folder".into()), ..Default::default() };
+        t.tick();
+        assert_eq!(t.app.m.tabs[i].git_at.as_deref(), Some("/r/folder"));
+    }
+
+    #[test]
+    fn a_push_planned_before_a_new_commit_is_shown_again() {
+        let mut t = t("push-moved");
+        let (_, r) = git_tab(&mut t, "app-push-moved");
+        r.git(&["init", "-q", "--bare", "../there.git"]);
+        r.git(&["remote", "add", "origin", "../there.git"]);
+        t.apply(vec![Act::PushAsk(r.root())]);
+        git_ends(&mut t);
+        let (root, p) = t.app.v.push_ask.take().unwrap();
+        r.write("a.txt", "Claude's\n");
+        r.commit("third");
+        t.apply(vec![Act::PushNow(root, p)]);
+        git_ends(&mut t);
+        let (_, p) = t.app.v.push_ask.as_ref().expect("asked again");
+        assert_eq!((p.commits.len(), r.git(&["ls-remote", "origin"])), (3, String::new()));
+        assert!(t.toast().contains("main has changed"), "{}", t.toast());
+    }
+
+    #[test]
+    fn quitting_and_restarting_wait_for_a_commit() {
+        let mut t = t("busy-git");
+        let (_, r) = git_tab(&mut t, "app-busy");
+        // reading isn't worth waiting for
+        t.app.m.git_busy = Some("Reading…".into());
+        assert_eq!(t.app.running(), 0);
+        t.app.m.git_busy = Some("Committing…".into());
+        assert_eq!(t.app.running(), 1);
+        let cmds = t.apply(vec![Act::Quit]);
+        assert!(t.app.v.quit_ask && !closes(&cmds));
+        t.frame(&[]); // it draws
+        t.app.v.quit_ask = false;
+        let cmds = t.apply(vec![Act::Restart]);
+        assert!(!t.app.m.allow_quit && !closes(&cmds));
+        assert!(!crate::ptyd::RESTART.load(std::sync::atomic::Ordering::Relaxed) && t.toast().contains("Committing…"), "{}", t.toast());
+        t.app.m.git_busy = None;
+        // a message being written comes back with the app
+        let file = t.root.join("ui.json");
+        t.app.v.ui_file = Some(file.clone());
+        t.app.v.git.insert(r.root(), GitView::with("half a message".into()));
+        t.app.v.git.insert("/r/none".into(), GitView::default());
+        t.apply(vec![Act::QuitNow]);
+        let ui: UiPrefs = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(ui.drafts.len(), 1);
+        let v = View::new(ui, None, false);
+        assert_eq!(v.git[&r.root()].draft(), Some("half a message"));
+    }
+
+    #[test]
+    fn close_in_the_git_window_hides_it() {
+        let mut t = t("git-close");
+        let (i, _r) = git_tab(&mut t, "app-git-close");
+        t.app.v.sel = Some(i);
+        t.frame(&[]);
+        // the keyboard is the window's: a click in its fields took it from Claude
+        t.ctx.memory_mut(|m| m.stop_text_input());
+        t.frame(&[]);
+        t.frame(&[(APP, Key::W)]);
+        assert_eq!((t.app.m.tabs.len(), t.app.m.tabs[i].tool, t.app.v.close_ask), (1, None, None));
+        // Claude's: the session, as ever
+        t.apply(vec![Act::Tool(t.app.m.tabs[i].id, Some(Tool::Git))]);
+        t.frame(&[]);
+        t.frame(&[]);
+        t.frame(&[(APP, Key::W)]);
+        assert!(t.app.m.tabs.is_empty() || t.app.v.close_ask.is_some());
+    }
+
+    #[test]
+    fn act_push_now() {
+        let mut t = t("push-now");
+        let (_, r) = git_tab(&mut t, "act-push-now");
+        r.git(&["init", "-q", "--bare", "../there.git"]);
+        r.git(&["remote", "add", "origin", "../there.git"]);
+        let plan = |r: &Repo| {
+            let root = r.root();
+            crate::git::tests::on(move |b| git::push_plan(b, &root).unwrap())
+        };
+        t.apply(vec![Act::PushNow(r.root(), plan(&r))]);
+        git_ends(&mut t);
+        assert_eq!(t.toast(), "Pushed to origin/main");
+        assert!(r.git(&["ls-remote", "origin"]).starts_with(&r.git(&["rev-parse", "HEAD"])));
+        // all there: said, no question
+        t.apply(vec![Act::PushAsk(r.root())]);
+        git_ends(&mut t);
+        assert_eq!((t.toast(), t.app.v.push_ask.is_some()), ("Nothing to push: origin/main has it all".into(), false));
+        // refused: why, in the window
+        r.write("a.txt", "three\n");
+        r.commit("third");
+        let p = plan(&r);
+        r.git(&["remote", "set-url", "origin", "../nowhere.git"]);
+        t.apply(vec![Act::PushNow(r.root(), p)]);
+        git_ends(&mut t);
+        assert_eq!(t.toast(), "The push didn't go through: the Git window says why");
+        let v = &t.app.v.git[&r.root()];
+        assert!(v.failed.as_ref().unwrap().contains("nowhere.git"));
+        assert!(v.local, "the tab that says why, though it was asked for from the log");
+    }
+
+    /// A key pressed and released, in the app drawn.
+    fn press(t: &mut T, key: Key) {
+        for pressed in [true, false] {
+            let events = vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }];
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 900.0))), events, focused: true, ..Default::default() };
+            t.ctx.clone().run_ui(input, |ui| t.app.draw(ui)).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn a_diff_covers_claude_until_esc() {
+        let mut t = t("diff");
+        let (i, r) = git_tab(&mut t, "app-diff");
+        let id = t.app.m.tabs[i].id;
+        t.frame(&[]);
+        assert!(!t.app.v.covered(&t.app.m, i));
+        let of = DiffOf::Local { file: file("a.txt", Change::Modified) };
+        t.app.v.diffs.insert(id, DiffView::new(r.root(), of.clone()));
+        assert!(t.app.v.covered(&t.app.m, i), "what Claude says meanwhile counts as unseen");
+        assert_eq!(t.app.git_want(i).diff, Some(of));
+        t.ctx.memory_mut(|m| m.stop_text_input());
+        t.frame(&[]);
+        press(&mut t, Key::Escape);
+        assert!(t.app.v.diffs.is_empty(), "closed");
+        assert!(t.app.m.tabs[i].term.focus_next, "the keyboard is Claude's");
+        // its session picked again: the diff steps back, its tab stays
+        t.app.v.diffs.insert(id, DiffView::new(r.root(), DiffOf::Local { file: file("a.txt", Change::Modified) }));
+        t.apply(vec![Act::Select(i)]);
+        assert!(!t.app.v.diffs[&id].front && !t.app.v.covered(&t.app.m, i));
+        assert_eq!(t.app.git_want(i).diff, None, "not read while it isn't shown");
+        // Esc in the Git window, nothing being typed: the keyboard goes back to Claude
+        t.frame(&[]);
+        t.ctx.memory_mut(|m| m.stop_text_input());
+        t.frame(&[]);
+        assert!(!t.app.m.tabs[i].term.focus_next);
+        press(&mut t, Key::Escape);
+        assert!(t.app.m.tabs[i].term.focus_next);
+        // ⌘W closes the diff shown, not the session
+        t.app.v.diffs.get_mut(&id).unwrap().front = true;
+        t.frame(&[(if MAC { Modifiers::MAC_CMD | Modifiers::COMMAND } else { Modifiers::CTRL | Modifiers::SHIFT }, Key::W)]);
+        assert_eq!((t.app.v.diffs.len(), t.app.m.tabs.len(), t.app.v.close_ask), (0, 1, None));
+        // a log of nothing, a repo gone: drawn all the same
+        t.app.m.git.data.log = Some(std::sync::Arc::new(Log { head: None, branch: None, refs: vec![], commits: vec![], more: false }));
+        t.frame(&[]);
+        t.app.m.git.data = Data { tab: id, ..Default::default() };
+        t.frame(&[]);
+    }
+
+    /// A tab with `n` shells side by side; their ids.
+    fn shells(t: &mut T, n: usize) -> (usize, Vec<u64>) {
+        let i = t.tab(Some("s-alpha"));
+        let id = t.app.m.tabs[i].id;
+        t.apply(vec![Act::Tool(id, Some(Tool::Terminal))]);
+        for _ in 1..n {
+            let last = t.app.m.tabs[i].shells.panes().last().unwrap().id;
+            t.apply(vec![Act::ShellSplit(last, false)]);
+        }
+        let ids: Vec<u64> = t.app.m.tabs[i].shells.panes().iter().map(|p| p.id).collect();
+        assert_eq!(ids.len(), n);
+        (i, ids)
+    }
+
+    #[test]
+    fn act_shell_new() {
+        let mut t = t("shell-new");
+        let (i, ids) = shells(&mut t, 1);
+        let id = t.app.m.tabs[i].id;
+        t.apply(vec![Act::ShellNew(id)]);
+        let s = &t.app.m.tabs[i].shells;
+        assert_eq!((s.groups.len(), s.sel), (2, 1));
+        assert!(s.focused().unwrap().id != ids[0]);
+    }
+
+    #[test]
+    fn act_shell_split() {
+        let mut t = t("shell-split");
+        let (i, ids) = shells(&mut t, 1);
+        // the new one starts where the shell it was split from is now
+        let other = std::fs::canonicalize(&t.root).unwrap().join("other dir");
+        std::fs::create_dir(&other).unwrap();
+        t.app.m.tabs[i].shells.get_mut(ids[0]).unwrap().term.write(format!("cd '{}'\r", other.display()));
+        assert!(eventually(|| t.app.m.tabs[i].shells.get(ids[0]).unwrap().term.cwd().is_some_and(|c| c.ends_with("other dir"))));
+        t.apply(vec![Act::ShellSplit(ids[0], true), Act::ShellSplit(99, true)]);
+        assert_eq!(t.started().last().unwrap(), &format!("shell: {}", other.display()));
+        let s = &t.app.m.tabs[i].shells;
+        assert_eq!((s.groups.len(), s.panes().len()), (1, 2));
+        assert_eq!(s.focused().unwrap().id, s.panes()[1].id);
+        assert!(matches!(&s.groups[0].root, crate::shells::Node::Split(x) if x.down));
+    }
+
+    #[test]
+    fn act_shell_close() {
+        let mut t = t("shell-close");
+        let (i, ids) = shells(&mut t, 2);
+        // at its prompt: closed at once, the other one stays
+        assert!(eventually(|| t.app.m.tabs[i].shells.get(ids[1]).unwrap().term.has_text()));
+        t.apply(vec![Act::ShellClose(vec![ids[1]])]);
+        assert_eq!((t.app.m.tabs[i].shells.panes().len(), t.app.v.shell_ask.clone()), (1, None));
+        // a program runs in it: asked first, and it counts when the session or the app is closed
+        t.app.m.tabs[i].shells.get_mut(ids[0]).unwrap().term.write("sleep 60\r");
+        assert!(eventually(|| t.app.m.tabs[i].shells.get(ids[0]).unwrap().term.job().as_deref() == Some("sleep")));
+        t.apply(vec![Act::ShellClose(vec![ids[0]])]);
+        assert_eq!((t.app.v.shell_ask.clone(), t.app.v.dialog_open()), (Some(vec![ids[0]]), true));
+        assert_eq!(t.app.m.tabs[i].shells.panes().len(), 1);
+        assert_eq!(t.app.m.tabs[i].would_end().as_deref(), Some("in its terminal: sleep"));
+        assert_eq!(t.app.m.tabs[i].at_stake(), None, "reopening Claude on another account leaves the shells be");
+        assert_eq!(t.app.running(), 1);
+        t.apply(vec![Act::Close(i)]);
+        assert_eq!(t.app.v.close_ask, Some(t.app.m.tabs[i].id));
+    }
+
+    #[test]
+    fn act_shell_close_now() {
+        let mut t = t("shell-close-now");
+        let (i, ids) = shells(&mut t, 2);
+        t.app.v.shell_focus = Some(ids[1]);
+        t.app.m.tabs[i].shells.get_mut(ids[0]).unwrap().term.focus_next = false;
+        t.apply(vec![Act::ShellCloseNow(vec![ids[1]])]);
+        t.app.pass_refocus(&t.ctx);
+        assert!(t.app.m.tabs[i].shells.get(ids[0]).unwrap().term.focus_next, "the keyboard goes to the other one");
+        assert_eq!(t.app.m.tabs[i].tool, Some(Tool::Terminal));
+        t.apply(vec![Act::ShellCloseNow(vec![ids[0], ids[0]])]);
+        assert_eq!((t.app.m.tabs[i].tool, t.app.m.tabs.len()), (None, 1), "no shell left: no window, and the session stays");
+    }
+
+    #[test]
+    fn act_shell_sel() {
+        let mut t = t("shell-sel");
+        let (i, ids) = shells(&mut t, 1);
+        let id = t.app.m.tabs[i].id;
+        t.apply(vec![Act::ShellNew(id), Act::ShellSel(id, 0)]);
+        assert_eq!((t.app.m.tabs[i].shells.sel, t.app.m.tabs[i].shells.focused().unwrap().id), (0, ids[0]));
+        t.apply(vec![Act::ShellSel(id, 5)]);
+        assert_eq!(t.app.m.tabs[i].shells.sel, 0);
+    }
+
+    #[test]
+    fn act_shell_bar() {
+        let mut t = t("shell-bar");
+        let (i, _) = shells(&mut t, 2);
+        t.apply(vec![Act::ShellBar(t.app.m.tabs[i].id, vec![], 0.3)]);
+        assert!(matches!(&t.app.m.tabs[i].shells.groups[0].root, crate::shells::Node::Split(s) if s.at == 0.3));
+    }
+
+    #[test]
+    fn a_shell_that_exits_leaves_the_window_and_the_keyboard_alone() {
+        let mut t = t("shell-exit");
+        let (i, ids) = shells(&mut t, 2);
+        t.app.v.shell_focus = Some(ids[0]);
+        t.app.v.refocus = false;
+        t.app.m.tabs[i].shells.get_mut(ids[1]).unwrap().term.write("exit\r");
+        assert!(eventually(|| {
+            t.tick();
+            t.app.m.tabs[i].shells.panes().len() == 1
+        }));
+        assert!(!t.app.v.refocus, "a shell that ends beside the one typed in takes the keyboard");
+        assert_eq!(t.app.m.tabs[i].shells.panes()[0].id, ids[0]);
+        // Claude's own shell ends: the session closes, its shells with it
+        t.app.m.tabs[i].term.exited = true;
+        t.tick();
+        assert!(t.app.m.tabs.is_empty());
+    }
+
+    /// A claude started by hand in a shell isn't the session's: its hooks must not report to the tab.
+    #[test]
+    fn a_shell_does_not_report_to_the_tab() {
+        let mut t = t("shell-env");
+        let (i, ids) = shells(&mut t, 1);
+        t.app.m.tabs[i].shells.get_mut(ids[0]).unwrap().term.write(format!("echo \"[${{{}}}]\"\r", crate::hooks::ENV_TAB));
+        // what the test itself runs with (nothing; in one of the app's own tabs, that tab's), never this tab's
+        let own = format!("[{}]", std::env::var(crate::hooks::ENV_TAB).unwrap_or_default());
+        assert_ne!(own, format!("[{}]", t.app.m.tabs[i].id));
+        assert!(eventually(|| t.app.m.tabs[i].shells.get(ids[0]).unwrap().term.screen_text().lines().any(|l| l.trim() == own)), "{}", t.app.m.tabs[i].shells.get(ids[0]).unwrap().term.screen_text());
+    }
+
+    /// "New build · Restart": the keeper goes on with the shells, and the next app puts them back in their places.
+    #[test]
+    fn shells_outlive_a_restart() {
+        let (dir, mut daemon) = crate::ptyd::tests::start_keeper("shells");
+        let mut t = t("shells-restart");
+        let first = Box::into_raw(Box::new(crate::ptyd::tests::connect(&dir)));
+        *t.app.m.keeper.get() = Some(unsafe { &*first });
+        let (i, ids) = shells(&mut t, 2);
+        let id = t.app.m.tabs[i].id;
+        t.apply(vec![Act::ShellNew(id), Act::ToolMax(id)]);
+        let term = |t: &mut T, id: u64| -> String { t.app.m.tabs[0].shells.get(id).unwrap().term.screen_text() };
+        t.app.m.tabs[i].shells.get_mut(ids[1]).unwrap().term.write("X=kept; echo $X-1\r");
+        assert!(eventually(|| term(&mut t, ids[1]).contains("kept-1")));
+        let file = t.root.join("tabs.json");
+        t.app.m.out.tabs_file = Some(file.clone());
+        t.app.m.tabs[i].git_pick = Some("/r/picked".into());
+        t.app.save_tabs();
+        let saved: Vec<Saved> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        // the app goes; another one comes
+        for p in t.app.m.tabs[i].shells.panes_mut() {
+            p.term.stop_reading();
+        }
+        t.app.m.tabs[i].term.stop_reading();
+        t.app.m.tabs.clear();
+        *t.app.m.keeper.get() = None;
+        // its connection ends with it: the sessions are orphans the next app adopts
+        drop(unsafe { Box::from_raw(first) });
+        let next: &'static crate::ptyd::Client = Box::leak(Box::new(crate::ptyd::tests::connect(&dir)));
+        *t.app.m.keeper.get() = Some(next);
+        let mut kept = vec![];
+        assert!(eventually(|| {
+            kept.extend(next.adopt().unwrap());
+            kept.len() == 4
+        }), "Claude's terminal and three shells: {}", kept.len());
+        let s = saved.into_iter().next().unwrap();
+        let a = kept.remove(kept.iter().position(|a| Some(a.sid) == s.sid).unwrap());
+        let ctx = t.ctx.clone();
+        t.app.take_back(&ctx, a, Some(s), &mut kept);
+        assert!(kept.is_empty());
+        let tab = &t.app.m.tabs[0];
+        assert_eq!((tab.shells.groups.len(), tab.shells.panes().len(), tab.tool, tab.tool_max), (2, 3, Some(Tool::Terminal), true));
+        assert_eq!(tab.git_pick.as_deref(), Some("/r/picked"));
+        assert_eq!(tab.shells.groups[0].root.panes().iter().map(|p| p.id).collect::<Vec<_>>(), ids);
+        t.app.m.tabs[0].shells.get_mut(ids[1]).unwrap().term.write("echo $X-2\r");
+        assert!(eventually(|| term(&mut t, ids[1]).contains("kept-2")), "the same shell, its variables too: {}", term(&mut t, ids[1]));
+        // the session closed: the keeper ends its shells
+        t.apply(vec![Act::CloseNow(id)]);
+        assert!(eventually(|| next.adopt().unwrap().is_empty()));
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+    }
+
+    /// ⌘ on macOS, Ctrl+Shift elsewhere (hit)
+    const APP: Modifiers = if MAC { Modifiers::MAC_CMD } else { Modifiers { alt: false, ctrl: true, shift: true, mac_cmd: false, command: true } };
+
+    #[test]
+    fn the_keys_of_the_tool_window() {
+        let mut t = t("tool-keys");
+        let i = t.tab(Some("s-alpha"));
+        t.frame(&[]);
+        let whole = t.app.m.tabs[i].term.screen_text().lines().count();
+        // Ctrl+`: shown, and typed in; Claude's terminal gives the room
+        t.frame(&[(Modifiers::CTRL, Key::Backtick)]);
+        assert_eq!(t.app.m.tabs[i].tool, Some(Tool::Terminal));
+        t.frame(&[]);
+        let first = t.app.m.tabs[i].shells.panes()[0].id;
+        assert_eq!(t.app.v.shell_focus, Some(first));
+        assert!(t.app.m.tabs[i].term.screen_text().lines().count() < whole, "Claude's terminal kept its lines");
+        // split, and the new one is typed in
+        t.frame(&[(APP, Key::D)]);
+        t.frame(&[]);
+        assert_eq!(t.app.m.tabs[i].shells.panes().len(), 2);
+        let second = t.app.v.shell_focus.unwrap();
+        assert_ne!(second, first);
+        // down: ⌘⇧D, not ⌘D's right
+        let down = if MAC { (Modifiers::MAC_CMD | Modifiers::SHIFT, Key::D) } else { (Modifiers::CTRL | Modifiers::SHIFT, Key::E) };
+        t.frame(&[down]);
+        assert_eq!(t.app.m.tabs[i].shells.panes().len(), 3, "one split, not two");
+        t.frame(&[]);
+        // ⌘W closes the shell typed in, not the session
+        let last = t.app.v.shell_focus.unwrap();
+        assert!(eventually(|| t.app.m.tabs[i].shells.get(last).unwrap().term.job().is_none()));
+        t.frame(&[(APP, Key::W)]);
+        t.frame(&[]);
+        assert_eq!((t.app.m.tabs.len(), t.app.m.tabs[i].shells.panes().len(), t.app.v.shell_focus), (1, 2, Some(second)));
+        // Claude's terminal typed in: Ctrl+` goes to the shell first, then hides it
+        t.app.m.tabs[i].term.focus_next = true;
+        t.frame(&[]);
+        assert_eq!((t.app.v.shell_focus, t.app.m.tabs[i].in_shell), (None, false));
+        t.frame(&[(Modifiers::CTRL, Key::Backtick)]);
+        t.frame(&[]);
+        assert_eq!((t.app.v.shell_focus, t.app.m.tabs[i].tool), (Some(second), Some(Tool::Terminal)));
+        t.frame(&[(Modifiers::CTRL, Key::Backtick)]);
+        t.frame(&[]);
+        assert_eq!((t.app.v.shell_focus, t.app.m.tabs[i].tool), (None, None));
+        assert_eq!(t.app.m.tabs[i].term.screen_text().lines().count(), whole);
+        // Git, on and off
+        t.frame(&[(APP, Key::G)]);
+        assert_eq!(t.app.m.tabs[i].tool, Some(Tool::Git));
+        t.frame(&[(APP, Key::D)]);
+        assert_eq!(t.app.m.tabs[i].shells.panes().len(), 2, "no split while the shells aren't shown");
+        t.frame(&[(APP, Key::G)]);
+        assert_eq!(t.app.m.tabs[i].tool, None);
+    }
+
+    /// The keyboard goes back where it was typed in last, once a dialog or the log is gone.
+    #[test]
+    fn the_keyboard_goes_back_to_claude_when_it_was_there() {
+        let mut t = t("tool-focus");
+        let (i, ids) = shells(&mut t, 1);
+        t.frame(&[]);
+        assert_eq!(t.app.v.shell_focus, Some(ids[0]));
+        t.app.m.tabs[i].term.focus_next = true;
+        t.frame(&[]);
+        t.app.v.refocus_terminal();
+        t.frame(&[]);
+        assert_eq!(t.app.v.shell_focus, None);
+        // maximized: only the shell is there
+        t.apply(vec![Act::ToolMax(t.app.m.tabs[i].id)]);
+        t.frame(&[]);
+        t.frame(&[]);
+        assert_eq!(t.app.v.shell_focus, Some(ids[0]));
+        // the log asked for: shown above it
+        t.apply(vec![Act::Log(i)]);
+        assert!(!t.app.m.tabs[i].tool_max);
     }
 
     /// Each Act has its test here, `act_` and its name in snake case.

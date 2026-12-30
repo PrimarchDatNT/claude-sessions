@@ -225,10 +225,29 @@ fn child_named(pid: u32, name: &str) -> bool {
         .any(|c| cs::macos::name(c).as_deref() == Some(name) || cs::macos::arg0_name(c).as_deref() == Some(name))
 }
 
+/// The process group in the foreground of `pid`'s terminal, by its leader, unless it is `pid`'s own (the shell waits at
+/// its prompt).
+fn foreground(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    let (front, own) = cs::macos::foreground(pid as libc::pid_t)?;
+    #[cfg(not(target_os = "macos"))]
+    let (front, own) = {
+        // "pid (comm) state ppid pgrp session tty tpgid …": comm may hold spaces and parentheses
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let f: Vec<i32> = stat.rsplit_once(')')?.1.split_whitespace().skip(1).take(5).filter_map(|v| v.parse().ok()).collect();
+        (*f.get(4)?, *f.get(1)?)
+    };
+    (front > 0 && front != own).then_some(front as u32)
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
-        // The event loop drops the PTY, which sends SIGHUP to the shell (and claude in it).
+        // The event loop drops the PTY, which sends SIGHUP to the shell (and claude in it) and waits for it to end: on a
+        // thread of its own, since a loop that has ended already leaves that to whoever lets go of it
         let _ = self.sender.send(Msg::Shutdown);
+        if let Some(join) = self.reader.take() {
+            std::thread::spawn(join);
+        }
     }
 }
 
@@ -1666,6 +1685,25 @@ impl Terminal {
         child_named(self.pid, name)
     }
 
+    /// The program running in the shell now (its foreground job), by name; None: the shell waits at its prompt.
+    pub fn job(&self) -> Option<String> {
+        let pid = foreground(self.pid)?;
+        #[cfg(target_os = "macos")]
+        let name = cs::macos::arg0_name(pid as libc::pid_t).or_else(|| cs::macos::name(pid as libc::pid_t))?;
+        #[cfg(not(target_os = "macos"))]
+        let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.trim().to_string();
+        Some(name).filter(|n| !n.is_empty())
+    }
+
+    /// The folder its shell is in now.
+    pub fn cwd(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        let dir = cs::macos::cwd(self.pid as libc::pid_t)?;
+        #[cfg(not(target_os = "macos"))]
+        let dir = std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()?;
+        dir.is_dir().then(|| dir.to_string_lossy().into_owned())
+    }
+
     pub fn alt_screen(&self) -> bool {
         self.term.lock().mode().contains(TermMode::ALT_SCREEN)
     }
@@ -2268,6 +2306,25 @@ mod konsole_tests {
 
 #[cfg(test)]
 mod process_tests {
+    /// A shell that ignores the hang-up is waited for by the PTY's drop, never by whoever closes the terminal.
+    #[test]
+    fn closing_a_terminal_never_waits_for_its_shell() {
+        let ctx = eframe::egui::Context::default();
+        let script = "trap '' HUP; echo ready; sleep 3".to_string();
+        let term = super::Terminal::spawn(&ctx, "/bin/sh", &["-c".into(), script], "/", Default::default()).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !term.screen_text().contains("ready") {
+            assert!(std::time::Instant::now() < end, "sh didn't start");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // its reader has ended already: then nobody but the terminal holds the PTY
+        let _ = term.sender.send(super::Msg::Shutdown);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let start = std::time::Instant::now();
+        drop(term);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500), "the app stood still for {:?}", start.elapsed());
+    }
+
     #[test]
     fn finds_a_child_by_name() {
         let me = std::process::id();

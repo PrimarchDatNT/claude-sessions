@@ -225,6 +225,8 @@ pub struct Tasks {
     pub resets: u32,
     /// the agents' files read, with their size and mtime: only those that change are read again
     files: HashMap<PathBuf, (u64, u64)>,
+    /// the folders it worked in, from the same lines
+    pub worked: crate::worked::Worked,
 }
 
 /// A line of Claude Code's own records ({"type":"api-request-blob"…, copies of the conversation among them), not a
@@ -315,6 +317,9 @@ impl Tasks {
             }
             self.offset += k as u64;
             changed |= self.line(&line);
+            if !record(&line) {
+                changed |= self.worked.line(&line);
+            }
         }
         if self.list.tasks.len() != before {
             self.order();
