@@ -27,7 +27,11 @@ The log and the sub tasks are read from the files Claude Code writes: no model c
 
 ## Install
 
-Rust 1.96+ and Claude Code.
+**macOS, Apple Silicon**: [download the .dmg](https://github.com/PrimarchDatNT/claude-sessions/releases/download/v0.1.0/Claude-Sessions-0.1.0-macos-arm64.dmg)
+(0.1.0, macOS 11+) and drag the app into Applications. It isn't notarized, so macOS blocks the first launch: the
+[release page](https://github.com/PrimarchDatNT/claude-sessions/releases/latest) says how to open it and add the Claude Code hook.
+
+**From source** (Linux, any Mac, and the `cs` picker): Rust 1.96+ and Claude Code.
 
 ```sh
 git clone https://github.com/PrimarchDatNT/claude-sessions && cd claude-sessions
